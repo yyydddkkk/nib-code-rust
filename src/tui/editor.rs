@@ -242,6 +242,13 @@ impl Editor {
         self.pastes = s.pastes;
         self.number = s.number;
     }
+    pub fn remember(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            let mut restored = Self::default();
+            restored.paste(text);
+            self.history.push(restored.snapshot());
+        }
+    }
     pub fn take(&mut self) -> String {
         let mut text = self.text.clone();
         for p in self.pastes.iter().rev() {
@@ -284,10 +291,10 @@ impl Editor {
             }
             self.snap_forward();
         } else {
-            self.recall(up);
+            self.recall(width, up);
         }
     }
-    fn recall(&mut self, up: bool) {
+    fn recall(&mut self, width: usize, up: bool) {
         let len = self.history.len();
         let index = self.recalled.unwrap_or(len);
         if up && index == 0 || !up && index == len {
@@ -302,7 +309,16 @@ impl Editor {
             self.recalled = None;
         } else {
             self.restore(self.history[next].clone());
-            self.cursor = self.text.len();
+            if up {
+                let rows = wrap(&self.text, width);
+                self.cursor = if rows.len() == 1 {
+                    self.text.len()
+                } else {
+                    rows[0].start
+                };
+            } else {
+                self.cursor = self.text.len();
+            }
             self.recalled = Some(next);
         }
     }

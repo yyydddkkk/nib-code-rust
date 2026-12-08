@@ -306,6 +306,11 @@ fn interactive_tui(
     let (events, receive) = mpsc::channel();
     let root = env::current_dir()?;
     let label = format!("{} · {}", session.model(), effort);
+    let history = tui::History::load(
+        &nib::config::home(&env::vars().collect())?
+            .join("sessions")
+            .join(format!("{}.jsonl", session.id())),
+    )?;
     let worker_cancel = cancel.clone();
     let worker = std::thread::spawn(move || {
         for command in work {
@@ -340,6 +345,7 @@ fn interactive_tui(
         root,
         vec![],
         label,
+        history,
         |command| match command {
             tui::Command::Cancel => cancel.store(true, Ordering::Release),
             tui::Command::Submit { .. } => {
