@@ -1,0 +1,242 @@
+use super::SYSTEM;
+use crate::provider::Message;
+use anyhow::{Context, Result, bail, ensure};
+use ring::digest::{SHA256, digest};
+use serde::Serialize;
+use serde_json::Value;
+use std::{fs, io::ErrorKind, path::Path};
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Family {
+    Gpt,
+    Deepseek,
+    Claude,
+    Gemini,
+    Unknown,
+}
+
+impl Family {
+    pub fn for_model(model: &str) -> Self {
+        let name = model.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        match name.as_str() {
+            n if n.starts_with("gpt-") || n.starts_with("codex-") || n == "codex" => Self::Gpt,
+            n if n.starts_with("deepseek-") => Self::Deepseek,
+            n if n.starts_with("claude-") => Self::Claude,
+            n if n.starts_with("gemini-") => Self::Gemini,
+            _ => Self::Unknown,
+        }
+    }
+    pub fn profile(self) -> &'static str {
+        match self {
+            Self::Gpt => "codex",
+            Self::Deepseek => "deepseek",
+            Self::Claude => "claude",
+            _ => "default",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Tuning {
+    delivery: &'static str,
+    validation: &'static str,
+    continuation: &'static str,
+}
+const VARIANTS: [(&str, &[&str]); 3] = [
+    ("delivery", &["user", "tool"]),
+    ("validation", &["single", "existing-only", "none"]),
+    ("continuation", &["generic", "known-next"]),
+];
+impl Tuning {
+    fn defaults() -> Self {
+        Self {
+            delivery: "user",
+            validation: "single",
+            continuation: "generic",
+        }
+    }
+    fn set(&mut self, name: &str, value: &str) -> Result<()> {
+        let Some((_, variants)) = VARIANTS.iter().find(|(key, _)| *key == name) else {
+            bail!("NIB_TUNE: unknown tuning '{name}'; tunings: delivery, validation, continuation");
+        };
+        let Some(&variant) = variants.iter().find(|&&v| v == value) else {
+            bail!(
+                "NIB_TUNE: {name} has no variant '{value}'; variants: {}",
+                variants.join(", ")
+            );
+        };
+        match name {
+            "delivery" => self.delivery = variant,
+            "validation" => self.validation = variant,
+            _ => self.continuation = variant,
+        }
+        Ok(())
+    }
+    pub fn resolve(family: Family, spec: &str) -> Result<Self> {
+        let mut result = Self::defaults();
+        if matches!(family, Family::Deepseek) {
+            result.delivery = "tool";
+            result.validation = "none";
+        }
+        for entry in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (k, v) = entry
+                .split_once('=')
+                .with_context(|| format!("NIB_TUNE: expected <tuning>=<variant>, got '{entry}'"))?;
+            result.set(k.trim(), v.trim())?;
+        }
+        Ok(result)
+    }
+    pub fn from_log(value: &Value) -> Self {
+        let mut result = Self::defaults();
+        for (name, _) in VARIANTS {
+            if let Some(v) = value[name].as_str() {
+                let _ = result.set(name, v);
+            }
+        }
+        result
+    }
+}
+
+pub fn system(home: &Path, cwd: &Path, max_steps: Option<usize>) -> Result<(String, String)> {
+    let mut text = format!("{SYSTEM}\n\nWorking directory: {}", cwd.display());
+    if let Some(n) = max_steps {
+        text.push_str(&format!("\nThis Turn may use at most {n} Steps; when they run out, the Turn stops without another model request."));
+    }
+    let hash = digest(&SHA256, text.as_bytes()).as_ref()[..6]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut root = cwd;
+    for ancestor in cwd.ancestors() {
+        match fs::metadata(ancestor.join(".git")) {
+            Ok(_) => {
+                root = ancestor;
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    text.push_str("\n\nInstructions below apply in order; later instructions take priority.\n");
+    for path in [home.join("AGENTS.md"), root.join("AGENTS.md")] {
+        match fs::read_to_string(&path) {
+            Ok(instructions) => {
+                text.push_str(&format!("\n--- {} ---\n{instructions}\n", path.display()))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+    Ok((text, hash))
+}
+
+pub fn estimate(messages: &[Message]) -> u64 {
+    messages
+        .iter()
+        .map(|m| {
+            8 + match m {
+                Message::System { content }
+                | Message::User { content }
+                | Message::Tool { content, .. } => content.len() as u64 / 3,
+                Message::Assistant {
+                    content,
+                    reasoning_content,
+                    tool_calls,
+                } => {
+                    (content.as_ref().map_or(0, String::len) / 3
+                        + reasoning_content.as_ref().map_or(0, String::len) / 3)
+                        as u64
+                        + tool_calls
+                            .iter()
+                            .map(|c| {
+                                8 + (c.id.len()
+                                    + c.function.name.len()
+                                    + c.function.arguments.len())
+                                    as u64
+                                    / 3
+                            })
+                            .sum::<u64>()
+                }
+            }
+        })
+        .sum()
+}
+
+pub const SUMMARY_PREFIX: &str = "Earlier session summary:\n";
+
+pub struct CompactPlan {
+    pub cut: usize,
+    pub limit: u64,
+    pub summary_tokens: u64,
+    pub pinned: Option<usize>,
+}
+impl CompactPlan {
+    pub fn new(history: &[Message], pending: &[Message], window: u64) -> Option<Self> {
+        let ends: Vec<_> = history
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| match m {
+                Message::Assistant { tool_calls, .. } => Some(i + 1 + tool_calls.len()),
+                _ => None,
+            })
+            .collect();
+        if ends.len() < 3 {
+            return None;
+        }
+        let end = *ends.last()?;
+        let pinned = if pending
+            .iter()
+            .chain(&history[end..])
+            .any(|m| matches!(m, Message::User { .. }))
+        {
+            None
+        } else {
+            history[1..end].iter().rposition(|m| matches!(m, Message::User { content } if !content.starts_with(SUMMARY_PREFIX))).map(|i| i + 1)
+        };
+        let limit = (estimate(history).saturating_sub(1))
+            .min(window / 2)
+            .min((window - window / 4 - 1).saturating_sub(estimate(pending)));
+        let fixed = estimate(&history[..1])
+            + estimate(&history[end..])
+            + pinned.map_or(0, |i| estimate(&history[i..i + 1]))
+            + 16;
+        let available = limit.checked_sub(fixed)?;
+        let summary_tokens = (window / 8).clamp(32, 2048).min(available);
+        if summary_tokens < 32 {
+            return None;
+        }
+        let mut cut = end;
+        let remaining = (available - summary_tokens).min(2048);
+        for &start in ends[..ends.len() - 1].iter().rev() {
+            if estimate(&history[start..end]) > remaining {
+                break;
+            }
+            cut = start;
+        }
+        Some(Self {
+            cut,
+            limit,
+            summary_tokens,
+            pinned,
+        })
+    }
+    pub fn replacement(&self, history: &[Message], summary: &str) -> Result<Vec<Message>> {
+        ensure!(!summary.trim().is_empty(), "empty compaction summary");
+        let mut result = vec![
+            history[0].clone(),
+            Message::User {
+                content: format!("{SUMMARY_PREFIX}{}", summary.trim()),
+            },
+        ];
+        if let Some(i) = self.pinned.filter(|&i| i < self.cut) {
+            result.push(history[i].clone());
+        }
+        result.extend_from_slice(&history[self.cut..]);
+        ensure!(
+            estimate(&result) <= self.limit,
+            "compaction summary exceeds context budget"
+        );
+        Ok(result)
+    }
+}

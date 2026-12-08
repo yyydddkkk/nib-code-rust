@@ -17,16 +17,16 @@ export NIB_MODEL=your-model
 ./target/debug/nib
 ```
 
-The line interface keeps conversation history in memory. `/new` clears it, `/quit` or EOF exits. Chat Completions requests use SSE, with non-streaming JSON response compatibility. A failed Step does not discard earlier completed Steps. `ask --json` emits incremental text and reasoning events, retry notices and usage; full JSON and persisted Session compatibility are not implemented yet.
+Sessions append completed Steps to JSONL under `$NIB_HOME/sessions` (default `$HOME/.nib/sessions`). Set `NIB_HOME` to a separate development directory when testing this implementation alongside Zig nib. Use `ask -c <prompt>` to continue the current directory's latest root Session or `ask --resume <id> <prompt>` to select one explicitly. `/new` starts a new log; `/quit` or EOF exits. Chat Completions requests use SSE, with non-streaming JSON response compatibility. A failed Step does not discard earlier completed Steps. `ask --json` emits incremental text and reasoning events, retry notices, usage and Turn timing. Session compatibility is still partial.
 
 ## Architecture
 
 - `provider.rs` and `provider/`: typed Chat Completions requests, incremental SSE decoding, bounded responses, a reusable Hyper HTTP/1 client (rustls, Hickory DNS) on a current-thread Tokio runtime, deadline monitoring and retry/cancellation.
-- `session.rs`: Session owns its history; a Turn repeats model Steps until a final answer or a 16-Step limit. One Run per Step; its result goes back to the model with the original call ID.
+- `session.rs` and `session/`: Session owns its history, frozen instructions and append-only log. A Turn repeats model Steps until a final answer or Step cap (prototype default 16, `NIB_MAX_STEPS` override). Completed Run results go back to the model with their original call IDs. Context compaction requests a bounded summary without tools.
 - `sandbox.rs`: fresh QuickJS runtime per Run (rquickjs), with console output and expression results. No filesystem, process, or network host bindings. JS execution is limited to one second, 32 MiB of engine allocations, and a bounded output preview. Promise results are supported; top-level await is not implemented yet.
 - `main.rs`: line interface, `ask`, and standalone `js`.
 
-The Session and QuickJS execution loop remains synchronous; Tokio is scoped to the HTTP transport. It does not change or access the existing Zig nib's files, logs, auth store, or binary. The current loop has no persistence, file tools, shell integration, background tasks, or TUI. These are not feature parity claims or production sandbox guarantees.
+The Session and QuickJS execution loop remains synchronous; Tokio is scoped to the HTTP transport. It does not load Zig nib's auth store or configuration; explicitly isolate `NIB_HOME` to avoid sharing the Session directory. The current loop has no host file tools, shell integration, background tasks, or TUI. These are not feature parity claims or production sandbox guarantees.
 
 ## Full migration
 

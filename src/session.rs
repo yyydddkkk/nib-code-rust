@@ -1,34 +1,73 @@
+mod context;
+pub mod log;
+
 use crate::{
-    provider::{Message, Provider, StreamEvent, ToolCall, Usage},
+    provider::{AttemptReport, Message, Provider, StreamEvent, ToolCall, Usage},
     sandbox,
 };
 use anyhow::{Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
     collections::HashSet,
+    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
 };
 
 const MAX_STEPS: usize = 16;
 const SYSTEM: &str = "You are nib, a focused coding assistant. Help the user understand and improve code. You can use run for pure JavaScript computations; it has no access to the host. Do not claim to have read, changed or tested workspace files. Answer directly when no Run is needed.";
 
+pub struct Settings {
+    pub home: PathBuf,
+    pub cwd: PathBuf,
+    pub model: String,
+    pub effort: String,
+    pub context_window: u64,
+    pub max_steps: Option<usize>,
+    pub tune: String,
+}
+
 pub struct Session<P> {
     provider: P,
     messages: Vec<Message>,
+    log: Option<log::Log>,
+    max_steps: usize,
+    explicit_cap: bool,
+    context_window: u64,
+    context_tokens: u64,
+    effort: String,
+    tuning: context::Tuning,
 }
 
 #[derive(Default)]
 pub struct TurnStats {
     pub usage: Usage,
     pub steps: usize,
+    pub timing: TurnTiming,
+}
+
+#[derive(Default, Serialize)]
+pub struct TurnTiming {
+    wall_ms: u64,
+    model_ms: u64,
+    run_ms: u64,
+    tool_bytes: u64,
+    output_bytes: u64,
+    llm_calls: u64,
+    agent_calls: u64,
 }
 
 pub enum SessionEvent<'a> {
     Step(usize),
     Stream(StreamEvent),
     RunStart(&'a str),
-    RunEnd(&'a sandbox::RunResult),
+    RunEnd {
+        result: &'a sandbox::RunResult,
+        output: &'a str,
+    },
     Usage(&'a Usage),
+    Notice(&'a str),
 }
 
 #[derive(Deserialize)]
@@ -37,18 +76,105 @@ struct RunArgs {
     code: String,
 }
 
+fn elapsed(start: Instant) -> u64 {
+    start.elapsed().as_millis() as u64
+}
+
+fn add_usage(total: &mut Usage, usage: &Usage) {
+    total.prompt_tokens = total.prompt_tokens.saturating_add(usage.prompt_tokens);
+    total.completion_tokens = total
+        .completion_tokens
+        .saturating_add(usage.completion_tokens);
+    total.prompt_cache_hit_tokens = total
+        .prompt_cache_hit_tokens
+        .saturating_add(usage.prompt_cache_hit_tokens);
+    total.prompt_cache_write_tokens = total
+        .prompt_cache_write_tokens
+        .saturating_add(usage.prompt_cache_write_tokens);
+}
+
 impl<P: Provider> Session<P> {
+    #[cfg(test)]
     pub fn new(provider: P) -> Self {
         Self {
             provider,
             messages: vec![Message::System {
                 content: SYSTEM.into(),
             }],
+            log: None,
+            max_steps: MAX_STEPS,
+            explicit_cap: false,
+            context_window: 128000,
+            context_tokens: 0,
+            effort: "default".into(),
+            tuning: context::Tuning::resolve(context::Family::Unknown, "").unwrap(),
         }
     }
 
-    pub fn reset(&mut self) {
+    pub fn open(
+        provider: P,
+        settings: Settings,
+        resumed: Option<(log::Log, Vec<Message>)>,
+    ) -> Result<Self> {
+        let (log, messages, tuning) = if let Some((log, messages)) = resumed {
+            let tuning = context::Tuning::from_log(&log.header["tuning"]);
+            (log, messages, tuning)
+        } else {
+            let family = context::Family::for_model(&settings.model);
+            let tuning = context::Tuning::resolve(family, &settings.tune)?;
+            let (system, system_sha) =
+                context::system(&settings.home, &settings.cwd, settings.max_steps)?;
+            let messages = vec![Message::System { content: system }];
+            let header = json!({"cwd":settings.cwd,"provider":"chat_completions","model":settings.model,
+                "family":family,"profile":family.profile(),"tuning":tuning,"system_sha":system_sha,
+                "nib_version":env!("CARGO_PKG_VERSION")});
+            let log = log::Log::create(&settings.home.join("sessions"), header, &messages)?;
+            (log, messages, tuning)
+        };
+        let context_tokens = log.context_tokens;
+        Ok(Self {
+            provider,
+            messages,
+            log: Some(log),
+            max_steps: settings.max_steps.unwrap_or(MAX_STEPS),
+            explicit_cap: settings.max_steps.is_some(),
+            context_window: settings.context_window,
+            context_tokens,
+            effort: settings.effort,
+            tuning,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        self.log.as_ref().map_or("", |log| log.id.as_str())
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        if let Some(log) = &self.log {
+            let mut header = log.header.clone();
+            header["tuning"] = serde_json::to_value(&self.tuning)?;
+            self.log = Some(log::Log::create(
+                &log.directory,
+                header,
+                &self.messages[..1],
+            )?);
+        }
         self.messages.truncate(1);
+        self.context_tokens = context::estimate(&self.messages);
+        Ok(())
+    }
+
+    fn publish(&mut self, from: usize, mut record: Value) -> Result<()> {
+        if let Some(log) = &mut self.log {
+            record["from"] = json!(from);
+            record["messages"] = log::messages_to_log(
+                &self.messages[from..],
+                log.header["model"].as_str().unwrap_or(""),
+            )?;
+            record["context_tokens"] = json!(self.context_tokens);
+            log.append(record)?;
+        }
+        Ok(())
     }
 
     pub fn turn(
@@ -59,13 +185,111 @@ impl<P: Provider> Session<P> {
         mut on_event: impl FnMut(SessionEvent<'_>),
     ) -> Result<String> {
         *stats = TurnStats::default();
+        on_event(SessionEvent::Usage(&stats.usage));
+        let start = Instant::now();
         let mut committed = self.messages.len();
         self.messages.push(Message::User { content: prompt });
         let result = self.steps(cancel, stats, &mut committed, &mut on_event);
         if result.is_err() {
             self.messages.truncate(committed);
+            self.context_tokens = self.log.as_ref().map_or_else(
+                || context::estimate(&self.messages),
+                |log| log.context_tokens,
+            );
         }
+        stats.timing.wall_ms = elapsed(start);
         result
+    }
+
+    fn compact(
+        &mut self,
+        committed: &mut usize,
+        stats: &mut TurnStats,
+        cancel: &AtomicBool,
+        on_event: &mut impl FnMut(SessionEvent<'_>),
+    ) -> Result<()> {
+        let pending = &self.messages[*committed..];
+        let before = context::estimate(&self.messages[..*committed]);
+        if self
+            .context_tokens
+            .max(before)
+            .saturating_add(context::estimate(pending))
+            < self.context_window - self.context_window / 4
+        {
+            return Ok(());
+        }
+        let Some(plan) =
+            context::CompactPlan::new(&self.messages[..*committed], pending, self.context_window)
+        else {
+            return Ok(());
+        };
+        let mut request = self.messages[..plan.cut].to_vec();
+        request.push(Message::User { content: "Summarize the earlier conversation for continuation. Preserve the user's intent, decisions, concrete results and unresolved work. If there is an earlier summary, update it with the newer history. Return only the summary.".into() });
+        let summary = self
+            .provider
+            .summarize(&request, plan.summary_tokens, cancel);
+        ensure!(!cancel.load(Ordering::Acquire), "Canceled");
+        let summary = match summary {
+            Ok(reply) => {
+                add_usage(&mut stats.usage, &reply.usage);
+                on_event(SessionEvent::Usage(&stats.usage));
+                reply
+            }
+            Err(e) => {
+                on_event(SessionEvent::Notice(&format!(
+                    "automatic compaction failed, continuing without it: {e}"
+                )));
+                return Ok(());
+            }
+        };
+        let Message::Assistant {
+            content: Some(text),
+            tool_calls,
+            ..
+        } = summary.message
+        else {
+            return Ok(());
+        };
+        if !tool_calls.is_empty() || summary.finish_reason != "stop" {
+            return Ok(());
+        }
+        let replacement = match plan.replacement(&self.messages[..*committed], &text) {
+            Ok(value) => value,
+            Err(e) => {
+                on_event(SessionEvent::Notice(&e.to_string()));
+                return Ok(());
+            }
+        };
+        let after = context::estimate(&replacement);
+        if let Some(log) = &mut self.log {
+            log.append(json!({"from":1, "messages":log::messages_to_log(&replacement[1..], log.header["model"].as_str().unwrap_or(""))?,
+                "context_tokens":after,"deliveries":[]}))?;
+        }
+        let pending = self.messages.split_off(*committed);
+        self.messages = replacement;
+        *committed = self.messages.len();
+        self.messages.extend(pending);
+        self.context_tokens = after;
+        on_event(SessionEvent::Notice(&format!(
+            "compacted context: ~{before} → ~{after} tokens"
+        )));
+        Ok(())
+    }
+
+    fn commit_interrupted(&mut self, committed: &mut usize, text: String) -> Result<()> {
+        self.messages.push(Message::Assistant {
+            content: Some(if text.is_empty() {
+                "[interrupted by user]".into()
+            } else {
+                format!("{text}\n\n[interrupted by user]")
+            }),
+            tool_calls: vec![],
+            reasoning_content: None,
+        });
+        self.context_tokens = context::estimate(&self.messages);
+        self.publish(*committed, json!({"deliveries":[]}))?;
+        *committed = self.messages.len();
+        Ok(())
     }
 
     fn steps(
@@ -76,31 +300,43 @@ impl<P: Provider> Session<P> {
         on_event: &mut impl FnMut(SessionEvent<'_>),
     ) -> Result<String> {
         let mut seen = HashSet::new();
-        for n in 1..=MAX_STEPS {
+        for n in 1..=self.max_steps {
             ensure!(!cancel.load(Ordering::Acquire), "Canceled");
+            self.compact(committed, stats, cancel, on_event)?;
+            let start = Instant::now();
             on_event(SessionEvent::Step(n));
+            let mut reports: Vec<AttemptReport> = Vec::new();
+            let mut attempts = 0;
+            let mut partial = String::new();
             let reply = self.provider.complete(
                 &self.messages,
-                &mut |event| on_event(SessionEvent::Stream(event)),
+                &mut |event| {
+                    match &event {
+                        StreamEvent::AttemptStarted => attempts += 1,
+                        StreamEvent::AttemptFinished(report) => reports.push(report.clone()),
+                        StreamEvent::Text(text) => partial.push_str(text),
+                        _ => {}
+                    }
+                    on_event(SessionEvent::Stream(event));
+                },
                 cancel,
-            )?;
-            stats.usage.prompt_tokens = stats
-                .usage
-                .prompt_tokens
-                .saturating_add(reply.usage.prompt_tokens);
-            stats.usage.completion_tokens = stats
-                .usage
-                .completion_tokens
-                .saturating_add(reply.usage.completion_tokens);
-            stats.usage.prompt_cache_hit_tokens = stats
-                .usage
-                .prompt_cache_hit_tokens
-                .saturating_add(reply.usage.prompt_cache_hit_tokens);
-            stats.usage.prompt_cache_write_tokens = stats
-                .usage
-                .prompt_cache_write_tokens
-                .saturating_add(reply.usage.prompt_cache_write_tokens);
-            on_event(SessionEvent::Usage(&stats.usage));
+            );
+            let model_ms = elapsed(start);
+            if cancel.load(Ordering::Acquire) {
+                self.commit_interrupted(committed, partial)?;
+                bail!("Canceled");
+            }
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(error) => {
+                    if let Some(log) = &mut self.log {
+                        log.append(json!({"diagnostic":{"error_name":"ProviderFailure","message":error.to_string(),
+                            "attempts":attempts,"step":log.ordinal + 1,"model_attempts":reports}}))?;
+                    }
+                    return Err(error);
+                }
+            };
+            ensure!(!cancel.load(Ordering::Acquire), "Canceled");
             let Message::Assistant {
                 content,
                 tool_calls,
@@ -109,46 +345,107 @@ impl<P: Provider> Session<P> {
             else {
                 bail!("expected assistant reply");
             };
-            if tool_calls.is_empty() {
+            let answer = if tool_calls.is_empty() {
                 ensure!(
                     reply.finish_reason == "stop",
                     "provider did not complete the answer: {}",
                     reply.finish_reason
                 );
-                let answer = content
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("missing assistant content"))?;
-                self.messages.push(reply.message);
-                *committed = self.messages.len();
-                stats.steps += 1;
+                Some(
+                    content
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("missing assistant content"))?,
+                )
+            } else {
+                ensure!(
+                    reply.finish_reason == "tool_calls",
+                    "incomplete tool request"
+                );
+                for call in tool_calls {
+                    ensure!(
+                        !call.id.is_empty() && seen.insert(call.id.clone()),
+                        "missing or duplicate tool call ID"
+                    );
+                }
+                None
+            };
+            let mut results = Vec::new();
+            let mut tools = Vec::new();
+            let mut run_ms = 0;
+            let mut output_bytes = 0;
+            for call in tool_calls {
+                ensure!(!cancel.load(Ordering::Acquire), "Canceled");
+                if let Ok(args) = serde_json::from_str::<RunArgs>(&call.function.arguments) {
+                    on_event(SessionEvent::RunStart(&args.code));
+                }
+                let run_start = Instant::now();
+                let result = execute(call);
+                let mut content = serde_json::to_string(&result)?;
+                let remaining = self.max_steps - n;
+                // Preserve the prototype's JSON result; explicit limits add the reference hint.
+                if self.explicit_cap && remaining <= 3 {
+                    content.push_str(&format!("\n[{remaining} Steps left in this Turn]"));
+                }
+                let bytes = content.len() as u64;
+                let ms = elapsed(run_start);
+                on_event(SessionEvent::RunEnd {
+                    result: &result,
+                    output: &content,
+                });
+                let mut record = json!({"tool_call_id":call.id,"ok":result.ok,"run_ms":ms,"tool_bytes":0,"output_bytes":bytes,"calls_omitted":0});
+                if self.explicit_cap {
+                    record["remaining_steps"] = json!(remaining);
+                }
+                results.push(record);
+                run_ms += ms;
+                output_bytes += bytes;
+                tools.push(Message::Tool {
+                    tool_call_id: call.id.clone(),
+                    content,
+                });
+            }
+            ensure!(!cancel.load(Ordering::Acquire), "Canceled");
+            self.messages.push(reply.message);
+            self.messages.extend(tools);
+            let tokens = reply
+                .usage
+                .prompt_tokens
+                .saturating_add(reply.usage.completion_tokens)
+                .saturating_add(output_bytes / 3);
+            self.context_tokens = if tokens == 0 {
+                context::estimate(&self.messages)
+            } else {
+                tokens
+            };
+            let mut record = json!({"usage":reply.usage,"turn_step":n,"effort":self.effort,
+                "ms":elapsed(start),"model_ms":model_ms,"run_ms":run_ms,"attempts":attempts.max(1),
+                "tool_bytes":0,"output_bytes":output_bytes,"run_results":results,"calls":[],"calls_omitted":0,
+                "transport":"sse","incremental":false,"deliveries":[],"model_attempts":reports});
+            if let Some(first) = reports.iter().filter_map(|r| r.first_data_ms).min() {
+                record["first_data_ms"] = json!(first);
+            }
+            if let Some(last) = reports.last() {
+                record["code"] = json!(last.codes);
+                if let Some(gap) = last.max_content_gap_ms {
+                    record["max_content_gap_ms"] = json!(gap);
+                }
+            }
+            self.publish(*committed, record)?;
+            *committed = self.messages.len();
+            if let Some(log) = &mut self.log {
+                log.ordinal += 1;
+            }
+            stats.steps += 1;
+            stats.timing.model_ms += model_ms;
+            stats.timing.run_ms += run_ms;
+            stats.timing.output_bytes += output_bytes;
+            add_usage(&mut stats.usage, &reply.usage);
+            on_event(SessionEvent::Usage(&stats.usage));
+            if let Some(answer) = answer {
                 return Ok(answer);
             }
-            ensure!(
-                reply.finish_reason == "tool_calls",
-                "incomplete tool request"
-            );
-            ensure!(tool_calls.len() == 1, "expected one Run per Step");
-            let call = tool_calls.first().unwrap();
-            ensure!(
-                !call.id.is_empty() && seen.insert(call.id.clone()),
-                "missing or duplicate tool call ID"
-            );
-            ensure!(!cancel.load(Ordering::Acquire), "Canceled");
-            if let Ok(args) = serde_json::from_str::<RunArgs>(&call.function.arguments) {
-                on_event(SessionEvent::RunStart(&args.code));
-            }
-            let result = execute(call);
-            on_event(SessionEvent::RunEnd(&result));
-            let message = Message::Tool {
-                tool_call_id: call.id.clone(),
-                content: serde_json::to_string(&result)?,
-            };
-            self.messages.push(reply.message);
-            self.messages.push(message);
-            *committed = self.messages.len();
-            stats.steps += 1;
         }
-        bail!("Turn reached the {MAX_STEPS}-Step limit")
+        bail!("Turn stopped after {} steps (Step limit)", self.max_steps)
     }
 }
 
@@ -233,7 +530,7 @@ mod tests {
             &AtomicBool::new(false),
             &mut TurnStats::default(),
             |event| {
-                if let SessionEvent::RunEnd(result) = event {
+                if let SessionEvent::RunEnd { result, .. } = event {
                     on_run(result);
                 }
             },
@@ -255,7 +552,7 @@ mod tests {
         );
         turn(&mut session, "again", |_| unreachable!()).unwrap();
         assert_eq!(session.messages.len(), 7);
-        session.reset();
+        session.reset().unwrap();
         assert_eq!(session.messages.len(), 1);
     }
 
