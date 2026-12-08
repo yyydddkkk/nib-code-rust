@@ -1,3 +1,4 @@
+mod cli;
 mod provider;
 mod sandbox;
 mod session;
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 use session::{Session, SessionEvent, TurnStats};
 use std::{
     env,
-    io::{self, BufRead, IsTerminal, Read, Write},
+    io::{self, BufRead, IsTerminal, Write},
     process::ExitCode,
     sync::{
         Arc,
@@ -22,26 +23,27 @@ fn main() -> ExitCode {
     match entry() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {error:#}");
+            eprintln!("nib: {error:#}");
             ExitCode::FAILURE
         }
     }
 }
 
 fn entry() -> Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("--version" | "-V") if args.len() == 1 => {
-            println!("nib-rust {}", env!("CARGO_PKG_VERSION"))
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let json = cli::json_requested(&args);
+    let command = match cli::parse(args) {
+        Ok(command) => command,
+        Err(error) => cli_failure(error, json),
+    };
+    match command {
+        cli::Command::Version => println!("nib {}", cli::VERSION),
+        cli::Command::Help => print!("{}", cli::HELP),
+        cli::Command::Login(args) => {
+            nib::auth::cli::login(&env::vars().collect(), &args, cancellation()?.as_ref())?
         }
-        Some("--help" | "-h") if args.len() == 1 => println!(
-            "nib-rust\n\nUsage: nib [ask [--json] [--effort <level>] [-c | --resume <id>] <prompt> | -c | --resume <id> | js [--record] <code> | --version]\n\nnib login [service] [--device]\nnib logout <service>\nnib config show\n\nProvider: NIB_BASE_URL, NIB_MODEL, NIB_API_KEY"
-        ),
-        Some("login") => {
-            nib::auth::cli::login(&env::vars().collect(), &args[1..], cancellation()?.as_ref())?
-        }
-        Some("logout") => nib::auth::cli::logout(&env::vars().collect(), &args[1..])?,
-        Some("config") if args.get(1).map(String::as_str) == Some("show") && args.len() == 2 => {
+        cli::Command::Logout(args) => nib::auth::cli::logout(&env::vars().collect(), &args)?,
+        cli::Command::ConfigShow => {
             let cfg = effective_config(None)?;
             println!(
                 "{}",
@@ -52,12 +54,11 @@ fn entry() -> Result<()> {
                 "credential":cfg.credential.source.description(),"stored":cfg.credential.stored})
             );
         }
-        Some("js") if args.len() >= 2 => {
-            let record_mode = args[1] == "--record" && args.len() >= 3;
-            let record = sandbox::run(
-                &args[if record_mode { 2 } else { 1 }..].join(" "),
-                cancellation()?,
-            );
+        cli::Command::Js {
+            code,
+            record: record_mode,
+        } => {
+            let record = sandbox::run(&code, cancellation()?);
             let result = record.preview();
             if record_mode {
                 println!("{}", serde_json::to_string(&record)?);
@@ -68,13 +69,21 @@ fn entry() -> Result<()> {
                 bail!("Run failed");
             }
         }
-        Some("ask") => {
-            let options = AskOptions::parse(&args[1..])?;
+        cli::Command::Ask {
+            options,
+            json,
+            prompt,
+        } => {
+            let prompt = match cli::read_prompt(prompt, json) {
+                Ok(Some(prompt)) => prompt,
+                Ok(None) => return Ok(()),
+                Err(error) => cli_failure(error, json),
+            };
             let cancel = cancellation()?;
             let connected = connect(options.effort.as_deref(), options.resume.as_ref());
             let (mut session, effort) = match connected {
                 Ok(value) => value,
-                Err(error) if options.json => {
+                Err(error) if json => {
                     emit(
                         json!({"error": {"message": error.to_string(), "usage": provider::Usage::default(), "steps": 0}}),
                     );
@@ -82,23 +91,23 @@ fn entry() -> Result<()> {
                 }
                 Err(error) => return Err(error),
             };
-            if options.json {
+            if json {
                 emit(json!({"start": {"session_id": session.id()}}));
             }
             let mut stats = TurnStats::default();
-            let answer = session.turn(options.prompt, &cancel, &mut stats, |event| {
-                if options.json {
+            let answer = session.turn(prompt, &cancel, &mut stats, |event| {
+                if json {
                     json_event(event, &effort);
                 } else {
                     show_session_event(event);
                 }
             });
             match answer {
-                Ok(answer) if options.json => emit(
+                Ok(answer) if json => emit(
                     json!({"end": {"text": answer, "usage": stats.usage, "steps": stats.steps, "timing":stats.timing}}),
                 ),
                 Ok(answer) => println!("{}", terminal_text(&answer)),
-                Err(error) if options.json => {
+                Err(error) if json => {
                     emit(
                         json!({"error": {"message": format!("{error:#}"), "usage": stats.usage, "steps": stats.steps, "timing":stats.timing}}),
                     );
@@ -107,82 +116,24 @@ fn entry() -> Result<()> {
                 Err(error) => return Err(error),
             }
         }
-        None => start_interactive(None)?,
-        Some("-c" | "--continue") if args.len() == 1 => start_interactive(Some(&Resume::Latest))?,
-        Some("--resume") if args.len() == 2 => {
-            start_interactive(Some(&Resume::Id(args[1].clone())))?
+        cli::Command::Interactive(options) => {
+            start_interactive(options.effort.as_deref(), options.resume.as_ref())?
         }
-        _ => bail!("invalid arguments; see --help"),
     }
     Ok(())
 }
 
-enum Resume {
-    Latest,
-    Id(String),
-}
+use cli::Resume;
 
-struct AskOptions {
-    prompt: String,
-    json: bool,
-    effort: Option<String>,
-    resume: Option<Resume>,
-}
-
-impl AskOptions {
-    fn parse(args: &[String]) -> Result<Self> {
-        let mut json = false;
-        let mut effort = None;
-        let mut resume = None;
-        let mut prompt = Vec::new();
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--json" => json = true,
-                "-c" | "--continue" => {
-                    ensure!(resume.is_none(), "duplicate resume option");
-                    resume = Some(Resume::Latest);
-                }
-                "--resume" => {
-                    ensure!(resume.is_none(), "duplicate resume option");
-                    resume = Some(Resume::Id(
-                        args.next()
-                            .context("--resume requires a Session ID")?
-                            .clone(),
-                    ));
-                }
-                "--effort" => {
-                    effort = Some(args.next().context("--effort requires a value")?.clone())
-                }
-                "--" => {
-                    prompt.extend(args);
-                    break;
-                }
-                other if other.starts_with('-') && other != "-" => {
-                    bail!("unknown ask option: {other}")
-                }
-                _ => prompt.push(arg),
-            }
-        }
-        ensure!(!prompt.is_empty(), "ask requires a prompt");
-        let prompt = if prompt.len() == 1 && prompt[0] == "-" {
-            let mut input = String::new();
-            io::stdin().read_to_string(&mut input)?;
-            input
-        } else {
-            prompt
-                .into_iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        Ok(Self {
-            prompt,
-            json,
-            effort,
-            resume,
-        })
+fn cli_failure(error: cli::Error, json: bool) -> ! {
+    if json {
+        emit(
+            json!({"error": {"message": error.machine_message(), "usage": provider::Usage::default(), "steps": 0}}),
+        );
+    } else {
+        eprintln!("nib: {}", error.message);
     }
+    std::process::exit(1)
 }
 
 fn cancellation() -> Result<Arc<AtomicBool>> {
@@ -320,8 +271,8 @@ fn connect(
     Ok((session, effort))
 }
 
-fn start_interactive(resume: Option<&Resume>) -> Result<()> {
-    let (session, effort) = connect(None, resume)?;
+fn start_interactive(effort: Option<&str>, resume: Option<&Resume>) -> Result<()> {
+    let (session, effort) = connect(effort, resume)?;
     let cancel = cancellation()?;
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
         interactive_tui(session, effort, cancel)

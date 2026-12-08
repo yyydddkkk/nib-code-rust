@@ -1,0 +1,271 @@
+//! Configuration-independent command line parsing.
+use std::{
+    ffi::OsString,
+    io::{self, BufRead, IsTerminal, Read, Write},
+};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub const HELP: &str = "nib · a coding agent whose unit of work is a Run
+
+Usage:
+  nib [options]                         Open the TUI
+  nib ask [options] [prompt|-]           Ask once; prompts on a terminal if omitted
+  nib js [--record] <code>               Run sandbox JavaScript
+  nib login [service] [--device]        Sign in or store a key; no service lists them
+  nib logout <service>                  Remove nib's stored credential
+  nib config show                       Show resolved configuration
+
+Options:
+  -h, --help            Show help
+  -V, --version         Show version
+  -c, --continue        Continue this directory's latest session
+  --resume <id>         Resume a session (32 lowercase hex characters)
+  --effort <level>      Set reasoning effort
+  --json                Stream NDJSON events (ask only)
+
+TUI: Enter sends · Shift+Enter adds a line · Esc cancels · Ctrl+O opens latest details
+
+Lite, plugins, replay and in-place updates require further integration.
+";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Resume {
+    Latest,
+    Id(String),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    pub effort: Option<String>,
+    pub resume: Option<Resume>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Version,
+    Login(Vec<String>),
+    Logout(Vec<String>),
+    ConfigShow,
+    Js {
+        code: String,
+        record: bool,
+    },
+    Ask {
+        options: Options,
+        json: bool,
+        prompt: Option<String>,
+    },
+    Interactive(Options),
+}
+
+#[derive(Debug)]
+pub struct Error {
+    pub message: String,
+    pub code: Option<&'static str>,
+}
+
+impl Error {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: None,
+        }
+    }
+
+    fn invalid() -> Self {
+        Self {
+            message: "Invalid arguments · run nib --help".into(),
+            code: Some("InvalidArguments"),
+        }
+    }
+
+    fn utf8() -> Self {
+        Self::new("Prompt is not valid UTF-8")
+    }
+
+    fn effort() -> Self {
+        Self::new(
+            "Use --effort default|off|none|minimal|low|medium|high|xhigh|max (model support varies).",
+        )
+    }
+
+    pub fn machine_message(&self) -> &str {
+        self.code.unwrap_or(&self.message)
+    }
+}
+
+pub fn json_requested(args: &[OsString]) -> bool {
+    args.first().is_some_and(|arg| arg == "ask")
+        && args
+            .iter()
+            .skip(1)
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--json")
+}
+
+pub fn parse(args: Vec<OsString>) -> Result<Command, Error> {
+    // Metadata is usable even with broken configuration or non-UTF-8 input.
+    if args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "-h" || arg == "--help")
+    {
+        return Ok(Command::Help);
+    }
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.into_string().map_err(|_| Error::utf8()))
+        .collect::<Result<_, _>>()?;
+    let first = args.first().map(String::as_str);
+    match first {
+        Some("-V" | "--version") if args.len() == 1 => return Ok(Command::Version),
+        Some("login") => return Ok(Command::Login(args[1..].to_vec())),
+        Some("logout") => return Ok(Command::Logout(args[1..].to_vec())),
+        Some("config") if args.len() == 2 && args[1] == "show" => return Ok(Command::ConfigShow),
+        Some("js") => {
+            let record = args.get(1).is_some_and(|arg| arg == "--record");
+            let start = if record { 2 } else { 1 };
+            if args.len() <= start {
+                return Err(Error::invalid());
+            }
+            return Ok(Command::Js {
+                code: args[start..].join(" "),
+                record,
+            });
+        }
+        Some("update" | "plugin" | "replay" | "--lite") => {
+            return Err(Error::new("Command unavailable in this implementation"));
+        }
+        _ => {}
+    }
+    let mut ask = false;
+    let mut json = false;
+    let mut options = Options::default();
+    let mut prompt = Vec::new();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "ask" if !ask => ask = true,
+            "--json" if ask => json = true,
+            "-c" | "--continue" => {
+                if options.resume.is_some() {
+                    return Err(Error::new("Conflicting resume options"));
+                }
+                options.resume = Some(Resume::Latest);
+            }
+            "--resume" => {
+                if options.resume.is_some() {
+                    return Err(Error::new("Conflicting resume options"));
+                }
+                let id = args.next().ok_or_else(|| Error::new("MissingSessionId"))?;
+                if id.len() != 32
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(Error::new(
+                        "Session ID must be exactly 32 lowercase hexadecimal characters.",
+                    ));
+                }
+                options.resume = Some(Resume::Id(id));
+            }
+            "--effort" => {
+                let value = args.next().ok_or_else(Error::effort)?;
+                nib::config::Effort::parse(&value).map_err(|_| Error::effort())?;
+                options.effort = Some(value);
+            }
+            "--" if ask => {
+                prompt.extend(args);
+                break;
+            }
+            "--agent-input" if ask => return Err(Error::new("Agent input is not available")),
+            other if other.starts_with('-') && other != "-" => {
+                return Err(Error::new(format!(
+                    "Unknown option: {other} · run nib --help"
+                )));
+            }
+            _ if ask => prompt.push(arg),
+            _ => return Err(Error::invalid()),
+        }
+    }
+    if ask {
+        Ok(Command::Ask {
+            options,
+            json,
+            prompt: (!prompt.is_empty()).then(|| prompt.join(" ")),
+        })
+    } else {
+        Ok(Command::Interactive(options))
+    }
+}
+
+/// None indicates EOF or whitespace at the interactive one-line prompt.
+pub fn read_prompt(prompt: Option<String>, json: bool) -> Result<Option<String>, Error> {
+    let stdin = io::stdin();
+    match prompt.as_deref() {
+        Some("-") => {
+            let mut bytes = Vec::new();
+            stdin
+                .lock()
+                .read_to_end(&mut bytes)
+                .map_err(|e| Error::new(e.to_string()))?;
+            Ok(Some(String::from_utf8(bytes).map_err(|_| Error::utf8())?))
+        }
+        Some(_) => Ok(prompt),
+        None if !json && stdin.is_terminal() => {
+            eprint!("nib > ");
+            io::stderr()
+                .flush()
+                .map_err(|e| Error::new(e.to_string()))?;
+            let mut bytes = Vec::new();
+            stdin
+                .lock()
+                .read_until(b'\n', &mut bytes)
+                .map_err(|e| Error::new(e.to_string()))?;
+            let line = String::from_utf8(bytes).map_err(|_| Error::utf8())?;
+            let line = line.trim_end_matches(['\r', '\n']);
+            Ok((!line.trim().is_empty()).then(|| line.to_owned()))
+        }
+        None => Err(Error {
+            message: "Missing prompt · run nib --help".into(),
+            code: Some("MissingPrompt"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn command(args: &[&str]) -> Result<Command, Error> {
+        parse(args.iter().map(OsString::from).collect())
+    }
+
+    #[test]
+    fn options_before_and_after_ask() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            command(&["--effort", "high", "ask", "hello", "--resume", id, "--json"]).unwrap(),
+            Command::Ask {
+                options: Options {
+                    effort: Some("high".into()),
+                    resume: Some(Resume::Id(id.into()))
+                },
+                prompt: Some("hello".into()),
+                json: true
+            }
+        );
+        assert_eq!(
+            command(&["ask", "--", "--help"]).unwrap(),
+            Command::Ask {
+                options: Options::default(),
+                prompt: Some("--help".into()),
+                json: false
+            }
+        );
+        assert!(command(&["-c", "--resume", id]).is_err());
+        assert!(command(&["--resume", "../outside"]).is_err());
+        assert!(command(&["--effort", "invalid"]).is_err());
+    }
+}
