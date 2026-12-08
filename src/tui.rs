@@ -1,0 +1,745 @@
+//! Presentation only: the caller owns Session and supplies events.
+mod editor;
+mod markdown;
+mod model;
+mod paths;
+mod selection;
+
+use anyhow::Result;
+use crossterm::{
+    cursor::{Hide, Show},
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    },
+    execute,
+    terminal::{
+        self, BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen,
+        LeaveAlternateScreen,
+    },
+};
+use editor::{Editor, fit, wrap};
+use markdown::dim;
+pub use model::Event;
+use model::Model;
+use ratatui::{
+    Terminal,
+    backend::CrosstermBackend,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::Line,
+    widgets::{Block, BorderType, Borders},
+};
+use std::{
+    io::{self, Stdout},
+    path::PathBuf,
+    sync::mpsc::Receiver,
+    time::{Duration, Instant},
+};
+
+pub enum Command {
+    Submit { prompt: String, turn: u64 },
+    Cancel,
+    Reset,
+    Quit,
+}
+
+#[cfg(unix)]
+struct ExitSignal {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ids: Vec<signal_hook::SigId>,
+}
+#[cfg(unix)]
+impl ExitSignal {
+    fn install() -> Result<Self> {
+        let mut guard = Self {
+            flag: Default::default(),
+            ids: vec![],
+        };
+        for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP] {
+            guard
+                .ids
+                .push(signal_hook::flag::register(signal, guard.flag.clone())?);
+        }
+        Ok(guard)
+    }
+    fn pending(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+#[cfg(unix)]
+impl Drop for ExitSignal {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+struct ScreenGuard;
+impl ScreenGuard {
+    fn enter() -> Result<Self> {
+        terminal::enable_raw_mode()?;
+        let guard = Self;
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture,
+            Hide
+        )?;
+        Ok(guard)
+    }
+}
+impl Drop for ScreenGuard {
+    fn drop(&mut self) {
+        let _ = execute!(
+            io::stdout(),
+            EndSynchronizedUpdate,
+            Show,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+const COMMANDS: &[(&str, &str)] = &[
+    ("/new", "New Session"),
+    ("/quit", "Exit"),
+    ("/simple", "Toggle Simple mode"),
+    ("/help", "Keyboard shortcuts"),
+    ("/status", "Turn details"),
+];
+
+enum Menu {
+    Paths {
+        start: usize,
+        hits: Vec<paths::Entry>,
+    },
+    Slash(Vec<&'static str>),
+    Panel(Vec<String>),
+}
+impl Menu {
+    fn len(&self) -> usize {
+        match self {
+            Self::Paths { hits, .. } => hits.len(),
+            Self::Slash(h) => h.len(),
+            Self::Panel(h) => h.len(),
+        }
+    }
+    fn label(&self, i: usize) -> String {
+        match self {
+            Self::Paths { hits, .. } => hits[i].label(),
+            Self::Slash(h) => format!(
+                "{}  {}",
+                h[i],
+                COMMANDS.iter().find(|(c, _)| *c == h[i]).unwrap().1
+            ),
+            Self::Panel(h) => h[i].clone(),
+        }
+    }
+}
+
+struct Ui {
+    model: Model,
+    editor: Editor,
+    index: paths::Index,
+    root: PathBuf,
+    denied: Vec<PathBuf>,
+    menu: Option<Menu>,
+    selected: usize,
+    visible: Vec<(Option<usize>, String)>,
+    viewport: usize,
+    total: usize,
+    scroll_top: usize,
+    width: usize,
+    press: Option<(u16, u16)>,
+    dragging_thumb: bool,
+    selection: selection::Selection,
+    model_label: String,
+    queued: std::collections::VecDeque<String>,
+    turn: u64,
+    ghost: Option<String>,
+}
+impl Ui {
+    fn new(root: PathBuf, denied: Vec<PathBuf>, label: String) -> Self {
+        let project = root.file_name().and_then(|p| p.to_str()).unwrap_or(".");
+        Self {
+            model: Model::new(format!("{project} · {label}")),
+            editor: Editor::default(),
+            index: paths::Index::default(),
+            root,
+            denied,
+            menu: None,
+            selected: 0,
+            visible: vec![],
+            viewport: 0,
+            total: 0,
+            scroll_top: 0,
+            width: 80,
+            press: None,
+            dragging_thumb: false,
+            selection: Default::default(),
+            model_label: label,
+            queued: Default::default(),
+            turn: 0,
+            ghost: None,
+        }
+    }
+    fn update_menu(&mut self) {
+        self.selected = 0;
+        if self.editor.text.starts_with('/') && !self.editor.text.contains(char::is_whitespace) {
+            self.menu = Some(Menu::Slash(
+                COMMANDS
+                    .iter()
+                    .filter(|(s, _)| s.starts_with(&self.editor.text))
+                    .map(|(s, _)| *s)
+                    .collect(),
+            ));
+        } else if let Some((start, query)) = paths::mention(&self.editor.text, self.editor.cursor)
+            && self.editor.is_plain(start)
+        {
+            self.index.refresh(self.root.clone(), self.denied.clone());
+            self.menu = Some(Menu::Paths {
+                start,
+                hits: paths::hits(&self.index.entries, query),
+            });
+        } else {
+            self.menu = None;
+        }
+    }
+    fn panel(&mut self, lines: Vec<String>) {
+        self.menu = Some(Menu::Panel(lines));
+        self.selected = 0;
+    }
+    fn start(&mut self, prompt: String, tx: &impl Fn(Command)) {
+        self.turn += 1;
+        self.ghost = None;
+        self.selection = Default::default();
+        self.model.begin(prompt.clone());
+        tx(Command::Submit {
+            prompt,
+            turn: self.turn,
+        });
+    }
+    fn prediction(&mut self, turn: u64, suggestion: Option<String>) {
+        if turn == self.turn && !self.model.active {
+            self.ghost = suggestion
+                .filter(|s| !s.trim().is_empty() && s.trim() != "NONE" && !s.contains('\n'));
+        }
+    }
+    fn submit(&mut self, tx: &impl Fn(Command)) -> bool {
+        let text = self.editor.text.trim();
+        match text {
+            "/quit" => return false,
+            "/simple" => self.model.simple = !self.model.simple,
+            "/new" if !self.model.active => {
+                self.model.clear();
+                self.turn += 1;
+                self.ghost = None;
+                tx(Command::Reset);
+            }
+            "/help" => self.panel(vec![
+                "Enter send · Shift+Enter newline".into(),
+                "Ctrl+O toggle Run · Ctrl+S toggle Simple mode".into(),
+                "PgUp/PgDn scroll · Esc cancel".into(),
+            ]),
+            "/status" => self.panel(vec![
+                format!("{} steps · {} Runs", self.model.steps, self.model.runs),
+                format!(
+                    "{} input · {} output tokens",
+                    self.model.usage.prompt_tokens, self.model.usage.completion_tokens
+                ),
+            ]),
+            _ if text.is_empty() => return true,
+            _ if self.model.active => {
+                self.queued.push_back(self.editor.take());
+                return true;
+            }
+            _ => {
+                let prompt = self.editor.take();
+                self.start(prompt, tx);
+                return true;
+            }
+        }
+        self.editor.clear();
+        true
+    }
+    fn scroll(&mut self, delta: isize) {
+        let max = self.total.saturating_sub(self.viewport);
+        let next = self.scroll_top.saturating_add_signed(delta).min(max);
+        self.scroll_top = next;
+        if next >= max && !self.selection.dragging && self.selection.range().is_none() {
+            self.model.follow();
+        } else {
+            self.model.offset = Some(next);
+        }
+    }
+    fn key(&mut self, k: KeyEvent, tx: &impl Fn(Command)) -> bool {
+        if k.kind == KeyEventKind::Release {
+            return true;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        if k.code == KeyCode::Tab
+            && self.menu.is_none()
+            && self.editor.text.is_empty()
+            && let Some(ghost) = self.ghost.take()
+        {
+            self.editor.insert(&ghost);
+            return true;
+        }
+        match (k.code, ctrl, shift) {
+            (KeyCode::Char('c'), true, _) | (KeyCode::Esc, _, _) => {
+                if self.menu.take().is_some() {
+                    return true;
+                }
+                if self.model.active {
+                    tx(Command::Cancel);
+                } else if ctrl {
+                    self.editor.clear();
+                }
+                return true;
+            }
+            (KeyCode::Char('d'), true, _) if self.editor.text.is_empty() && !self.model.active => {
+                return false;
+            }
+            (KeyCode::Char('u'), true, _) => {
+                self.editor.clear();
+                self.menu = None;
+                return true;
+            }
+            (KeyCode::Char('s'), true, _) => {
+                self.model.simple = !self.model.simple;
+                return true;
+            }
+            (KeyCode::Char('o'), true, _) => {
+                self.model.toggle_latest();
+                return true;
+            }
+            (KeyCode::PageUp, _, _) => {
+                self.scroll(-(self.viewport.max(2) as isize - 1));
+                return true;
+            }
+            (KeyCode::PageDown, _, _) => {
+                self.scroll(self.viewport.max(2) as isize - 1);
+                return true;
+            }
+            _ => {}
+        }
+        if let Some(menu) = &self.menu
+            && menu.len() > 0
+            && !matches!(menu, Menu::Panel(_))
+        {
+            match k.code {
+                KeyCode::Up => {
+                    self.selected = self.selected.saturating_sub(1);
+                    return true;
+                }
+                KeyCode::Down => {
+                    self.selected = (self.selected + 1).min(menu.len() - 1);
+                    return true;
+                }
+                KeyCode::Enter | KeyCode::Tab if !shift => match self.menu.take().unwrap() {
+                    Menu::Paths { start, hits } => {
+                        let e = &hits[self.selected];
+                        self.editor.replace(start, &e.insertion());
+                        if e.dir {
+                            self.update_menu();
+                        }
+                        return true;
+                    }
+                    Menu::Slash(hits) => {
+                        self.editor.clear();
+                        self.editor.insert(hits[self.selected]);
+                        return self.submit(tx);
+                    }
+                    Menu::Panel(_) => unreachable!(),
+                },
+                _ => {}
+            }
+        }
+        if matches!(self.menu, Some(Menu::Panel(_))) {
+            self.menu = None;
+        }
+        match (k.code, ctrl, shift) {
+            (KeyCode::Enter, false, true) | (KeyCode::Char('j'), true, _) => {
+                self.editor.insert("\n")
+            }
+            (KeyCode::Enter, _, _) => {
+                self.menu = None;
+                return self.submit(tx);
+            }
+            (KeyCode::Left, _, _) | (KeyCode::Char('b'), true, _) => self.editor.left(),
+            (KeyCode::Right, _, _) | (KeyCode::Char('f'), true, _) => self.editor.right(),
+            (KeyCode::Home, _, _) | (KeyCode::Char('a'), true, _) => self.editor.home(),
+            (KeyCode::End, _, _) | (KeyCode::Char('e'), true, _) => self.editor.end(),
+            (KeyCode::Backspace, _, _) => self.editor.backspace(),
+            (KeyCode::Delete, _, _) => self.editor.delete(),
+            (KeyCode::Up, _, _) => self.editor.vertical(self.width, true),
+            (KeyCode::Down, _, _) => self.editor.vertical(self.width, false),
+            (KeyCode::Char(c), false, _)
+                if !k
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::SUPER) =>
+            {
+                self.editor.insert(&c.to_string())
+            }
+            _ => return true,
+        }
+        self.update_menu();
+        true
+    }
+    fn point(&self, column: u16, row: u16) -> selection::Point {
+        (
+            (self.scroll_top + (row as usize).min(self.viewport.saturating_sub(1)))
+                .min(self.total.saturating_sub(1)),
+            (column as usize).saturating_sub(1),
+        )
+    }
+    fn copy_selection(&mut self) {
+        use base64::Engine;
+        use std::io::Write;
+        let rows: Vec<_> = self
+            .model
+            .rows(self.width + 4)
+            .iter()
+            .map(|r| r.line.to_string())
+            .collect();
+        if let Some(text) = self.selection.copy(&rows) {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+            let mut out = io::stdout().lock();
+            let _ = write!(out, "\x1b]52;c;{encoded}\x1b\\");
+            let _ = out.flush();
+        }
+    }
+    fn input(&mut self, input: Input, tx: &impl Fn(Command)) -> bool {
+        match input {
+            Input::Key(k) => return self.key(k, tx),
+            Input::Resize(_, _) => {
+                self.selection = Default::default();
+            }
+            Input::Paste(s) => {
+                self.menu = None;
+                self.editor
+                    .paste(&s.replace("\r\n", "\n").replace('\r', "\n"));
+            }
+            Input::Mouse(m) => match m.kind {
+                MouseEventKind::ScrollUp => self.scroll(-3),
+                MouseEventKind::ScrollDown => self.scroll(3),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.press = Some((m.column, m.row));
+                    self.dragging_thumb =
+                        m.column as usize == self.width + 5 && (m.row as usize) < self.viewport;
+                    if !self.dragging_thumb && (m.row as usize) < self.viewport {
+                        self.selection = selection::Selection {
+                            anchor: Some(self.point(m.column, m.row)),
+                            end: None,
+                            dragging: true,
+                        };
+                        self.model.offset = Some(self.scroll_top);
+                    } else {
+                        self.selection = Default::default();
+                    }
+                }
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    if self.dragging_thumb {
+                        let max = self.total.saturating_sub(self.viewport);
+                        let next = (m.row as usize * max / self.viewport.saturating_sub(1).max(1))
+                            .min(max);
+                        if next == max {
+                            self.model.follow();
+                        } else {
+                            self.model.offset = Some(next);
+                        }
+                    } else if self.selection.dragging {
+                        self.selection.end = Some(self.point(m.column, m.row));
+                    }
+                    self.press = None;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    if !self.dragging_thumb
+                        && self.press == Some((m.column, m.row))
+                        && let Some((Some(i), _)) = self.visible.get(m.row as usize)
+                    {
+                        self.model.toggle(*i);
+                    }
+                    if self.selection.dragging {
+                        let point = self.point(m.column, m.row);
+                        if self.selection.anchor != Some(point) {
+                            self.selection.end = Some(point);
+                        }
+                        self.selection.dragging = false;
+                        if self.selection.range().is_none() {
+                            self.selection = Default::default();
+                            if self.scroll_top == self.total.saturating_sub(self.viewport) {
+                                self.model.follow();
+                            }
+                        }
+                    }
+                    self.press = None;
+                    self.dragging_thumb = false;
+                }
+                MouseEventKind::Up(MouseButton::Right) => self.copy_selection(),
+                _ => {}
+            },
+            _ => {}
+        }
+        true
+    }
+    fn draw(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
+        execute!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+        let result = terminal
+            .draw(|f| {
+                let a = f.area();
+                let w = a.width as usize;
+                let h = a.height as usize;
+                if w < 8 || h < 4 {
+                    return;
+                }
+                self.width = w - 6;
+                let editor_rows = wrap(&self.editor.text, self.width);
+                let (cy, cx) = self.editor.position(&editor_rows);
+                let panel_h = self
+                    .menu
+                    .as_ref()
+                    .map_or(0, |m| m.len().min(h / 2).min(h.saturating_sub(4)));
+                let edit_h = editor_rows
+                    .len()
+                    .min((h - panel_h).saturating_sub(3).max(1))
+                    .min((h / 3).max(1));
+                self.editor.top = self.editor.top.min(cy).max((cy + 1).saturating_sub(edit_h));
+                let box_y = h - panel_h - edit_h - 2;
+                let mut status = self.model.status();
+                if !self.queued.is_empty() {
+                    status.push_str(&format!(" · {} queued", self.queued.len()));
+                }
+                let reserve = usize::from(h >= 8 || !status.is_empty());
+                self.viewport = box_y.saturating_sub(reserve + usize::from(!status.is_empty()));
+                let simple = self.model.simple;
+                let title = self.model.title.clone();
+                let offset = self.model.offset;
+                let rows = self.model.rows(w - 2);
+                self.total = rows.len();
+                let max = self.total.saturating_sub(self.viewport);
+                self.scroll_top = offset.unwrap_or(max).min(max);
+                self.visible.clear();
+                if rows.is_empty() && self.viewport > 0 {
+                    f.render_widget(
+                        Line::styled(fit(&title, w - 2), dim()),
+                        Rect::new(1, 0, a.width - 2, 1),
+                    );
+                }
+                for (y, row) in rows
+                    .into_iter()
+                    .skip(self.scroll_top)
+                    .take(self.viewport)
+                    .enumerate()
+                {
+                    self.visible.push((row.toggle, row.line.to_string()));
+                    f.render_widget(row.line.clone(), Rect::new(1, y as u16, a.width - 2, 1));
+                    if let Some(((first, start), (last, end))) = self.selection.range() {
+                        let index = self.scroll_top + y;
+                        if index >= first && index <= last {
+                            let lo = if index == first { start } else { 0 };
+                            let hi = if index == last { end + 1 } else { w - 2 };
+                            for col in lo.min(w - 2)..hi.min(w - 2) {
+                                f.buffer_mut()[(1 + col as u16, y as u16)]
+                                    .set_style(Style::default().add_modifier(Modifier::REVERSED));
+                            }
+                        }
+                    }
+                }
+                if max > 0 && self.viewport > 0 {
+                    let thumb = self.scroll_top * self.viewport.saturating_sub(1) / max;
+                    f.render_widget(
+                        Line::styled("▐", dim()),
+                        Rect::new(a.width - 1, thumb as u16, 1, 1),
+                    );
+                }
+                if reserve > 0 && !status.is_empty() && box_y > 0 {
+                    let style = if status.starts_with("Retrying") || status.contains("no progress")
+                    {
+                        Style::default().fg(Color::Yellow)
+                    } else {
+                        dim()
+                    };
+                    f.render_widget(
+                        Line::styled(fit(&status, w - 2), style),
+                        Rect::new(1, (box_y - 1) as u16, a.width - 2, 1),
+                    );
+                }
+                let mut frame = Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(dim());
+                if !simple && w > 12 {
+                    frame = frame.title_bottom(
+                        Line::styled(format!(" {} ", fit(&self.model_label, w - 8)), dim())
+                            .right_aligned(),
+                    );
+                }
+                f.render_widget(
+                    frame,
+                    Rect::new(0, box_y as u16, a.width, (edit_h + 2) as u16),
+                );
+                let y = box_y + 1;
+                if self.editor.text.is_empty() && (self.ghost.is_some() || !simple) {
+                    f.render_widget(
+                        Line::styled(
+                            fit(
+                                self.ghost
+                                    .as_deref()
+                                    .unwrap_or("Ask about this project · / for commands"),
+                                self.width,
+                            ),
+                            dim(),
+                        ),
+                        Rect::new(3, y as u16, self.width as u16, 1),
+                    );
+                } else {
+                    for (i, row) in editor_rows
+                        .iter()
+                        .skip(self.editor.top)
+                        .take(edit_h)
+                        .enumerate()
+                    {
+                        f.render_widget(
+                            Line::raw(row.text.clone()),
+                            Rect::new(3, (y + i) as u16, self.width as u16, 1),
+                        );
+                    }
+                }
+                if let Some(menu) = &self.menu {
+                    let top = self.selected.saturating_sub(panel_h.saturating_sub(1));
+                    for i in 0..panel_h {
+                        let index = top + i;
+                        let style = if index == self.selected && !matches!(menu, Menu::Panel(_)) {
+                            Style::default().add_modifier(Modifier::REVERSED)
+                        } else {
+                            Style::default()
+                        };
+                        f.render_widget(
+                            Line::styled(format!("  {}", fit(&menu.label(index), w - 4)), style),
+                            Rect::new(0, (h - panel_h + i) as u16, a.width, 1),
+                        );
+                    }
+                }
+                f.set_cursor_position((
+                    (3 + cx.min(self.width)) as u16,
+                    (y + cy - self.editor.top) as u16,
+                ));
+            })
+            .map(|_| ());
+        // Always release synchronized updates, including after a write error.
+        let end = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+        result?;
+        end?;
+        Ok(())
+    }
+}
+
+/// Run on the terminal thread. Model requests are exclusively the caller's responsibility.
+pub fn run(
+    root: PathBuf,
+    denied: Vec<PathBuf>,
+    label: String,
+    tx: impl Fn(Command),
+    rx: Receiver<Event>,
+) -> Result<()> {
+    #[cfg(unix)]
+    let signals = ExitSignal::install()?;
+    let _guard = ScreenGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut ui = Ui::new(root, denied, label);
+    let mut last = Instant::now();
+    let mut dirty = true;
+    loop {
+        #[cfg(unix)]
+        if signals.pending() {
+            tx(Command::Quit);
+            return Ok(());
+        }
+        // Bound each drain so a burst cannot starve input.
+        for _ in 0..256 {
+            match rx.try_recv() {
+                Ok(Event::Prediction { turn, suggestion }) => {
+                    ui.prediction(turn, suggestion);
+                    dirty = true;
+                }
+                Ok(event) => {
+                    let failed = matches!(&event, Event::End(Err(_)));
+                    ui.model.consume(event);
+                    if failed {
+                        let draft = std::mem::take(&mut ui.queued)
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !draft.is_empty() {
+                            ui.editor.insert(&draft);
+                        }
+                    } else if !ui.model.active
+                        && let Some(prompt) = ui.queued.pop_front()
+                    {
+                        ui.start(prompt, &tx);
+                    }
+                    dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        if ui.index.poll() && matches!(ui.menu, Some(Menu::Paths { .. })) {
+            ui.update_menu();
+            dirty = true;
+        }
+        if dirty || ui.model.active && last.elapsed() >= Duration::from_millis(100) {
+            ui.draw(&mut terminal)?;
+            dirty = false;
+            last = Instant::now();
+        }
+        if event::poll(Duration::from_millis(16))? {
+            for _ in 0..128 {
+                if !ui.input(event::read()?, &tx) {
+                    tx(Command::Quit);
+                    return Ok(());
+                }
+                dirty = true;
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prediction_is_only_an_editable_ghost_and_late_generations_are_dropped() {
+        let mut ui = Ui::new(".".into(), vec![], "mock".into());
+        let tx = |_: Command| panic!("accepting a prediction must not send");
+        ui.turn = 1;
+        ui.editor.insert("draft");
+        ui.prediction(1, Some("Check CI".into()));
+        assert_eq!(ui.editor.text, "draft");
+        ui.editor.clear();
+        ui.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+        assert_eq!(ui.editor.text, "Check CI");
+        assert!(ui.ghost.is_none());
+        ui.editor.clear();
+        ui.turn = 2;
+        ui.prediction(1, Some("late".into()));
+        assert!(ui.ghost.is_none());
+        ui.prediction(2, Some("NONE".into()));
+        assert!(ui.ghost.is_none());
+        ui.prediction(2, Some("next".into()));
+        assert_eq!(ui.ghost.as_deref(), Some("next"));
+        ui.model.active = true;
+        ui.prediction(2, Some("during turn".into()));
+        assert_eq!(ui.ghost.as_deref(), Some("next"));
+    }
+}

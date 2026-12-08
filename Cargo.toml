@@ -33,6 +33,11 @@ globset = "0.4.22"
 regex = "1.13.2"
 sha2 = "0.10.9"
 memchr = "2.8.4"
+crossterm = { version = "0.28", default-features = false, features = ["bracketed-paste", "events", "windows"] }
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+unicode-segmentation = { version = "1", default-features = false }
+unicode-width = { version = "0.2", default-features = false }
+pulldown-cmark = { version = "0.12", default-features = false }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
@@ -47,3 +52,4 @@ strip = true
 
 [target."cfg(unix)".dependencies]
 nix = { version = "0.32.0", features = ["term"] }
+signal-hook = { version = "0.3", default-features = false }

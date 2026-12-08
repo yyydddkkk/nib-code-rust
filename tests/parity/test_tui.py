@@ -1,0 +1,310 @@
+"""Offline TUI PTY cases with an isolated home and a gated local provider."""
+import base64
+import contextlib
+import re
+import signal
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from tui_screen import screen
+
+BIN = Path(os.environ.get("NIB_TEST_BIN", Path(__file__).resolve().parents[2] / "target/debug/nib")).resolve()
+if os.name == "posix":
+    import fcntl
+    import pty
+    import select
+    import struct
+    import termios
+
+
+class Terminal:
+    def __init__(self, root, env):
+        self.master, self.slave = pty.openpty()
+        self.size(120, 32)
+        self.before = termios.tcgetattr(self.slave)
+        self.child = subprocess.Popen([str(BIN)], cwd=root, env=env, stdin=self.slave,
+                                      stdout=self.slave, stderr=self.slave)
+        self.data = bytearray()
+        self.width, self.height = 120, 32
+
+    def size(self, width, height):
+        self.width, self.height = width, height
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+
+    def send(self, text):
+        os.write(self.master, text.encode())
+
+    def read(self):
+        while select.select([self.master], [], [], 0)[0]:
+            try:
+                self.data.extend(os.read(self.master, 65536))
+            except OSError:
+                break
+        return bytes(self.data)
+
+    def rows(self):
+        return screen(self.read(), self.width, self.height)
+
+    def wait(self, predicate, message):
+        until = time.monotonic() + 5
+        while time.monotonic() < until:
+            if predicate():
+                return
+            if self.child.poll() is not None:
+                break
+            time.sleep(.02)
+        raise AssertionError(f"{message}: {self.child.poll()}\n" + "\n".join(self.rows()) + repr(self.data[-1000:]))
+
+    def shown(self, text):
+        return any(text in row for row in self.rows())
+
+    def expect(self, text):
+        self.wait(lambda: self.shown(text), text)
+
+    def close(self):
+        try:
+            if self.child.poll() is None:
+                self.child.terminate()
+            self.child.wait(timeout=5)
+        finally:
+            os.close(self.master)
+            os.close(self.slave)
+
+
+@contextlib.contextmanager
+def fixture(replies):
+    requests = []
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            reply = replies.pop(0)
+            if callable(reply):
+                reply(self)
+            else:
+                raw = json.dumps(reply).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    with tempfile.TemporaryDirectory(prefix="nib-tui-") as tmp:
+        root = Path(tmp) / "project"
+        root.mkdir()
+        home = Path(tmp) / "home"
+        home.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("NIB_", "XDG_"))}
+        env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), NIB_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
+                   NIB_MODEL="mock-view-model", NIB_API_KEY="test-only", NO_PROXY="127.0.0.1",
+                   TERM="xterm-256color", TERM_PROGRAM="Apple_Terminal")
+        terminal = Terminal(root, env)
+        try:
+            terminal.expect("Ask about this project")
+            yield terminal, root, requests
+        finally:
+            terminal.close()
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+
+def answer(text):
+    return {"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
+
+
+def mouse(button, col, row, release=False):
+    return f"\x1b[<{button};{col+1};{row+1}{'m' if release else 'M'}"
+
+
+@unittest.skipUnless(os.name == "posix", "PTY fixtures require POSIX; Windows native runner pending")
+class TuiTest(unittest.TestCase):
+    def test_at_files(self):
+        with fixture([answer("done")]) as (t, root, requests):
+            (root / "src").mkdir()
+            (root / "src/alpha.zig").touch()
+            (root / "src/beta.zig").touch()
+            (root / "ignored").mkdir()
+            (root / "ignored/x.zig").touch()
+            (root / ".gitignore").write_text("ignored/\n")
+            (root / "my dir").mkdir()
+            (root / "my dir/a b.txt").touch()
+            (root / ".env").touch()
+            t.send("look at a@b.com ")
+            t.expect("look at a@b.com")
+            self.assertFalse(t.shown("src/"))
+            t.send("@sr")
+            t.expect("src/")
+            self.assertFalse(t.shown("ignored"))
+            t.send("\t")
+            t.send("al")
+            t.wait(lambda: t.shown("src/alpha.zig") and not t.shown("src/beta.zig"), "filtered candidate")
+            t.send("\r")
+            t.expect("@src/alpha.zig")
+            self.assertEqual(requests, [])
+            t.send("please\r")
+            t.expect("done")
+            self.assertEqual(requests[0]["messages"][-1]["content"], "look at a@b.com @src/alpha.zig please")
+
+    def test_incremental_stream(self):
+        reasoning = threading.Event()
+        more = threading.Event()
+        end = threading.Event()
+        def stream(h):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.send_header("Connection", "close")
+            h.end_headers()
+            def delta(value):
+                h.wfile.write(("data: " + json.dumps(value) + "\n\n").encode())
+                h.wfile.flush()
+            delta({"choices": [{"delta": {"reasoning_content": "hidden thinking"}}]})
+            if not reasoning.wait(5):
+                return
+            delta({"choices": [{"delta": {"content": "STREAM_BEGIN "}}]})
+            if not more.wait(5):
+                return
+            for _ in range(30):
+                delta({"choices": [{"delta": {"content": "word English 中文\n" * 30}}]})
+            delta({"choices": [{"delta": {"content": "PAUSED_TAIL"}}]})
+            if not end.wait(5):
+                return
+            delta({"choices": [{"delta": {"content": " STREAM_END"}, "finish_reason": "stop"}]})
+            h.wfile.write(b"data: [DONE]\n\n")
+            h.wfile.flush()
+        try:
+            with fixture([stream]) as (t, _, requests):
+                t.send("stream test\r")
+                t.expect("Thinking")
+                self.assertFalse(t.shown("hidden thinking"))
+                reasoning.set()
+                t.expect("STREAM_BEGIN")
+                t.expect("Generating response")
+                t.send("\x1b[200~live-draft\x1b[201~")
+                t.expect("live-draft")
+                more.set()
+                t.expect("PAUSED_TAIL")
+                self.assertFalse(end.is_set())
+                t.send("x")
+                t.expect("live-draftx")
+                end.set()
+                t.expect("STREAM_END")
+                self.assertEqual(len(requests), 1)
+        finally:
+            reasoning.set()
+            more.set()
+            end.set()
+
+    def test_large_paste_and_editor(self):
+        with fixture([answer("done")]) as (t, _, requests):
+            payload = "long 中文 line\n" * 500 + "last marker"
+            before = len(t.read())
+            t.send("\x1b[200~" + payload + "\x1b[201~")
+            t.expect("[Pasted #1")
+            frames = t.read()[before:].count(b"\x1b[?2026h")
+            self.assertLessEqual(frames, 6, frames)
+            self.assertEqual(requests, [])
+            t.send("\r")
+            t.expect("done")
+            self.assertEqual(requests[0]["messages"][-1]["content"], payload)
+
+    def test_simple_mode_and_recovery(self):
+        with fixture([answer("First answer"), answer("Second answer")]) as (t, _, _):
+            t.send("First prompt\r")
+            t.expect("First answer")
+            t.send("Second prompt\r")
+            t.expect("Second answer")
+            t.send("Frst draft" + "\x1b[D" * 10 + "\x1b[C" + "i")
+            t.expect("First draft")
+            t.send("\x13")
+            t.wait(lambda: t.rows()[-1] == "╰" + "─" * 118 + "╯", "Simple border")
+            self.assertTrue(t.shown("First draft"))
+            t.send("\x13")
+            t.wait(lambda: "mock-view-model" in t.rows()[-1], "Normal border")
+            self.assertTrue(t.shown("First answer") and t.shown("Second answer"))
+            t.send("\x03")
+            t.send("/quit\r")
+            t.child.wait(timeout=5)
+            self.assertEqual(t.child.returncode, 0)
+            self.assertEqual(termios.tcgetattr(t.slave), t.before)
+            self.assertIn(b"\x1b[?1049l", t.read())
+
+    def test_scrollbar_drag(self):
+        with fixture([answer("\n".join(f"- line-{i:03}" for i in range(80)))]) as (t, _, _):
+            t.send("mouse test\r")
+            t.expect("line-079")
+            row = next(i for i, r in enumerate(t.rows()) if r.endswith("▐"))
+            t.send(mouse(0,119,row) + mouse(32,119,0) + mouse(0,119,0,True))
+            t.expect("mouse test")
+            t.send(mouse(0,119,0) + mouse(32,118,31) + mouse(0,118,31,True))
+            t.expect("line-079")
+
+    def test_cross_screen_selection(self):
+        with fixture([answer("\n".join(f"- line-{i:03}" for i in range(80)))]) as (t, _, _):
+            t.send("mouse test\r")
+            t.expect("line-079")
+            start = len(t.read())
+            t.send(mouse(0,1,20) + mouse(64,1,10)*10 + mouse(32,8,1) + mouse(0,8,1,True))
+            time.sleep(.1)
+            self.assertNotIn(b"\x1b]52;c;", t.read()[start:])
+            t.send(mouse(2,8,1) + mouse(2,8,1,True))
+            t.wait(lambda: b"\x1b]52;c;" in t.read()[start:], "explicit copy")
+            matches = re.findall(rb"\x1b\]52;c;([A-Za-z0-9+/=]*)\x1b\\", t.read()[start:])
+            copied = base64.b64decode(matches[-1]).decode()
+            numbers = list(map(int,re.findall(r"line-(\d{3})",copied)))
+            self.assertGreater(len(numbers),32,copied)
+            self.assertEqual(numbers,list(range(numbers[0],numbers[-1]+1)),copied)
+
+    def test_apple_terminal_wide_text_and_resize(self):
+        with fixture([answer("Answer 中文回复 end\\n\\n纯中文的一行。".replace("\\n","\n"))]) as (t, _, _):
+            t.send("Prompt 中文输入 end\r")
+            t.expect("Answer 中文回复 end")
+            t.expect("纯中文的一行。")
+            self.assertTrue(t.shown("Prompt 中文输入 end"))
+            self.assertNotIn(b"\x1b]66;w=2;",t.read())
+            self.assertNotRegex(t.read(),rb"\x1b\[48[:;]2[:;]")
+            t.size(60,20)
+            t.child.send_signal(signal.SIGWINCH)
+            t.wait(lambda: "mock-view-model" in t.rows()[-1], "resized input border")
+            t.send("draft")
+            t.expect("draft")
+
+    def test_native_signal_recovers_terminal(self):
+        with fixture([]) as (t, _, _):
+            t.child.send_signal(signal.SIGTERM)
+            t.child.wait(timeout=5)
+            self.assertEqual(termios.tcgetattr(t.slave), t.before)
+            self.assertIn(b"\x1b[?1049l",t.read())
+
+    def test_click_and_ctrl_o_open_single_runs(self):
+        def run(code, ident):
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": [
+                {"id": ident, "type": "function", "function": {"name": "run", "arguments": json.dumps({"code": code})}}]},
+                "finish_reason": "tool_calls"}]}
+        with fixture([run("console.log('out-one'); 42", "one"), answer("first-done"),
+                      run("console.log('out-two'); 43", "two"), answer("second-done")]) as (t, _, _):
+            t.send("one\r")
+            t.expect("first-done")
+            t.send("two\r")
+            t.expect("second-done")
+            self.assertFalse(t.shown("Script"))
+            row = next(i for i,r in enumerate(t.rows()) if r.strip() == "Run")
+            t.send(mouse(0,4,row)+mouse(0,4,row,True))
+            t.expect("out-one")
+            self.assertFalse(t.shown("out-two"))
+            t.send("\x0f")
+            t.expect("out-two")
+
+
+if __name__ == "__main__":
+    unittest.main()
