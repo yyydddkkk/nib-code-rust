@@ -125,6 +125,11 @@ fn compare(before: &[u8], after: &[u8]) -> (usize, usize, Preview) {
     (added, removed, preview)
 }
 
+pub(super) fn preview(before: &[u8], after: &[u8]) -> (usize, usize, String) {
+    let (added, removed, preview) = compare(before, after);
+    (added, removed, preview.format())
+}
+
 #[derive(Default)]
 pub(super) struct Tracker(Vec<(PathBuf, usize, usize, bool, Preview)>);
 impl Tracker {

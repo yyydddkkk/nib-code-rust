@@ -1,5 +1,6 @@
 //! Workspace file services. The caller supplies authority, cancellation and Run/Turn lifetime.
 mod diff;
+pub mod inspection;
 mod path;
 mod read;
 pub use diff::Change;
