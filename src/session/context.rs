@@ -252,11 +252,24 @@ impl CompactPlan {
             return None;
         }
         let mut cut = end;
-        let remaining = (available - summary_tokens).min(2048);
-        for &start in ends[..ends.len() - 1].iter().rev() {
-            if estimate(&history[start..end]) > remaining {
+        let mut remaining = (available - summary_tokens).min(2048);
+        // Retain a contiguous suffix by message groups, not just Step ends.
+        // A user request can fit even when the preceding Step cannot. A Run's
+        // assistant and all its tool results must always travel together.
+        for start in (ends[0]..end).rev() {
+            if matches!(history[start], Message::Tool { .. }) {
+                continue;
+            }
+            let credit = if pinned == Some(start) {
+                estimate(&history[start..start + 1])
+            } else {
+                0
+            };
+            let cost = estimate(&history[start..cut]).saturating_sub(credit);
+            if cost > remaining {
                 break;
             }
+            remaining -= cost;
             cut = start;
         }
         Some(Self {
