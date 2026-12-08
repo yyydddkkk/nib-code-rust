@@ -1,0 +1,227 @@
+//! Local extension metadata. No transport, process, credential or Run bindings.
+mod config;
+mod plugin;
+mod skills;
+#[cfg(test)]
+mod tests;
+
+pub use config::{Server, Settings};
+pub use plugin::Package;
+pub use skills::{Diagnostic, Skill};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+const TEXT_LIMIT: usize = 64 * 1024;
+const JSON_LIMIT: usize = 1024 * 1024;
+const ENTRY_LIMIT: usize = 10_000;
+
+fn read_text(path: &Path, cap: usize) -> Result<String> {
+    ensure!(fs::metadata(path)?.is_file(), "Not a regular file");
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take((cap + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= cap, "FileTooLarge");
+    String::from_utf8(bytes).context("InvalidUtf8")
+}
+
+fn entries(path: &Path) -> Result<Vec<fs::DirEntry>> {
+    let mut result = Vec::new();
+    for entry in fs::read_dir(path)? {
+        ensure!(result.len() < ENTRY_LIMIT, "TooManyEntries");
+        result.push(entry?);
+    }
+    result.sort_by_key(|entry| entry.file_name());
+    Ok(result)
+}
+
+fn bare_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+
+fn valid_package_name(name: &str) -> bool {
+    bare_name(name) && name.len() <= 100 && name.as_bytes()[0].is_ascii_alphanumeric()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Snapshot {
+    /// All native skills and only enabled package entries (including manual-only entries).
+    pub skills: Vec<Skill>,
+    pub indexed: Vec<String>,
+    pub skipped: Vec<Diagnostic>,
+    pub missing: Vec<String>,
+    pub installed: Vec<String>,
+    pub enabled_plugins: Vec<Package>,
+    /// Declarations only. No connections or schemas have been discovered.
+    pub servers: Vec<Server>,
+}
+
+impl Snapshot {
+    /// Paths are deliberately explicit; the extension service never looks up HOME.
+    pub fn load(home: &Path, user_home: &Path, project: &Path) -> Result<Self> {
+        let settings = match read_text(&home.join("config.toml"), JSON_LIMIT) {
+            Ok(text) => Settings::parse(&text)?,
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Settings::default()
+            }
+            Err(e) => return Err(e),
+        };
+        let (mut skills, mut skipped) = skills::discover(&[
+            user_home.join(".agents/skills"),
+            home.join("skills"),
+            project.join(".agents/skills"),
+            project.join(".nib/skills"),
+        ])?;
+        let installed = plugin::installed_names(home)?;
+        let mut enabled_plugins = Vec::new();
+        let mut servers: BTreeMap<_, _> = settings
+            .servers
+            .iter()
+            .map(|s| (s.id.clone(), s.clone()))
+            .collect();
+        for name in &settings.plugins {
+            let package = plugin::registered(home, name)
+                .with_context(|| format!("Plugin {name} unavailable"))?;
+            for skill in &package.skills {
+                ensure!(!skills.contains_key(&skill.name), "PluginSkillNameConflict");
+                skills.insert(skill.name.clone(), skill.clone());
+            }
+            for server in &package.servers {
+                ensure!(!servers.contains_key(&server.id), "PluginMcpNameConflict");
+                servers.insert(server.id.clone(), server.clone());
+            }
+            enabled_plugins.push(package);
+        }
+        let indexed = skills
+            .values()
+            .filter(|s| {
+                !s.disabled && (s.plugin_root.is_some() || settings.skills.contains(&s.name))
+            })
+            .map(|s| s.name.clone())
+            .collect();
+        let missing = settings
+            .skills
+            .iter()
+            .filter(|name| !skills.contains_key(*name))
+            .cloned()
+            .collect();
+        for skill in skills
+            .values()
+            .filter(|s| s.disabled && s.plugin_root.is_none())
+        {
+            skipped.push(Diagnostic {
+                path: skill.location.clone(),
+                reason: "disable-model-invocation".into(),
+            });
+        }
+        Ok(Self {
+            skills: skills.into_values().collect(),
+            indexed,
+            skipped,
+            missing,
+            installed,
+            enabled_plugins,
+            servers: servers.into_values().filter(|s| s.enabled).collect(),
+        })
+    }
+
+    /// Pure rendering of frozen metadata. Does not read skill bodies.
+    pub fn append_index(&self, base: &str) -> String {
+        if self.indexed.is_empty() {
+            return base.into();
+        }
+        let selected: BTreeSet<_> = self.indexed.iter().collect();
+        let mut out = format!(
+            "{base}\n\nUse tools.read to load a skill's SKILL.md when the task matches its description.\nResolve relative paths against the skill's directory (parent of SKILL.md).\n\n<available_skills>\n"
+        );
+        for skill in self.skills.iter().filter(|s| selected.contains(&s.name)) {
+            use std::fmt::Write;
+            let _ = write!(
+                out,
+                "  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n",
+                escape(&skill.name),
+                escape(&skill.description),
+                escape(&skill.location.to_string_lossy())
+            );
+            if let Some(root) = &skill.plugin_root {
+                let _ = writeln!(
+                    out,
+                    "    <plugin_root>{}</plugin_root>",
+                    escape(&root.to_string_lossy())
+                );
+            }
+            out.push_str("  </skill>\n");
+        }
+        out.push_str("</available_skills>");
+        out
+    }
+
+    /// Identify explicit, exact mentions without reading or executing anything.
+    pub fn mentioned(&self, text: &str) -> Vec<&Skill> {
+        let mut seen = BTreeSet::new();
+        let mut result = Vec::new();
+        for (i, c) in text.char_indices() {
+            if c != '$' || (i != 0 && !text[..i].ends_with(char::is_whitespace)) {
+                continue;
+            }
+            let name: String = text[i + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+                .collect();
+            if seen.insert(name.clone())
+                && let Some(skill) = self.skills.iter().find(|s| s.name == name)
+            {
+                result.push(skill);
+            }
+        }
+        result
+    }
+
+    pub fn command(&self, text: &str) -> Option<&Skill> {
+        let name = text.strip_prefix('/')?.split_whitespace().next()?;
+        self.skills
+            .iter()
+            .find(|s| s.plugin_root.is_some() && s.name == name)
+    }
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Explicit diagnostic entry point, separate from Session/model startup.
+pub fn cli(args: &[String]) -> Result<()> {
+    match args {
+        [cmd, home, user_home, project] if cmd == "snapshot" => {
+            let absolute = |p: &str| -> Result<PathBuf> { Ok(fs::canonicalize(p)?) };
+            let snapshot =
+                Snapshot::load(&absolute(home)?, &absolute(user_home)?, &absolute(project)?)?;
+            println!("{}", serde_json::to_string(&snapshot)?);
+        }
+        [cmd, path] if cmd == "manifest" => println!(
+            "{}",
+            serde_json::to_string(&Package::load(Path::new(path))?)?
+        ),
+        _ => anyhow::bail!(
+            "Usage: nib extensions snapshot <nib-home> <user-home> <project> | manifest <directory>"
+        ),
+    }
+    Ok(())
+}
