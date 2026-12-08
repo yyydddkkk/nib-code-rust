@@ -20,6 +20,13 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hickory-resolver = "0.25"
 tower-service = "0.3"
 tokio = { version = "1", features = ["rt", "macros", "time", "net", "sync"] }
+crossterm = { version = "0.28", default-features = false, features = ["bracketed-paste", "events", "windows"] }
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+unicode-segmentation = { version = "1", default-features = false }
+unicode-width = { version = "0.2", default-features = false }
+ignore = { version = "0.4", default-features = false }
+pulldown-cmark = { version = "0.12", default-features = false }
+base64 = "0.23"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
@@ -31,3 +38,6 @@ debug = 1
 [profile.release]
 lto = "thin"
 strip = true
+
+[target."cfg(unix)".dependencies]
+signal-hook = { version = "0.3", default-features = false }

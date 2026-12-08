@@ -1,6 +1,7 @@
 mod provider;
 mod sandbox;
 mod session;
+mod tui;
 
 use anyhow::{Context, Result, bail, ensure};
 use provider::{ChatCompletions, Limits, StreamEvent};
@@ -84,6 +85,10 @@ fn entry() -> Result<()> {
                 }
                 Err(error) => return Err(error),
             }
+        }
+        None if io::stdin().is_terminal() && io::stdout().is_terminal() => {
+            let (session, effort) = connect(None)?;
+            interactive_tui(session, effort, cancellation()?)?;
         }
         None => interactive(connect(None)?.0, cancellation()?)?,
         _ => bail!("invalid arguments; see --help"),
@@ -180,6 +185,68 @@ fn duration_env(name: &str, default: Duration) -> Result<Duration> {
         .with_context(|| format!("invalid {name}"))?;
     ensure!(seconds > 0, "{name} must be positive");
     Ok(Duration::from_secs(seconds))
+}
+
+// Thin adapter: Session runs on its own thread; the TUI only consumes events
+// and emits commands. Cancellation must not wait behind a blocking Turn.
+fn interactive_tui(
+    mut session: Session<ChatCompletions>,
+    effort: String,
+    cancel: Arc<AtomicBool>,
+) -> Result<()> {
+    use std::sync::mpsc;
+    let (commands, work) = mpsc::channel();
+    let (events, receive) = mpsc::channel();
+    let root = env::current_dir()?;
+    let label = format!("{} · {}", env::var("NIB_MODEL")?, effort);
+    let worker_cancel = cancel.clone();
+    let worker = std::thread::spawn(move || {
+        for command in work {
+            match command {
+                tui::Command::Submit { prompt, turn } => {
+                    // The generation tags future asynchronous prediction replies.
+                    debug_assert!(turn > 0);
+                    let result =
+                        session.turn(prompt, &worker_cancel, &mut TurnStats::default(), |event| {
+                            if let Some(event) = tui::Event::from_session(event) {
+                                let _ = events.send(event);
+                            }
+                        });
+                    if events
+                        .send(tui::Event::End(result.map_err(|e| format!("{e:#}"))))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                tui::Command::Reset => session.reset(),
+                tui::Command::Quit => break,
+                tui::Command::Cancel => {}
+            }
+        }
+    });
+    let result = tui::run(
+        root,
+        vec![],
+        label,
+        |command| match command {
+            tui::Command::Cancel => cancel.store(true, Ordering::Release),
+            tui::Command::Submit { .. } => {
+                cancel.store(false, Ordering::Release);
+                let _ = commands.send(command);
+            }
+            _ => {
+                let _ = commands.send(command);
+            }
+        },
+        receive,
+    );
+    cancel.store(true, Ordering::Release);
+    drop(commands);
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("Session worker panicked"))?;
+    result
 }
 
 fn interactive(mut session: Session<ChatCompletions>, cancel: Arc<AtomicBool>) -> Result<()> {
