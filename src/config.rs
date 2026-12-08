@@ -771,19 +771,33 @@ impl FileConfig {
 
 /// Explicit home; no ambient credential/config reads.
 pub fn load(env: &Env, home: &Path, cli_effort: Option<Effort>) -> Result<Resolved> {
+    load_session(env, home, cli_effort, None)
+}
+
+/// Resolve a persisted service/model through the same config and credential lookup.
+pub fn load_session(
+    env: &Env,
+    home: &Path,
+    cli_effort: Option<Effort>,
+    session: Option<(&str, Option<&str>)>,
+) -> Result<Resolved> {
     let file = FileConfig::load(home)?;
     let nib = Store::load(&home.join("auth.json")).unwrap_or_default();
     let codex = codex_home(env)
         .ok()
         .and_then(|p| Store::load(&p.join("auth.json")).ok())
         .unwrap_or_default();
-    file.startup(
+    let lookup = Lookup {
         env,
-        &Lookup {
-            env,
-            nib: &nib,
-            codex: &codex,
-        },
-        cli_effort,
-    )
+        nib: &nib,
+        codex: &codex,
+    };
+    let current = file.startup(env, &lookup, cli_effort)?;
+    if let Some((provider, model)) = session
+        && (provider != current.provider || model.is_some_and(|m| m != current.model))
+    {
+        file.resume(env, &lookup, &current, provider, model, cli_effort)
+    } else {
+        Ok(current)
+    }
 }

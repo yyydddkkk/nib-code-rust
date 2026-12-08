@@ -4,7 +4,7 @@ mod sandbox;
 mod session;
 mod tui;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use provider::{ChatCompletions, Limits, Protocol, StreamEvent, WireConfig};
 use serde_json::{Value, json};
 use session::{Session, SessionEvent, TurnStats};
@@ -46,7 +46,7 @@ fn entry() -> Result<()> {
         cli::Command::Replay(args) => nib::replay::cli(&args)?,
         cli::Command::Logout(args) => nib::auth::cli::logout(&env::vars().collect(), &args)?,
         cli::Command::ConfigShow => {
-            let cfg = effective_config(None)?;
+            let cfg = effective_config(None, None)?;
             println!(
                 "{}",
                 json!({"provider":cfg.provider,"protocol":cfg.protocol,"model":cfg.model,
@@ -145,7 +145,10 @@ fn cancellation() -> Result<Arc<AtomicBool>> {
     Ok(cancel)
 }
 
-fn effective_config(effort: Option<&str>) -> Result<nib::config::Resolved> {
+fn effective_config(
+    effort: Option<&str>,
+    session: Option<(&str, Option<&str>)>,
+) -> Result<nib::config::Resolved> {
     use nib::{
         auth::{Lookup, Store},
         config::{self, Effort, Env, FileConfig},
@@ -154,7 +157,8 @@ fn effective_config(effort: Option<&str>) -> Result<nib::config::Resolved> {
     let effort = effort.map(Effort::parse).transpose()?;
     // Keep the original prototype's explicit endpoint-only invocation isolated
     // from ambient credential files until the full CLI is integrated.
-    if !env.contains_key("NIB_PROVIDER")
+    if session.is_none_or(|(provider, _)| provider == "chat_completions")
+        && !env.contains_key("NIB_PROVIDER")
         && env.get("NIB_BASE_URL").is_some_and(|v| !v.is_empty())
         && env.get("NIB_MODEL").is_some_and(|v| !v.is_empty())
         && env
@@ -163,17 +167,22 @@ fn effective_config(effort: Option<&str>) -> Result<nib::config::Resolved> {
     {
         env.insert("NIB_PROVIDER".into(), "chat_completions".into());
         let store = Store::default();
-        return FileConfig::default().resolve(
-            &env,
-            &Lookup {
-                env: &env,
-                nib: &store,
-                codex: &store,
-            },
-            effort,
-        );
+        let file = FileConfig::default();
+        let lookup = Lookup {
+            env: &env,
+            nib: &store,
+            codex: &store,
+        };
+        let current = file.resolve(&env, &lookup, effort)?;
+        return if let Some((provider, model)) = session
+            && model.is_some_and(|m| m != current.model)
+        {
+            file.resume(&env, &lookup, &current, provider, model, effort)
+        } else {
+            Ok(current)
+        };
     }
-    config::load(&env, &config::home(&env)?, effort)
+    config::load_session(&env, &config::home(&env)?, effort, session)
 }
 
 fn connect(
@@ -183,7 +192,7 @@ fn connect(
     let home = nib::config::home(&env::vars().collect())?;
     let cwd = env::current_dir()?;
     let directory = home.join("sessions");
-    let resumed = match resume {
+    let mut resumed = match resume {
         Some(Resume::Latest) => Some(session::log::Log::resume(
             &directory,
             &session::log::Log::latest(&directory, &cwd)?,
@@ -191,16 +200,18 @@ fn connect(
         Some(Resume::Id(id)) => Some(session::log::Log::resume(&directory, id)?),
         None => None,
     };
-    let mut cfg = effective_config(effort)?;
-    if let Some((log, _)) = &resumed {
-        ensure!(
-            log.header["provider"] == cfg.provider,
-            "resumed provider differs from selected provider"
-        );
-        cfg.model = log.header["model"]
+    let persisted = resumed.as_ref().map(|(log, _)| {
+        let provider = log.header["custom_provider"]
             .as_str()
-            .context("missing Session model")?
-            .to_owned();
+            .or_else(|| log.header["provider"].as_str())
+            .unwrap_or("chat_completions");
+        (provider, log.header["model"].as_str())
+    });
+    let cfg = effective_config(effort, persisted)?;
+    if let Some((log, _)) = &mut resumed {
+        // Session settings and future commits must label the resolved identity.
+        log.header["provider"] = json!(cfg.provider);
+        log.header["model"] = json!(cfg.model);
     }
     let model = cfg.model.clone();
     ensure!(

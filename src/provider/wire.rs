@@ -62,9 +62,15 @@ fn responses(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<
                 {
                     // Normalized ordered output keeps phases and encrypted reasoning.
                     for item in &c.items {
-                        input.push(normalize(item)?);
+                        input.push(if c.includes_output {
+                            normalize(item)?
+                        } else {
+                            item.clone()
+                        });
                     }
-                    continue;
+                    if c.includes_output {
+                        continue;
+                    }
                 }
                 if let Some(text) = content.as_ref().filter(|t| !t.is_empty()) {
                     input.push(json!({"role":"assistant","content":text}));
@@ -194,12 +200,11 @@ fn anthropic(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<
                 ..
             } => {
                 let mut blocks = Vec::new();
-                if let Some(c) = continuation
-                    .as_ref()
-                    .filter(|c| p.matches(c) && !c.items.is_empty())
-                {
+                let matching = continuation.as_ref().filter(|c| p.matches(c));
+                if let Some(c) = matching {
                     blocks.clone_from(&c.items);
-                } else {
+                }
+                if matching.is_none_or(|c| !c.includes_output || c.items.is_empty()) {
                     if let Some(text) = content.as_ref().filter(|t| !t.is_empty()) {
                         blocks.push(json!({"type":"text","text":text}));
                     }

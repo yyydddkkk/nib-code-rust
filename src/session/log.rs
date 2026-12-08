@@ -60,31 +60,97 @@ pub fn messages_to_log(messages: &[Message], model: &str) -> Result<Value> {
     let mut result = serde_json::to_value(messages)?;
     for msg in result.as_array_mut().unwrap() {
         let obj = msg.as_object_mut().unwrap();
-        if obj.get("continuation").is_some_and(|c| {
-            c["protocol"] == "chat_completions" && c["items"].as_array().is_some_and(Vec::is_empty)
-        }) {
-            obj.remove("continuation");
-        }
-        if let Some(reasoning) = obj.remove("reasoning_content") {
+        // Only Chat uses a text reasoning payload for continuation. In other
+        // protocols the ordered native items are authoritative; a separate
+        // reasoning_content string is display text, not the opaque payload.
+        let chat = obj
+            .get("continuation")
+            .is_none_or(|c| c["protocol"] == "chat_completions");
+        if chat && let Some(reasoning) = obj.remove("reasoning_content") {
+            let (provider, origin) = obj
+                .get("continuation")
+                .map(|c| {
+                    (
+                        c["provider"].as_str().unwrap_or("chat_completions"),
+                        c["model"].as_str().unwrap_or(model),
+                    )
+                })
+                .unwrap_or(("chat_completions", model));
             obj.insert(
                 "reasoning".into(),
-                json!({"provider":"chat_completions", "model":model, "data":reasoning}),
+                json!({"provider":provider, "model":origin, "data":reasoning}),
             );
+        }
+        // Empty Chat continuations carry no replay data unless there is reasoning.
+        if !obj.contains_key("reasoning")
+            && obj.get("continuation").is_some_and(|c| {
+                c["protocol"] == "chat_completions"
+                    && c["items"].as_array().is_some_and(Vec::is_empty)
+            })
+        {
+            obj.remove("continuation");
         }
     }
     Ok(result)
 }
 
-fn decode_messages(value: &Value, model: &str) -> Result<Vec<Message>> {
+fn decode_messages(value: &Value, record: &Value, session_model: &str) -> Result<Vec<Message>> {
+    use crate::provider::Protocol;
     let mut messages = value.as_array().context("missing messages")?.clone();
     for msg in &mut messages {
         let obj = msg.as_object_mut().context("invalid message")?;
-        if let Some(reasoning) = obj.remove("reasoning")
-            && reasoning["provider"] == "chat_completions"
-            && (reasoning["model"].is_null() || reasoning["model"] == model)
-            && let Some(data) = reasoning["data"].as_str()
+        let mut reasoning = obj.remove("reasoning");
+        // Pinned Zig logs prefer a valid legacy string over the newer field.
+        if let Some(raw) = obj.remove("reasoning_content")
+            && raw.is_string()
         {
-            obj.insert("reasoning_content".into(), json!(data));
+            reasoning = Some(json!({"provider":"chat_completions","data":raw}));
+        }
+        if let Some(reasoning) =
+            reasoning.filter(|_| obj.get("role").is_some_and(|role| role == "assistant"))
+        {
+            if obj.get("continuation").is_some_and(|c| !c.is_null()) {
+                // Native continuation is authoritative; the separate string is
+                // only display reasoning, never an encoded output array.
+                if let Some(data) = reasoning["data"].as_str() {
+                    obj.insert("reasoning_content".into(), json!(data));
+                }
+            } else {
+                let provider = reasoning["provider"].as_str().unwrap_or("");
+                let protocol =
+                    nib::config::catalog::definition(provider).map(|d| match d.protocol {
+                        nib::config::Protocol::ChatCompletions => Protocol::ChatCompletions,
+                        nib::config::Protocol::Responses => Protocol::Responses,
+                        nib::config::Protocol::AnthropicMessages => Protocol::AnthropicMessages,
+                    });
+                if let (Some(protocol), Some(data)) = (protocol, reasoning["data"].as_str()) {
+                    // Do not attribute an opaque legacy item to the header model:
+                    // a later compaction may have copied it from another model.
+                    let origin = reasoning["model"]
+                        .as_str()
+                        .or(record["model"].as_str())
+                        .unwrap_or(if protocol == Protocol::ChatCompletions {
+                            session_model
+                        } else {
+                            ""
+                        });
+                    let items = if protocol == Protocol::ChatCompletions {
+                        obj.insert("reasoning_content".into(), json!(data));
+                        vec![]
+                    } else {
+                        serde_json::from_str::<Vec<Value>>(data)
+                            .map_err(|_| anyhow::anyhow!("invalid legacy continuation items"))?
+                    };
+                    obj.insert(
+                        "continuation".into(),
+                        json!({
+                            "provider":provider,"model":origin,"protocol":protocol,
+                            "items":items,"effort":record["effort"].as_str().unwrap_or("default"),
+                            "includes_output":reasoning["includes_output"] == true
+                        }),
+                    );
+                }
+            }
         }
         if let Some(calls) = obj.get_mut("tool_calls") {
             if calls.is_null() {
@@ -99,7 +165,7 @@ fn decode_messages(value: &Value, model: &str) -> Result<Vec<Message>> {
             }
         }
     }
-    Ok(serde_json::from_value(json!(messages))?)
+    serde_json::from_value(json!(messages)).map_err(|_| anyhow::anyhow!("invalid Session messages"))
 }
 
 fn valid_history(messages: &[Message]) -> bool {
@@ -170,10 +236,13 @@ impl Log {
         let mut line = Vec::new();
         reader.read_until(b'\n', &mut line)?;
         ensure!(line.ends_with(b"\n"), "incomplete Session header");
-        let header: Value = serde_json::from_slice(&line)?;
-        ensure!(header["from"] == 0, "invalid Session header");
-        let model = header["model"].as_str().context("missing Session model")?;
-        let mut history = decode_messages(&header["messages"], model)?;
+        let mut header: Value = serde_json::from_slice(&line)?;
+        ensure!(
+            header["from"].is_null() || header["from"] == 0,
+            "invalid Session header"
+        );
+        let mut model = header["model"].as_str().unwrap_or("").to_owned();
+        let mut history = decode_messages(&header["messages"], &header, &model)?;
         ensure!(valid_history(&history), "invalid Session header history");
         let mut ordinal = 0;
         let mut context_tokens = header["context_tokens"]
@@ -226,7 +295,7 @@ impl Log {
                 damaged = true;
                 continue;
             }
-            let Ok(replacement) = decode_messages(&record["messages"], model) else {
+            let Ok(replacement) = decode_messages(&record["messages"], &record, &model) else {
                 damaged = true;
                 continue;
             };
@@ -244,6 +313,13 @@ impl Log {
                 .as_u64()
                 .unwrap_or_else(|| context::estimate(&next));
             history = next;
+            if let Some(next_model) = record["model"].as_str() {
+                model = next_model.to_owned();
+            }
+        }
+        // Effective model is the latest committed model, not necessarily the header's.
+        if !model.is_empty() {
+            header["model"] = json!(model);
         }
         let mut log = Self {
             file,

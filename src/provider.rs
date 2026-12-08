@@ -62,9 +62,16 @@ pub struct Continuation {
     pub protocol: Protocol,
     // Complete, ordered output, not display text.
     pub items: Vec<Value>,
+    // Legacy logs can contain only reasoning, rather than the entire output.
+    #[serde(default = "complete_output")]
+    pub includes_output: bool,
     pub effort: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_id: Option<String>,
+}
+
+fn complete_output() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,6 +388,7 @@ impl ChatCompletions {
 
     fn matches(&self, continuation: &Continuation) -> bool {
         continuation.provider == self.wire.provider
+            && !continuation.model.is_empty()
             && continuation.model == self.model
             && continuation.protocol == self.wire.protocol
     }
@@ -391,6 +399,7 @@ impl ChatCompletions {
             model: self.model.clone(),
             protocol: self.wire.protocol,
             items,
+            includes_output: true,
             effort: self.effort.clone(),
             response_id: None,
         }
