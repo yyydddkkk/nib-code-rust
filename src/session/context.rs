@@ -177,9 +177,12 @@ pub fn estimate(messages: &[Message]) -> u64 {
         .iter()
         .map(|m| {
             8 + match m {
-                Message::System { content }
-                | Message::User { content }
-                | Message::Tool { content, .. } => content.len() as u64 / 3,
+                Message::System { content } | Message::Tool { content, .. } => {
+                    content.len() as u64 / 3
+                }
+                Message::User { content, images } => {
+                    content.len() as u64 / 3 + images.len() as u64 * nib::image::ESTIMATED_TOKENS
+                }
                 Message::Assistant {
                     content,
                     reasoning_content,
@@ -234,7 +237,7 @@ impl CompactPlan {
         {
             None
         } else {
-            history[1..end].iter().rposition(|m| matches!(m, Message::User { content } if !content.starts_with(SUMMARY_PREFIX))).map(|i| i + 1)
+            history[1..end].iter().rposition(|m| matches!(m, Message::User { content, .. } if !content.starts_with(SUMMARY_PREFIX))).map(|i| i + 1)
         };
         let limit = (estimate(history).saturating_sub(1))
             .min(window / 2)
@@ -269,6 +272,7 @@ impl CompactPlan {
             history[0].clone(),
             Message::User {
                 content: format!("{SUMMARY_PREFIX}{}", summary.trim()),
+                images: vec![],
             },
         ];
         if let Some(i) = self.pinned.filter(|&i| i < self.cut) {

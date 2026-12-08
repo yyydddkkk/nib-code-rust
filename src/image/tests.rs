@@ -78,6 +78,7 @@ fn probe_headers() {
     assert!(probe(&zero).is_none());
 }
 
+#[cfg(unix)]
 #[test]
 fn store_and_wire() {
     let temp = tempfile::tempdir().unwrap();
@@ -105,7 +106,9 @@ fn store_and_wire() {
     let encoded = STANDARD.encode(PNG);
     let reference = serde_json::to_string(&image).unwrap();
     assert!(!reference.contains(&encoded));
-    let restored: Image = serde_json::from_str(&reference).unwrap();
+    let mut restored: Image = serde_json::from_str(&reference).unwrap();
+    assert!(matches!(restored.part(true), Part::Text(_)));
+    restored.bind(&dir);
     let part = restored.part(true);
     let url = format!("data:image/png;base64,{encoded}");
     assert_eq!(
@@ -134,6 +137,13 @@ fn store_and_wire() {
     );
     assert!(store(&dir, "bad", b"text").is_err());
     assert!(store(&dir, "big", &vec![0; MAX_BYTES + 1]).is_err());
+}
+
+#[cfg(not(unix))]
+#[test]
+fn storage_fails_closed_on_unsupported_platform() {
+    let temp = tempfile::tempdir().unwrap();
+    assert!(store(&temp.path().join("session.images"), "shot.png", PNG).is_err());
 }
 
 #[test]

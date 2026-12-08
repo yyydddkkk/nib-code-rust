@@ -1,7 +1,38 @@
 //! Protocol-specific serialization of portable history.
 use super::{ChatCompletions, Message, Protocol};
 use anyhow::{Result, ensure};
+use nib::image::{Image, MAX_PER_RUN, Part, Wire};
 use serde_json::{Value, json};
+
+// Bound total pixel payload per request, prioritizing the newest references.
+// Older references remain visible as text, without opening their files.
+pub(super) struct ImageBudget {
+    skip: usize,
+    vision: bool,
+}
+impl ImageBudget {
+    pub(super) fn new(messages: &[Message], vision: bool) -> Self {
+        let count = messages
+            .iter()
+            .fold(0usize, |count, message| match message {
+                Message::User { images, .. } => count.saturating_add(images.len()),
+                _ => count,
+            });
+        Self {
+            skip: count.saturating_sub(MAX_PER_RUN),
+            vision,
+        }
+    }
+    pub(super) fn parts(&mut self, text: &str, images: &[Image], wire: Wire) -> Vec<Value> {
+        let mut parts = vec![Part::Text(text.into()).wire(wire)];
+        for image in images {
+            let include = self.skip == 0;
+            self.skip = self.skip.saturating_sub(1);
+            parts.push(image.part(self.vision && include).wire(wire));
+        }
+        parts
+    }
+}
 
 pub(super) fn body(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<Value> {
     match p.wire.protocol {
@@ -38,6 +69,7 @@ fn developer_system(p: &ChatCompletions) -> bool {
 
 fn responses(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<Value> {
     let mut input = Vec::new();
+    let mut budget = ImageBudget::new(messages, p.wire.vision);
     let developer = developer_system(p);
     let mut instructions = "You are a helpful assistant.";
     for (i, message) in messages.iter().enumerate() {
@@ -49,7 +81,14 @@ fn responses(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<
                     instructions = content;
                 }
             }
-            Message::User { content } => input.push(json!({"role":"user","content":content})),
+            Message::User { content, images } => {
+                let content = if images.is_empty() {
+                    json!(content)
+                } else {
+                    json!(budget.parts(content, images, Wire::Responses))
+                };
+                input.push(json!({"role":"user","content":content}));
+            }
             Message::Assistant {
                 content,
                 tool_calls,
@@ -182,17 +221,18 @@ fn anthropic(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<
     let last_user = messages
         .iter()
         .rposition(|m| matches!(m, Message::User { .. } | Message::Tool { .. }));
+    let mut budget = ImageBudget::new(messages, p.wire.vision);
     for (index, message) in messages.iter().enumerate() {
-        let mut block = match message {
+        let mut blocks = match message {
             Message::System { content } => {
                 system.push(json!({"type":"text","text":content,"cache_control":ephemeral}));
                 continue;
             }
-            Message::User { content } => json!({"type":"text","text":content}),
+            Message::User { content, images } => budget.parts(content, images, Wire::Anthropic),
             Message::Tool {
                 tool_call_id,
                 content,
-            } => json!({"type":"tool_result","tool_use_id":tool_call_id,"content":content}),
+            } => vec![json!({"type":"tool_result","tool_use_id":tool_call_id,"content":content})],
             Message::Assistant {
                 content,
                 tool_calls,
@@ -237,12 +277,12 @@ fn anthropic(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<
             }
         };
         if Some(index) == last_user {
-            block["cache_control"] = ephemeral.clone();
+            blocks.last_mut().unwrap()["cache_control"] = ephemeral.clone();
         }
         if let Some(last) = history.last_mut().filter(|v| v["role"] == "user") {
-            last["content"].as_array_mut().unwrap().push(block);
+            last["content"].as_array_mut().unwrap().extend(blocks);
         } else {
-            history.push(json!({"role":"user","content":[block]}));
+            history.push(json!({"role":"user","content":blocks}));
         }
     }
     if managed {

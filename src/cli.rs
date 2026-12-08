@@ -25,6 +25,7 @@ Options:
   --resume <id>         Resume a session (32 lowercase hex characters)
   --effort <level>      Set reasoning effort
   --json                Stream NDJSON events (ask only)
+  --image <path>        Attach a local image (ask only; repeat up to 4)
 
 TUI: Enter sends · Shift+Enter adds a line · Esc cancels · Ctrl+O opens latest details
 
@@ -44,6 +45,7 @@ pub enum Resume {
 pub struct Options {
     pub effort: Option<String>,
     pub resume: Option<Resume>,
+    pub images: Vec<std::path::PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -158,6 +160,16 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, Error> {
         match arg.as_str() {
             "ask" if !ask => ask = true,
             "--json" if ask => json = true,
+            "--image" if ask => {
+                if options.images.len() >= nib::image::MAX_PER_RUN {
+                    return Err(Error::new("At most 4 images per ask"));
+                }
+                let path = args.next().ok_or_else(Error::invalid)?;
+                if path.is_empty() || path.starts_with("-") {
+                    return Err(Error::invalid());
+                }
+                options.images.push(path.into());
+            }
             "-c" | "--continue" => {
                 if options.resume.is_some() {
                     return Err(Error::new("Conflicting resume options"));
@@ -291,7 +303,8 @@ mod tests {
             Command::Ask {
                 options: Options {
                     effort: Some("high".into()),
-                    resume: Some(Resume::Id(id.into()))
+                    resume: Some(Resume::Id(id.into())),
+                    images: vec![]
                 },
                 prompt: Some("hello".into()),
                 json: true

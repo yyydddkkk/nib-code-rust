@@ -418,6 +418,7 @@ fn rejects_large_upload_before_body_and_does_not_retry() {
         .complete(
             &[Message::User {
                 content: "x".repeat(16 * 1024 * 1024),
+                images: vec![],
             }],
             &mut |e| {
                 assert!(matches!(
@@ -473,6 +474,7 @@ fn rejection_after_partial_upload_stops_producer_with_client_alive() {
         .complete(
             &[Message::User {
                 content: "x".repeat(16 * 1024 * 1024),
+                images: vec![],
             }],
             &mut |e| events.push(e),
             &AtomicBool::new(false),
