@@ -1,0 +1,192 @@
+use super::*;
+
+fn put(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+#[test]
+fn frontmatter_forms_and_limits() {
+    for value in ["plain", "'plain'", "\"plain\"", "|\n  plain", ">\n  plain"] {
+        let s = skills::parse(
+            &format!("---\ndescription: {value}\n---\n"),
+            "fallback",
+            Path::new("/a"),
+        )
+        .unwrap();
+        assert_eq!(s.description, "plain");
+        assert_eq!(s.name, "fallback");
+    }
+    for (value, expected) in [
+        (">\n  first\n  second", "first second"),
+        ("|\n  first\n  second", "first\nsecond"),
+        ("'it''s fine' # comment", "it's fine"),
+        ("\"a\\\"b\" # comment", "a\"b"),
+    ] {
+        assert_eq!(
+            skills::parse(
+                &format!("---\ndescription: {value}\n---\n"),
+                "fallback",
+                Path::new("/a")
+            )
+            .unwrap()
+            .description,
+            expected
+        );
+    }
+    for text in [
+        "---\nname: no\n---",
+        "---\ndescription: \"\"\n---",
+        "---\ndescription: no",
+        "---\ndescription: 'abc\n---",
+        "body",
+    ] {
+        assert!(skills::parse(text, "fallback", Path::new("/a")).is_err());
+    }
+    let text = format!("---\ndescription: {}\n---", "你".repeat(2048));
+    assert_eq!(
+        skills::parse(&text, "fallback", Path::new("/a"))
+            .unwrap()
+            .description,
+        "你".repeat(1024)
+    );
+}
+
+#[test]
+fn frozen_index_selection_and_explicit_mentions() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("data");
+    let user = temp.path().join("user");
+    let project = temp.path().join("project");
+    let skill = project.join(".nib/skills/example/SKILL.md");
+    put(
+        &skill,
+        "---\ndescription: Example <task> & 'quote'\n---\nFull instructions",
+    );
+    put(
+        &project.join(".nib/skills/manual/SKILL.md"),
+        "---\ndescription: Hidden\ndisable-model-invocation: true\n---\nManual body",
+    );
+    put(
+        &project.join(".nib/skills/bad/SKILL.md"),
+        "---\nname: bad\n---",
+    );
+    assert_eq!(
+        Snapshot::load(&home, &user, &project)
+            .unwrap()
+            .append_index("BASE"),
+        "BASE"
+    );
+    put(
+        &home.join("config.toml"),
+        "[skills]\nexample = true\nmanual = true\nmissing = true\n",
+    );
+    let snapshot = Snapshot::load(&home, &user, &project).unwrap();
+    assert_eq!(snapshot.indexed, ["example"]);
+    assert_eq!(snapshot.skills.len(), 2);
+    assert_eq!(snapshot.skipped.len(), 2);
+    assert_eq!(snapshot.missing, ["missing"]);
+    let index = snapshot.append_index("BASE");
+    assert!(index.contains("Example &lt;task&gt; &amp; &apos;quote&apos;"));
+    assert!(!index.contains("Manual body") && !index.contains("Full instructions"));
+    let matches =
+        snapshot.mentioned("use $manual, $manual x$example $HOME $example-other $example");
+    assert_eq!(
+        matches.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        ["manual", "example"]
+    );
+    let wire = serde_json::to_string(&snapshot).unwrap();
+    fs::remove_file(skill).unwrap();
+    put(&home.join("config.toml"), "[skills]\nexample = false\n");
+    let resumed: Snapshot = serde_json::from_str(&wire).unwrap();
+    assert_eq!(resumed, snapshot);
+    assert_eq!(resumed.append_index("BASE"), index);
+    assert_eq!(
+        Snapshot::load(&home, &user, &project)
+            .unwrap()
+            .append_index("BASE"),
+        "BASE"
+    );
+}
+
+#[test]
+fn config_reference_valid_and_invalid_cases() {
+    let parsed = Settings::parse("[mcp]\ngithub = true\n[mcp.github]\ncommand = \"server\"\nargs = [\"stdio\"]\nenv = [\"GITHUB_TOKEN\"]\n[mcp.docs]\nurl = \"https://example.invalid/mcp\"\nheader_env = \"DOCS_MCP_TOKEN\"\n").unwrap();
+    assert_eq!(parsed.servers.len(), 2);
+    assert!(!parsed.servers[0].enabled);
+    assert_eq!(
+        parsed.servers[0].header_env.as_deref(),
+        Some("DOCS_MCP_TOKEN")
+    );
+    assert!(parsed.servers[1].enabled);
+    assert_eq!(parsed.servers[1].env, ["GITHUB_TOKEN"]);
+    for text in [
+        "[mcp.x]\ncommand = \"x\"\nurl = \"http://x\"",
+        "[mcp.x]\nargs = []",
+        "[mcp.x]\nurl = \"file:///x\"",
+        "[mcp.x]\nurl = \"https://user:secret@x\"",
+        "[mcp.x]\ncommand = \"x\"\nenv = [\"X=secret\"]",
+        "[mcp.x]\ncommand = \"x\"\ncommand = \"y\"",
+        "[mcp.x]\ncommand = \"x\"\nheader_env = \"KEY\"",
+        "[mcp_dynamic]\ncommand = \"x\"",
+        "[mcp]\nx = \"true\"",
+        "[mcp.bad.id]\ncommand = \"x\"",
+        "[mcp.x]\nurl = \"https://x\"\nargs = [\"x\"]",
+        "[mcp.x]\nurl = \"https://x\"\nargs = []",
+        "[mcp.openai]\ncommand = \"x\"",
+        "[mcp.x]\ncommand = \"x\"\n[mcp.x]\ncommand = \"y\"",
+        "[plugins]\nx = 1",
+    ] {
+        assert!(Settings::parse(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn frozen_package_catalog_inherited_even_after_registration_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(temp.path()).unwrap().join("data");
+    let root = home.join("plugins/store").join("a".repeat(32));
+    put(
+        &root.join(".claude-plugin/plugin.json"),
+        r#"{"name":"example","defaultEnabled":true}"#,
+    );
+    put(
+        &root.join("skills/review/SKILL.md"),
+        "---\ndescription: Review\n---\nbody",
+    );
+    put(&root.join("commands/check.md"), "Check $ARGUMENTS");
+    put(
+        &root.join(".mcp.json"),
+        r#"{"local":{"command":"fixture","env":{"TOKEN":"${FIXTURE_TOKEN}"}}}"#,
+    );
+    let record = home.join("plugins/installed/example");
+    put(&record, root.to_str().unwrap());
+    let user = temp.path().join("user");
+    let project = temp.path().join("project");
+    let off = Snapshot::load(&home, &user, &project).unwrap();
+    assert_eq!(off.installed, ["example"]);
+    assert!(
+        off.skills.is_empty() && off.servers.is_empty() && off.command("/example:check").is_none()
+    );
+    put(&home.join("config.toml"), "[plugins]\nexample = true\n");
+    let old = Snapshot::load(&home, &user, &project).unwrap();
+    assert_eq!(old.indexed, ["example:review"]);
+    assert_eq!(
+        old.mentioned("$example:review $example:check $example:review")
+            .len(),
+        2
+    );
+    assert!(old.command("/example:check one two").unwrap().command);
+    assert!(old.command("/example:check-other").is_none());
+    assert_eq!(old.servers[0].env_bindings["TOKEN"], "${FIXTURE_TOKEN}");
+    fs::remove_file(record).unwrap();
+    put(&home.join("config.toml"), "[plugins]\nexample = false\n");
+    let child = old.clone();
+    assert_eq!(old, child);
+    assert!(
+        Snapshot::load(&home, &user, &project)
+            .unwrap()
+            .skills
+            .is_empty()
+    );
+}
