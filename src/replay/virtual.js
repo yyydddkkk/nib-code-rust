@@ -1,0 +1,75 @@
+(() => {
+    const entries = JSON.parse(__entries), start = __start, script = __script, log = __log;
+    delete globalThis.__entries; delete globalThis.__start; delete globalThis.__script; delete globalThis.__log;
+    const stringify = JSON.stringify, parse = JSON.parse, str = String, NativeDate = Date;
+    const equal = (a,b) => {
+        if (a === b) return true;
+        if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+        if (Array.isArray(a) !== Array.isArray(b)) return false;
+        const keys = Object.keys(a);
+        return keys.length === Object.keys(b).length && keys.every(k =>
+            Object.prototype.hasOwnProperty.call(b,k) && equal(a[k],b[k]));
+    };
+    const fmt = x => {
+        if (typeof x === 'string') return x;
+        try { return stringify(x) ?? str(x); } catch { return str(x); }
+    };
+    const out = (...args) => log(args.map(fmt).join(' ') + '\n');
+    globalThis.console = Object.freeze({log:out,info:out,warn:out,error:out});
+    let time = false, random = false, seed = 1;
+    function ReplayDate(...args) {
+        if (!new.target) { time = true; return new NativeDate(start).toString(); }
+        if (!args.length) { time = true; args = [start]; }
+        return Reflect.construct(NativeDate,args,new.target);
+    }
+    ReplayDate.prototype = NativeDate.prototype;
+    Object.defineProperty(ReplayDate.prototype, 'constructor', {value:ReplayDate,writable:true,configurable:true});
+    ReplayDate.now = () => { time = true; return start; };
+    ReplayDate.parse = NativeDate.parse;
+    ReplayDate.UTC = NativeDate.UTC;
+    globalThis.Date = ReplayDate;
+    Math.random = () => { random = true; seed = (Math.imul(seed,1664525)+1013904223)>>>0; return seed/4294967296; };
+    const pending = [];
+    let index = 0, seq = 0, divergence = null;
+    const expected = e => e ? 'name='+e.name+' args='+stringify(e.args) : 'no call';
+    const names = new Set(['mcp','mcp_schema','sleep','read','view','edit','write','grep','glob','fetch','search','bash','stop','llm','agent', ...entries.map(e=>e.name)]);
+    const invoke = (name,args={}) => new Promise((resolve,reject) => {
+        const i = index++, actual = parse(stringify(args ?? {}));
+        const e = script ? entries.find(e=>e.name===name && equal(e.args,actual)) : entries.find(e=>e.index===i);
+        if (!e || e.name!==name || !equal(e.args,actual)) {
+            if (!script) divergence ??= 'index '+i+': expected '+expected(e)+'; actual name='+name+' args='+stringify(actual);
+            if (script) pending.push({e:null,resolve,reject,name});
+            return;
+        }
+        pending.push({e,resolve,reject,name});
+    });
+    globalThis.tools = Object.freeze(Object.fromEntries([...names].map(name=>[name,args=>invoke(name,args)])));
+    return Object.freeze({
+        settle() {
+            if ((!script && divergence) || !pending.length) return false;
+            const i = script ? 0 : pending.findIndex(p=>p.e.seq===seq);
+            if (i<0) {
+                divergence ??= 'settlement '+seq+': expected '+expected(entries.find(e=>e.seq===seq))+'; actual '+expected(pending[0].e);
+                return false;
+            }
+            const {e,resolve,reject,name} = pending.splice(i,1)[0];
+            seq++;
+            if (!e) reject(new Error('not recorded: '+name));
+            else if (!e.ok) reject(new Error(e.error));
+            else {
+                let value;
+                try { value = parse(e.result); } catch { value = e.result; }
+                resolve(value);
+            }
+            return true;
+        },
+        status() {
+            if (!script && !divergence) {
+                const unused = entries.find(e=>e.index>=index);
+                if (unused) divergence = 'index '+unused.index+': expected '+expected(unused)+'; actual no call';
+                else if (seq!==entries.length) divergence = 'settlement '+seq+': expected '+expected(entries.find(e=>e.seq===seq))+'; actual no settlement';
+            }
+            return {divergence, uses_time:time, uses_random:random};
+        }
+    });
+})()

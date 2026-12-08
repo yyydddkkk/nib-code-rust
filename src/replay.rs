@@ -1,0 +1,252 @@
+//! Offline compatibility reader. No Session/Provider initialization or real tool dispatch.
+mod engine;
+mod logs;
+
+use anyhow::{Context, Result, bail, ensure};
+use logs::{Key, Recording, Run};
+use serde::Serialize;
+use std::{
+    env,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+const MAX_LOG: usize = 64 * 1024 * 1024;
+const MAX_SCRIPT: usize = 64 * 1024;
+
+struct Options {
+    id: String,
+    key: Option<Key>,
+    script: Option<PathBuf>,
+    json: bool,
+}
+impl Options {
+    fn parse(args: &[String]) -> Result<Self> {
+        let id = args.first().context("InvalidReplayArguments")?.clone();
+        ensure!(
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "InvalidSessionId"
+        );
+        let mut opt = Self {
+            id,
+            key: None,
+            script: None,
+            json: false,
+        };
+        let mut all = false;
+        let mut args = args[1..].iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--all" if !all && opt.key.is_none() => all = true,
+                "--run" if !all && opt.key.is_none() => {
+                    let s = args.next().context("InvalidReplayArguments")?;
+                    let (step, run) = s.split_once(':').context("InvalidReplayArguments")?;
+                    let decimal = |s: &str| -> Result<usize> {
+                        ensure!(
+                            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()),
+                            "InvalidReplayArguments"
+                        );
+                        Ok(s.parse()?)
+                    };
+                    let step = decimal(step)?;
+                    ensure!(step > 0, "InvalidReplayArguments");
+                    opt.key = Some(Key(step, decimal(run)?));
+                }
+                "--script" if opt.script.is_none() => {
+                    let s = args.next().context("InvalidReplayArguments")?;
+                    ensure!(
+                        !s.is_empty() && !s.starts_with("--"),
+                        "InvalidReplayArguments"
+                    );
+                    opt.script = Some(s.into());
+                }
+                "--json" if !opt.json => opt.json = true,
+                _ => bail!("InvalidReplayArguments"),
+            }
+        }
+        ensure!(
+            (all || opt.key.is_some()) && !(all && opt.script.is_some()),
+            "InvalidReplayArguments"
+        );
+        Ok(opt)
+    }
+}
+
+fn read(path: &Path, limit: usize) -> Result<String> {
+    ensure!(path.metadata()?.is_file(), "expected regular replay file");
+    let f = File::open(path)?;
+    ensure!(f.metadata()?.is_file(), "expected regular replay file");
+    let mut bytes = Vec::new();
+    f.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= limit, "replay input exceeds byte limit");
+    Ok(String::from_utf8(bytes)?)
+}
+
+#[derive(Serialize)]
+struct Report {
+    run: String,
+    r#match: Option<bool>,
+    divergence: Option<String>,
+    incomplete: bool,
+    uses_time: bool,
+    uses_random: bool,
+    output: String,
+    end: Option<String>,
+}
+
+fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Report {
+    let mut report = Report {
+        run: rec.key.to_string(),
+        r#match: None,
+        divergence: None,
+        incomplete: true,
+        uses_time: false,
+        uses_random: false,
+        output: String::new(),
+        end: rec.end.clone(),
+    };
+    let Some(run) = run else { return report };
+    let eval = engine::evaluate(script.unwrap_or(&run.code), rec, script.is_some());
+    let mut text = eval.output;
+    if script.is_none()
+        && let Some(summary) = &run.summary
+        && summary.len() <= rec.budget / 3
+    {
+        text = format!("{summary}\n{text}");
+    }
+    if run.source_reference {
+        text.push_str(&format!(
+            "\nSource: {} (rerun executes from the beginning; prior effects may repeat)",
+            rec.key
+        ));
+    }
+    if let Some(left) = run.remaining_steps.filter(|n| *n <= 3) {
+        text.push_str(&format!("\n[{left} Steps left in this Turn]"));
+    }
+    // The full pinned numbered-entry/artifact renderer is not yet integrated.
+    let oversized = text.len() > rec.budget
+        || run
+            .expected
+            .as_deref()
+            .is_some_and(|s| s.contains("[full output"));
+    if text.len() > rec.budget {
+        let marker = "\n[bytes omitted]";
+        text.truncate(text.floor_char_boundary(rec.budget - marker.len()));
+        text.push_str(marker);
+    }
+    report.incomplete = rec.incomplete || eval.incomplete || run.expected.is_none() || oversized;
+    report.divergence = eval.divergence;
+    report.uses_time = eval.uses_time;
+    report.uses_random = eval.uses_random;
+    // Legacy comparison takes place on raw text, but reports use masking.
+    let masked = engine::mask(&text);
+    if script.is_none() && !report.incomplete {
+        let comparison = if rec.policy == 0 { &text } else { &masked };
+        let equal = report.divergence.is_none() && run.expected.as_ref() == Some(comparison);
+        report.r#match = Some(equal);
+        if !equal && report.divergence.is_none() {
+            report.divergence = Some("output differs".into());
+        }
+    }
+    report.output = masked;
+    report.divergence = report.divergence.map(|s| engine::mask(&s));
+    report
+}
+
+pub fn cli(args: &[String]) -> Result<()> {
+    let opt = Options::parse(args)?;
+    let home = env::var_os("NIB_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".nib")))
+        .context("NIB_HOME or HOME required")?;
+    let dir = home.join("sessions");
+    let runs = logs::load_main(&read(&dir.join(format!("{}.jsonl", opt.id)), MAX_LOG)?)?;
+    let records = logs::load_calls(
+        &read(&dir.join(format!("{}.calls.jsonl", opt.id)), MAX_LOG)
+            .context("ReplayMetadataNotFound")?,
+    )?;
+    let script = opt
+        .script
+        .as_deref()
+        .map(|p| read(p, MAX_SCRIPT))
+        .transpose()?;
+    if let Some(key) = opt.key {
+        let run = runs.get(&key).context("ReplayRunNotFound")?;
+        let rec = records
+            .iter()
+            .find(|r| r.key == key)
+            .context("ReplayMetadataNotFound")?;
+        let report = replay_one(Some(run), rec, script.as_deref());
+        if opt.json {
+            println!("{}", serde_json::to_string(&report)?);
+        } else {
+            println!("{}", report.output);
+            eprintln!(
+                "replay {}: {}{}",
+                report.run,
+                match report.r#match {
+                    Some(true) => "match",
+                    Some(false) => "diff",
+                    None => "undetermined",
+                },
+                if report.incomplete {
+                    " (incomplete)"
+                } else {
+                    ""
+                }
+            );
+            if let Some(end @ ("timeout" | "cancelled")) = report.end.as_deref() {
+                eprintln!("end={end}");
+            }
+            if let Some(d) = report.divergence {
+                eprintln!("{d}");
+            }
+        }
+    } else {
+        let mut reports = Vec::new();
+        let mut report_bytes = 0usize;
+        for r in &records {
+            let report = replay_one(runs.get(&r.key), r, None);
+            report_bytes = report_bytes.saturating_add(
+                report.output.len() + report.divergence.as_ref().map_or(0, String::len),
+            );
+            ensure!(report_bytes <= MAX_LOG, "replay report exceeds byte limit");
+            reports.push(report);
+        }
+        let matched = reports.iter().filter(|r| r.r#match == Some(true)).count();
+        let divergences = reports.iter().filter(|r| r.r#match == Some(false)).count();
+        let undetermined = reports.len() - matched - divergences;
+        if opt.json {
+            let differences: Vec<_> = reports
+                .iter()
+                .filter_map(|r| {
+                    r.divergence
+                        .as_ref()
+                        .map(|d| serde_json::json!({"run":r.run,"divergence":d}))
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({"total":reports.len(),"matched":matched,"divergences":divergences,"undetermined":undetermined,"differences":differences,"reports":reports})
+            );
+        } else {
+            println!(
+                "total: {}, matched: {matched}, divergences: {divergences}, undetermined: {undetermined}",
+                reports.len()
+            );
+            for r in reports {
+                if let Some(d) = r.divergence {
+                    println!("replay {}: diff: {d}", r.run);
+                }
+                if let Some(end @ ("timeout" | "cancelled")) = r.end.as_deref() {
+                    println!("replay {}: end={end} (incomplete)", r.run);
+                }
+            }
+        }
+    }
+    Ok(())
+}
