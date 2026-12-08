@@ -23,7 +23,7 @@ Sessions append completed Steps to JSONL under `$NIB_HOME/sessions` (default `$H
 
 - `provider.rs` and `provider/`: typed Chat Completions requests, incremental SSE decoding, bounded responses, a reusable Hyper HTTP/1 client (rustls, Hickory DNS) on a current-thread Tokio runtime, deadline monitoring and retry/cancellation.
 - `session.rs` and `session/`: Session owns its history, frozen instructions and append-only log. A Turn repeats model Steps until a final answer or Step cap (prototype default 16, `NIB_MAX_STEPS` override). Completed Run results go back to the model with their original call IDs. Context compaction requests a bounded summary without tools.
-- `sandbox.rs`: fresh QuickJS runtime per Run (rquickjs), with console output and expression results. No filesystem, process, or network host bindings. JS execution is limited to one second, 32 MiB of engine allocations, and a bounded output preview. Promise results are supported; top-level await is not implemented yet.
+- `sandbox.rs` and `sandbox/`: fresh QuickJS runtime per Run (rquickjs), with top-level await, console output, expression results, cancellation, and separate owned Run records and presentation previews. No filesystem, process, or network host bindings. The current prototype limits JS execution to one second and 32 MiB of engine allocations; the default display budget is 32 KiB. `js --record <code>` emits an in-memory diagnostic record. See the [runtime handoff](src/sandbox/README.md) for integration gaps.
 - `config.rs`, `config/`, `auth.rs`, and `auth/`: provider catalogs, resolved settings, credential stores and loopback-only mock OAuth.
 - `main.rs`: line interface, `ask`, standalone `js`, and the minimal config/auth CLI adapter.
 

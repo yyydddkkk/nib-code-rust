@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
     time::Instant,
 };
 
@@ -75,6 +75,9 @@ pub enum SessionEvent<'a> {
 #[serde(deny_unknown_fields)]
 struct RunArgs {
     code: String,
+    // Removed per-Run effort scheduling remains inert for legacy callers.
+    #[serde(default, rename = "effort")]
+    _effort: Option<serde_json::Value>,
 }
 
 fn elapsed(start: Instant) -> u64 {
@@ -181,7 +184,7 @@ impl<P: Provider> Session<P> {
     pub fn turn(
         &mut self,
         prompt: String,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
         stats: &mut TurnStats,
         mut on_event: impl FnMut(SessionEvent<'_>),
     ) -> Result<String> {
@@ -286,6 +289,7 @@ impl<P: Provider> Session<P> {
             }),
             tool_calls: vec![],
             reasoning_content: None,
+            continuation: None,
         });
         self.context_tokens = context::estimate(&self.messages);
         self.publish(*committed, json!({"deliveries":[]}))?;
@@ -295,7 +299,7 @@ impl<P: Provider> Session<P> {
 
     fn steps(
         &mut self,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
         stats: &mut TurnStats,
         committed: &mut usize,
         on_event: &mut impl FnMut(SessionEvent<'_>),
@@ -380,7 +384,7 @@ impl<P: Provider> Session<P> {
                     on_event(SessionEvent::RunStart(&args.code));
                 }
                 let run_start = Instant::now();
-                let result = execute(call);
+                let result = execute(call, cancel.clone());
                 let mut content = serde_json::to_string(&result)?;
                 let remaining = self.max_steps - n;
                 // Preserve the prototype's JSON result; explicit limits add the reference hint.
@@ -450,16 +454,15 @@ impl<P: Provider> Session<P> {
     }
 }
 
-fn execute(call: &ToolCall) -> sandbox::RunResult {
-    let args = if matches!(call.kind.as_str(), "function" | "custom") && call.function.name == "run"
-    {
+fn execute(call: &ToolCall, cancel: Arc<AtomicBool>) -> sandbox::RunResult {
+    let args = if matches!(call.kind.as_str(), "function" | "custom") && call.function.name == "run" {
         serde_json::from_str::<RunArgs>(&call.function.arguments)
             .map_err(|_| "invalid Run arguments")
     } else {
         Err("unknown tool")
     };
     match args {
-        Ok(args) => sandbox::run(&args.code),
+        Ok(args) => sandbox::run(&args.code, cancel).preview(),
         Err(error) => sandbox::RunResult {
             ok: false,
             logs: String::new(),
@@ -531,7 +534,7 @@ mod tests {
     ) -> Result<String> {
         session.turn(
             prompt.into(),
-            &AtomicBool::new(false),
+            &Arc::new(AtomicBool::new(false)),
             &mut TurnStats::default(),
             |event| {
                 if let SessionEvent::RunEnd { result, .. } = event {
