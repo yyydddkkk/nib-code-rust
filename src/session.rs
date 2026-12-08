@@ -44,6 +44,7 @@ pub struct Session<P> {
     run_output_bytes: usize,
     context_window: u64,
     context_tokens: u64,
+    compact_backoff: u64,
     effort: String,
     tuning: context::Tuning,
     extensions: nib::extensions::Snapshot,
@@ -100,6 +101,12 @@ impl std::fmt::Display for CompactionCommitError {
 }
 impl std::error::Error for CompactionCommitError {}
 
+enum Compaction {
+    Compacted,
+    TooFewSteps,
+    Ineffective,
+}
+
 fn elapsed(start: Instant) -> u64 {
     start.elapsed().as_millis() as u64
 }
@@ -132,6 +139,7 @@ impl<P: Provider> Session<P> {
             run_output_bytes: sandbox::OUTPUT_BYTES,
             context_window: 128000,
             context_tokens: 0,
+            compact_backoff: 0,
             effort: "default".into(),
             tuning: context::Tuning::resolve(context::Family::Unknown, "").unwrap(),
             extensions: Default::default(),
@@ -173,6 +181,7 @@ impl<P: Provider> Session<P> {
             run_output_bytes: settings.run_output_bytes,
             context_window: settings.context_window,
             context_tokens,
+            compact_backoff: 0,
             effort: settings.effort,
             tuning,
             extensions,
@@ -216,6 +225,9 @@ impl<P: Provider> Session<P> {
             "from": self.messages.len(), "messages": [],
             "model": settings.model, "context_tokens": tokens,
         }))?;
+        if self.context_window != settings.context_window || log.header["model"] != settings.model {
+            self.compact_backoff = 0;
+        }
         log.header["model"] = json!(settings.model);
         self.provider = provider;
         self.context_window = settings.context_window;
@@ -251,6 +263,7 @@ impl<P: Provider> Session<P> {
             }
         }
         self.messages.truncate(1);
+        self.compact_backoff = 0;
         self.context_tokens = context::estimate(&self.messages);
         Ok(())
     }
@@ -337,6 +350,7 @@ impl<P: Provider> Session<P> {
         let mut committed = self.messages.len();
         let mut stats = TurnStats::default();
         self.compact_history(&mut committed, &mut stats, cancel, focus, &mut on_event)
+            .map(|_| ())
     }
 
     fn compact(
@@ -358,24 +372,30 @@ impl<P: Provider> Session<P> {
         }
         let pending = &self.messages[*committed..];
         let before = context::estimate(&self.messages[..*committed]);
-        if self
+        let size = self
             .context_tokens
             .max(before)
-            .saturating_add(context::estimate(pending))
-            < self.context_window - self.context_window / 4
-        {
+            .saturating_add(context::estimate(pending));
+        if size < self.context_window - self.context_window / 4 || size < self.compact_backoff {
             return Ok(());
         }
-        // Summary failures are best effort, but persistence failures are not.
-        if let Err(error) = self.compact_history(committed, stats, cancel, "", on_event) {
-            if cancel.load(Ordering::Acquire)
-                || error.downcast_ref::<CompactionCommitError>().is_some()
-            {
-                return Err(error);
+        // Summary and evidence failures are best effort; a failed durable append is not.
+        match self.compact_history(committed, stats, cancel, "", on_event) {
+            Ok(Compaction::Compacted | Compaction::TooFewSteps) => {}
+            Ok(Compaction::Ineffective) => {
+                self.compact_backoff = size.saturating_add(self.context_window / 8)
             }
-            on_event(SessionEvent::Notice(&format!(
-                "automatic compaction failed, continuing without it: {error}"
-            )));
+            Err(error) => {
+                if cancel.load(Ordering::Acquire)
+                    || error.downcast_ref::<CompactionCommitError>().is_some()
+                {
+                    return Err(error);
+                }
+                self.compact_backoff = size.saturating_add(self.context_window / 8);
+                on_event(SessionEvent::Notice(&format!(
+                    "automatic compaction failed, continuing without it: {error}"
+                )));
+            }
         }
         Ok(())
     }
@@ -387,25 +407,35 @@ impl<P: Provider> Session<P> {
         cancel: &AtomicBool,
         focus: &str,
         on_event: &mut impl FnMut(SessionEvent<'_>),
-    ) -> Result<()> {
+    ) -> Result<Compaction> {
         ensure!(!cancel.load(Ordering::Acquire), "Canceled");
         let history = &self.messages[..*committed];
         let before = context::estimate(history);
         let pending = &self.messages[*committed..];
-        let Some(plan) = context::CompactPlan::new(history, pending, self.context_window) else {
-            on_event(SessionEvent::Notice(
-                if history
-                    .iter()
-                    .filter(|m| matches!(m, Message::Assistant { .. }))
-                    .count()
-                    < 3
-                {
-                    "compaction skipped: fewer than three complete Steps"
-                } else {
-                    "compaction skipped: no room for a summary within the context budget"
-                },
-            ));
-            return Ok(());
+        let directory = self
+            .log
+            .as_ref()
+            .map(log::Log::output_directory)
+            .transpose()?;
+        let plan = match context::CompactPlan::plan(
+            history,
+            pending,
+            self.context_window,
+            directory.as_deref(),
+        ) {
+            context::Plan::Ready(plan) => plan,
+            context::Plan::TooFewSteps => {
+                on_event(SessionEvent::Notice(
+                    "compaction skipped: fewer than three complete Steps",
+                ));
+                return Ok(Compaction::TooFewSteps);
+            }
+            context::Plan::NoRoom => {
+                on_event(SessionEvent::Notice(
+                    "compaction skipped: no room for a summary within the context budget",
+                ));
+                return Ok(Compaction::Ineffective);
+            }
         };
         let request = context::summary_request(&history[..plan.cut], focus);
         let summary = self
@@ -427,7 +457,17 @@ impl<P: Provider> Session<P> {
             tool_calls.is_empty() && summary.finish_reason == "stop",
             "invalid compaction summary"
         );
-        let replacement = plan.replacement(history, &text)?;
+        let replacement = plan.replacement(history, &text, directory.as_deref())?;
+        if let Some(log) = &self.log {
+            for i in replacement.evidence {
+                ensure!(!cancel.load(Ordering::Acquire), "Canceled");
+                let Message::Tool { content, .. } = &history[i] else {
+                    unreachable!()
+                };
+                log.save_evidence(content)?;
+            }
+        }
+        let replacement = replacement.messages;
         let after = context::estimate(&replacement);
         ensure!(!cancel.load(Ordering::Acquire), "Canceled");
         if let Some(log) = &mut self.log {
@@ -440,10 +480,11 @@ impl<P: Provider> Session<P> {
         *committed = self.messages.len();
         self.messages.extend(pending);
         self.context_tokens = after;
+        self.compact_backoff = 0;
         on_event(SessionEvent::Notice(&format!(
             "compacted context: ~{before} → ~{after} tokens"
         )));
-        Ok(())
+        Ok(Compaction::Compacted)
     }
 
     fn commit_interrupted(&mut self, committed: &mut usize, text: String) -> Result<()> {
@@ -852,6 +893,247 @@ mod tests {
         let row: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(row["step"], 1);
         assert_eq!(row["meta"]["rust_pure"]["result"]["value"], "42");
+    }
+
+    // A committed fixture with a large result in the latest whole Run group.
+    fn compaction_history() -> Vec<Message> {
+        vec![
+            Message::System {
+                content: "frozen".into(),
+            },
+            Message::User {
+                content: "exact constraint".into(),
+                images: vec![],
+            },
+            answer(&"old".repeat(4500)).message,
+            answer(&"older".repeat(3000)).message,
+            call("c").message,
+            Message::Tool {
+                tool_call_id: "c".into(),
+                content: format!("{}MIDDLE-NEEDLE{}", "界".repeat(1600), "尾".repeat(1600)),
+            },
+        ]
+    }
+
+    fn compaction_session() -> (tempfile::TempDir, Session<Mock>) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = Session::new(Mock {
+            replies: [answer("handoff")].into(),
+        });
+        session.messages = compaction_history();
+        session.context_window = 16_000;
+        session.context_tokens = context::estimate(&session.messages);
+        session.log = Some(
+            log::Log::create(temp.path(), json!({"model":"mock"}), &session.messages).unwrap(),
+        );
+        (temp, session)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compaction_archives_exact_result_before_durable_replacement() {
+        let (_temp, mut session) = compaction_session();
+        let Message::Tool {
+            content: original, ..
+        } = session.messages.last().unwrap()
+        else {
+            unreachable!()
+        };
+        let original = original.clone();
+        let log = session.log.as_ref().unwrap();
+        let id = log.id.clone();
+        let directory = log.directory.clone();
+        let output = log.output_directory().unwrap();
+        let path = context::evidence_path(&output, &original);
+        let log_path = directory.join(format!("{id}.jsonl"));
+        let before = std::fs::read(&log_path).unwrap();
+        assert!(!output.exists());
+        session
+            .compact_manual("", &AtomicBool::new(false), |_| {})
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let Message::Tool {
+            content,
+            tool_call_id,
+        } = session.messages.last().unwrap()
+        else {
+            panic!("lost Run group")
+        };
+        assert_eq!(tool_call_id, "c");
+        assert!(content.contains(&format!("[recorded output: {}]", path.display())));
+        assert!(content.contains("bytes omitted by compaction"));
+        assert!(!content.contains("MIDDLE-NEEDLE"));
+        assert!(content.len() < original.len() / 8);
+        assert!(std::fs::read(&log_path).unwrap().starts_with(&before));
+        let expected = log::messages_to_log(&session.messages, "mock").unwrap();
+        drop(session);
+        let (log, history) = log::Log::resume(&directory, &id).unwrap();
+        assert_eq!(log::messages_to_log(&history, "mock").unwrap(), expected);
+        assert_eq!(log.context_tokens, context::estimate(&history));
+        assert_eq!(log.ordinal, 3);
+        log.save_evidence(&original).unwrap(); // content-addressed dedup
+        assert_eq!(std::fs::read_dir(output).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compaction_evidence_failure_preserves_committed_log() {
+        let (_temp, mut session) = compaction_session();
+        let log = session.log.as_ref().unwrap();
+        let output = log.output_directory().unwrap();
+        let path = log.directory.join(format!("{}.jsonl", log.id));
+        std::fs::write(&output, "blocked").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let tokens = session.context_tokens;
+        let expected = log::messages_to_log(&session.messages, "mock").unwrap();
+        assert!(
+            session
+                .compact_manual("", &AtomicBool::new(false), |_| {})
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(session.context_tokens, tokens);
+        assert_eq!(
+            log::messages_to_log(&session.messages, "mock").unwrap(),
+            expected
+        );
+        session.provider.replies.push_back(answer("handoff"));
+        let mut committed = session.messages.len();
+        let mut notices = Vec::new();
+        session
+            .compact(
+                &mut committed,
+                &mut TurnStats::default(),
+                &AtomicBool::new(false),
+                &mut |event| {
+                    if let SessionEvent::Notice(s) = event {
+                        notices.push(s.to_owned());
+                    }
+                },
+            )
+            .unwrap();
+        assert!(notices[0].contains("automatic compaction failed"));
+        assert_eq!(session.compact_backoff, tokens + session.context_window / 8);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compaction_evidence_rejects_symlinks_and_corrupt_dedup() {
+        use std::os::unix::fs::symlink;
+        let (temp, session) = compaction_session();
+        let log = session.log.as_ref().unwrap();
+        let output = log.output_directory().unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let text = "fixture".repeat(400);
+        let filename = context::evidence_path(&outside, &text);
+        symlink(&outside, &output).unwrap();
+        assert!(log.save_evidence(&text).is_err());
+        assert!(!filename.exists());
+        std::fs::remove_file(&output).unwrap();
+        std::fs::create_dir(&output).unwrap();
+        let target = context::evidence_path(&output, &text);
+        std::fs::write(&filename, "untouched").unwrap();
+        symlink(&filename, &target).unwrap();
+        assert!(log.save_evidence(&text).is_err());
+        assert_eq!(std::fs::read_to_string(&filename).unwrap(), "untouched");
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&target, "x".repeat(text.len())).unwrap();
+        assert!(log.save_evidence(&text).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "x".repeat(text.len())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compaction_cancel_before_evidence_keeps_log_untouched() {
+        let (_temp, mut session) = compaction_session();
+        let log = session.log.as_ref().unwrap();
+        let output = log.output_directory().unwrap();
+        let path = log.directory.join(format!("{}.jsonl", log.id));
+        let before = std::fs::read(&path).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(
+            session
+                .compact_manual("", &cancel, |event| {
+                    if matches!(event, SessionEvent::Usage(_)) {
+                        cancel.store(true, Ordering::Release);
+                    }
+                })
+                .is_err()
+        );
+        assert!(!output.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(session.compact_backoff, 0);
+    }
+
+    #[test]
+    fn compaction_backoff_retries_at_growth_boundary_and_manual_bypasses() {
+        let mut session = Session::new(Mock {
+            replies: [answer(""), answer("handoff")].into(),
+        });
+        session.messages = compaction_history();
+        session.context_window = 16_000;
+        session.context_tokens = context::estimate(&session.messages);
+        let mut committed = session.messages.len();
+        let mut stats = TurnStats::default();
+        let cancel = AtomicBool::new(false);
+        session
+            .compact(&mut committed, &mut stats, &cancel, &mut |_| {})
+            .unwrap();
+        let boundary = session.context_tokens + session.context_window / 8;
+        assert_eq!(session.compact_backoff, boundary);
+        session.context_tokens = boundary - 1;
+        session
+            .compact(&mut committed, &mut stats, &cancel, &mut |_| {})
+            .unwrap();
+        assert_eq!(session.provider.replies.len(), 1);
+        session.context_tokens = boundary;
+        session
+            .compact(&mut committed, &mut stats, &cancel, &mut |_| {})
+            .unwrap();
+        assert!(session.provider.replies.is_empty());
+        assert_eq!(session.compact_backoff, 0);
+
+        session.messages = compaction_history();
+        session.compact_backoff = u64::MAX;
+        session.provider.replies.push_back(answer("manual"));
+        session.compact_manual("", &cancel, |_| {}).unwrap();
+        assert_eq!(session.compact_backoff, 0);
+    }
+
+    #[test]
+    fn compaction_no_room_backs_off_but_short_history_does_not() {
+        let mut session = Session::new(Mock { replies: [].into() });
+        session.context_window = 100;
+        session.context_tokens = 100;
+        let mut committed = session.messages.len();
+        session
+            .compact(
+                &mut committed,
+                &mut TurnStats::default(),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(session.compact_backoff, 0);
+        session.messages = compaction_history();
+        committed = session.messages.len();
+        session
+            .compact(
+                &mut committed,
+                &mut TurnStats::default(),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            session.compact_backoff,
+            context::estimate(&session.messages) + 12
+        );
     }
 
     #[test]
