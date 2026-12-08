@@ -188,6 +188,68 @@ class UserImages(unittest.TestCase):
         self.assertTrue(all("omitted" in p["text"] for p in self.parts()[1:]))
         self.assertNotIn(self.encoded, json.dumps(self.requests[-1]))
 
+    def test_session_quota_failure_and_duplicate(self):
+        log, _, ref = self.attach()
+        stored = Path(ref["path"])
+        filler = stored.parent / "legacy.png"
+        # Sparse generated fixture: the quota counts logical bytes, not blocks.
+        with filler.open("wb") as out:
+            out.write(self.data)
+            out.truncate(100 * 1024 * 1024 - len(self.data))
+        self.ask("--resume", log.stem, "--image", self.source, "describe")
+        before = log.read_bytes()
+        requests = len(self.requests)
+        other = self.workspace / "other.png"
+        other.write_bytes(png((30, 20, 10)))
+        events = self.ask("--resume", log.stem, "--image", other, "describe", ok=False)
+        self.assertIn("byte quota", events[-1]["error"]["message"])
+        self.assertEqual(events[-1]["error"]["steps"], 0)
+        self.assertEqual(len(self.requests), requests)
+        self.assertEqual(log.read_bytes(), before)
+        self.assertEqual(set(stored.parent.iterdir()), {stored, filler})
+        self.assertEqual(stored.read_bytes(), self.data)
+        self.assertEqual(filler.stat().st_size, 100 * 1024 * 1024 - len(self.data))
+        # A different Session has its own quota.
+        self.ask("--image", other, "describe")
+
+    def clear_images(self, session, ok=True):
+        result = subprocess.run([str(BIN), "images", "clear", session], cwd=self.workspace,
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return result
+
+    def test_explicit_cleanup_retains_history(self):
+        log, _, ref = self.attach()
+        other_log, _, other_ref = self.attach()
+        directory = Path(ref["path"]).parent
+        before = log.read_bytes()
+        requests = len(self.requests)
+        outside = self.workspace / "outside.png"
+        outside.write_bytes(self.data)
+        unknown = directory / "unknown.png"
+        unknown.symlink_to(outside)
+        self.clear_images(log.stem, ok=False)
+        unknown.unlink()
+        self.clear_images("../workspace", ok=False)
+        # The maintenance command needs no provider or credentials.
+        self.config.unlink()
+        self.env.pop("NIB_API_KEY")
+        result = self.clear_images(log.stem)
+        self.assertIn("Removed 1 stored images", result.stdout)
+        self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual(log.read_bytes(), before)
+        self.assertEqual(outside.read_bytes(), self.data)
+        self.assertEqual(Path(other_ref["path"]).read_bytes(), self.data)
+        self.assertTrue(other_log.exists())
+        self.assertEqual(len(self.requests), requests)
+        self.assertIn("Removed 0 stored images", self.clear_images(log.stem).stdout)
+        self.env["NIB_API_KEY"] = "synthetic-key"
+        self.configure()
+        self.ask("--resume", log.stem, "missing")
+        self.assertIn("unavailable", self.parts()[1]["text"])
+        self.ask("--resume", log.stem, "--image", self.source, "describe")
+        self.assertEqual(Path(ref["path"]).read_bytes(), self.data)
+
     def test_confined_references(self):
         log, rows, ref = self.attach()
         stored = Path(ref["path"])

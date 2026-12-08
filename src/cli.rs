@@ -17,6 +17,7 @@ Usage:
   nib config show                       Show resolved configuration
   nib extensions                       Inspect local extension metadata
   nib replay                           Inspect recorded Runs offline
+  nib images clear <id>                Delete stored images for an inactive Session
 
 Options:
   -h, --help            Show help
@@ -26,6 +27,10 @@ Options:
   --effort <level>      Set reasoning effort
   --json                Stream NDJSON events (ask only)
   --image <path>        Attach a local image (ask only; repeat up to 4)
+
+Image storage: 100 MiB and 1024 files per Session; duplicates reuse storage.
+Images clear removes stored pixels, not history; old images may become unavailable.
+No automatic pruning. Inspect nonstandard storage manually if clear refuses it.
 
 TUI: Enter sends · Shift+Enter adds a line · Esc cancels · Ctrl+O opens latest details
 
@@ -57,6 +62,7 @@ pub enum Command {
     ConfigShow,
     Extensions(Vec<String>),
     Replay(Vec<String>),
+    ClearImages(String),
     Js {
         code: String,
         record: bool,
@@ -146,6 +152,10 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, Error> {
         }
         Some("extensions") => return Ok(Command::Extensions(args[1..].to_vec())),
         Some("replay") => return Ok(Command::Replay(args[1..].to_vec())),
+        Some("images") if args.len() == 3 && args[1] == "clear" => {
+            return Ok(Command::ClearImages(args[2].clone()));
+        }
+        Some("images") => return Err(Error::invalid()),
         Some("update" | "plugin" | "--lite") => {
             return Err(Error::new("Command unavailable in this implementation"));
         }
