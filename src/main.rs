@@ -37,6 +37,7 @@ fn entry() -> Result<()> {
         Some("--help" | "-h") if args.len() == 1 => println!(
             "nib-rust\n\nUsage: nib [ask [--json] [--effort <level>] [-c | --resume <id>] <prompt> | -c | --resume <id> | js [--record] <code> | --version]\n\nnib login [service] [--device]\nnib logout <service>\nnib config show\n\nProvider: NIB_BASE_URL, NIB_MODEL, NIB_API_KEY"
         ),
+        Some("replay") => nib::replay::cli(&args[1..])?,
         Some("login") => {
             nib::auth::cli::login(&env::vars().collect(), &args[1..], cancellation()?.as_ref())?
         }

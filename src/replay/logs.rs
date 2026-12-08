@@ -1,0 +1,346 @@
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct Key(pub usize, pub usize);
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.0, self.1)
+    }
+}
+
+pub(super) struct Run {
+    pub code: String,
+    pub expected: Option<String>,
+    pub summary: Option<String>,
+    pub source_reference: bool,
+    pub remaining_steps: Option<u64>,
+    background: Option<String>,
+}
+
+fn string(v: &Value, k: &str) -> Option<String> {
+    v[k].as_str().map(str::to_owned)
+}
+fn nat(v: &Value) -> Result<usize> {
+    Ok(v.as_u64().context("InvalidReplayLog")?.try_into()?)
+}
+fn rows(data: &str) -> impl Iterator<Item = Result<Value>> + '_ {
+    // Ignore an unterminated tail, which is not a committed JSONL row.
+    data.split_inclusive('\n')
+        .filter(|s| s.ends_with('\n') && !s.trim().is_empty())
+        .map(|s| Ok(serde_json::from_str(s)?))
+}
+
+fn completion(runs: &mut BTreeMap<Key, Run>, event: &Value, c: &Value) -> Result<()> {
+    if event["state"].as_str().is_some_and(|s| s != "finished") || c.is_null() {
+        return Ok(());
+    }
+    let key = Key(nat(&c["step"])?, nat(&c["run_index"])?);
+    if let Some(run) = runs.get_mut(&key) {
+        if let (Some(want), Some(actual)) = (
+            &run.background,
+            event["id"].as_str().or(event["background_id"].as_str()),
+        ) && want != actual
+        {
+            return Ok(());
+        }
+        run.expected = string(c, "output");
+        run.summary = string(c, "completion_summary");
+        run.remaining_steps = None;
+        if let Some(reference) = c["source_reference"].as_bool() {
+            run.source_reference = reference;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
+    let mut runs = BTreeMap::<Key, Run>::new();
+    let mut sources = HashMap::<Key, (String, bool)>::new();
+    let (mut len, mut step, mut records) = (0usize, 0usize, 0usize);
+    let mut torn = false;
+    let mut folded = false;
+    for row in rows(data) {
+        let row = match row {
+            Ok(row) => row,
+            Err(_) => {
+                torn = true;
+                continue;
+            }
+        };
+        ensure!(row.is_object(), "InvalidReplayLog");
+        if !row["source"].is_null() {
+            let s = &row["source"];
+            let key = Key(nat(&s["step"])?, nat(&s["run"])?);
+            let code = string(s, "code").context("InvalidReplayLog")?;
+            let failed = s["failed"].as_bool().context("InvalidReplayLog")?;
+            sources.insert(key, (code, failed));
+            if let Some(run) = runs.get_mut(&key) {
+                run.source_reference = failed;
+            }
+            continue;
+        }
+        if row["repair"] == true {
+            torn = false;
+            continue;
+        }
+        ensure!(!torn, "InvalidReplayLog");
+        if !row["background"].is_null() {
+            completion(
+                &mut runs,
+                &row["background"],
+                &row["background"]["completion"],
+            )?;
+            continue;
+        }
+        if [
+            "diagnostic",
+            "agent_session",
+            "bash",
+            "task_stop",
+            "sandbox_unavailable",
+            "hook",
+        ]
+        .iter()
+        .any(|k| !row[*k].is_null())
+        {
+            continue;
+        }
+        let empty = vec![];
+        let messages = if row["messages"].is_null() {
+            &empty
+        } else {
+            row["messages"].as_array().context("InvalidReplayLog")?
+        };
+        if messages.is_empty() && row["transport_fallback"].is_string() {
+            continue;
+        }
+        let from = if row["from"].is_null() {
+            0
+        } else {
+            nat(&row["from"])?
+        };
+        ensure!(from <= len, "InvalidReplayLog");
+        if records == 0 {
+            folded = row["tuning"]["delivery"] == "tool";
+        }
+        records += 1;
+        let appended = from == len;
+        len = from
+            .checked_add(messages.len())
+            .context("InvalidReplayLog")?;
+        if !appended || !row["forked_from"].is_null() {
+            continue;
+        }
+        for (m, msg) in messages.iter().enumerate() {
+            if row["deliveries"].is_null() {
+                completion(&mut runs, msg, &msg["background_run"])?;
+            }
+            if msg["role"] != "assistant" {
+                continue;
+            }
+            step += 1;
+            let Some(calls) = msg["tool_calls"].as_array() else {
+                continue;
+            };
+            for (index, call) in calls.iter().enumerate() {
+                let key = Key(step, index);
+                let f = &call["function"];
+                let Some(name @ ("run" | "rerun")) = f["name"].as_str() else {
+                    continue;
+                };
+                let Some(args) = f["arguments"]
+                    .as_str()
+                    .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                else {
+                    continue;
+                };
+                let source = sources.get(&key);
+                let code = if name == "rerun" {
+                    source.map(|s| s.0.clone())
+                } else {
+                    string(&args, "code")
+                };
+                let Some(code) = code else {
+                    continue;
+                };
+                let id = call["id"].as_str().context("InvalidReplayLog")?;
+                let mut expected = messages[m + 1..]
+                    .iter()
+                    .take_while(|r| r["role"] != "assistant")
+                    .find(|r| r["role"] == "tool" && r["tool_call_id"] == id)
+                    .and_then(|r| string(r, "content"));
+                let mut run = Run {
+                    code,
+                    expected: None,
+                    summary: None,
+                    source_reference: source.is_some_and(|s| s.1),
+                    remaining_steps: None,
+                    background: None,
+                };
+                if let Some(result) = row["run_results"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|r| r["tool_call_id"] == id))
+                {
+                    run.background = string(result, "background_id");
+                    run.summary = string(result, "completion_summary");
+                    run.remaining_steps = result["remaining_steps"].as_u64();
+                    if run.background.is_some() {
+                        expected = None;
+                    } else if let Some(own) = string(result, "output") {
+                        expected = Some(own);
+                    } else if folded
+                        && row["deliveries"].is_null()
+                        && let (Some(text), Some(n)) =
+                            (&mut expected, result["output_bytes"].as_u64())
+                    {
+                        text.truncate(text.floor_char_boundary(n.min(text.len() as u64) as usize));
+                    }
+                }
+                run.expected = expected;
+                runs.insert(key, run);
+            }
+        }
+        if let Some(deliveries) = row["deliveries"].as_array() {
+            for d in deliveries {
+                completion(&mut runs, &d["event"], &d["event"]["completion"])?;
+            }
+        }
+    }
+    ensure!(records != 0, "InvalidReplayLog");
+    Ok(runs)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Entry {
+    pub index: usize,
+    pub seq: usize,
+    pub name: String,
+    pub args: Value,
+    pub ok: bool,
+    #[serde(default)]
+    pub result: Value,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+pub(super) struct Recording {
+    pub key: Key,
+    pub start: i64,
+    pub end: Option<String>,
+    pub budget: usize,
+    pub policy: u64,
+    pub incomplete: bool,
+    pub entries: Vec<Entry>,
+}
+pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
+    let mut records = Vec::<Recording>::new();
+    let mut by_key = HashMap::new();
+    let mut resolved = HashMap::<String, (Value, bool)>::new();
+    let mut expanded_bytes = 0usize;
+    for row in rows(data) {
+        let row = row?;
+        let key = Key(nat(&row["step"])?, nat(&row["run"])?);
+        ensure!(
+            key.0 > 0 && row.get("type").is_none() && row.get("same_as").is_none(),
+            "InvalidReplayLog"
+        );
+        let i = *by_key.entry(key).or_insert_with(|| {
+            records.push(Recording {
+                key,
+                start: 0,
+                end: None,
+                budget: 16384,
+                policy: 0,
+                incomplete: false,
+                entries: vec![],
+            });
+            records.len() - 1
+        });
+        let r = &mut records[i];
+        ensure!(r.end.is_none(), "InvalidReplayLog: row after metadata");
+        if let Some(meta) = row.get("meta") {
+            r.start = meta["start_ms_epoch"]
+                .as_i64()
+                .context("InvalidReplayLog")?;
+            let end = meta["end"].as_str().context("InvalidReplayLog")?;
+            ensure!(
+                matches!(end, "ok" | "error" | "timeout" | "cancelled"),
+                "InvalidReplayLog"
+            );
+            r.end = Some(end.into());
+            r.incomplete |= matches!(end, "timeout" | "cancelled");
+            if let Some(v) = meta.get("incomplete") {
+                r.incomplete |= v.as_bool().context("InvalidReplayLog")?;
+            }
+            if let Some(v) = meta.get("run_output_bytes") {
+                r.budget = nat(v)?;
+                ensure!((16384..=16777216).contains(&r.budget), "InvalidReplayLog");
+            }
+            if let Some(v) = meta.get("output_policy") {
+                r.policy = v.as_u64().context("InvalidReplayLog")?;
+                ensure!(r.policy <= 2, "InvalidReplayLog");
+            }
+            continue;
+        }
+        ensure!(row.get("args").is_some(), "InvalidReplayLog");
+        let mut e: Entry = serde_json::from_value(row.clone())?;
+        if e.ok {
+            if let Some(hash) = e.result.get("same_as").and_then(Value::as_str) {
+                if let Some((result, truncated)) = resolved.get(hash) {
+                    expanded_bytes =
+                        expanded_bytes.saturating_add(result.as_str().map_or(0, str::len));
+                    ensure!(
+                        expanded_bytes <= super::MAX_LOG,
+                        "replay alias expansion exceeds byte limit"
+                    );
+                    e.result = result.clone();
+                    e.truncated |= truncated;
+                } else {
+                    e.result = Value::String(String::new());
+                    e.truncated = true;
+                }
+            }
+            if e.result.is_null() {
+                e.result = Value::String(String::new());
+                e.truncated = true;
+            }
+            ensure!(e.result.is_string(), "InvalidReplayLog");
+            ensure!(
+                e.result.as_str().is_some_and(|s| s.len() <= 1024 * 1024),
+                "replay result exceeds record byte limit"
+            );
+            if let Some(hash) = row["sha256"].as_str().filter(|h| !h.is_empty()) {
+                resolved.insert(hash.into(), (e.result.clone(), e.truncated));
+            }
+        } else {
+            ensure!(row.get("result").is_none(), "InvalidReplayLog");
+            if e.error.is_none() {
+                e.error = Some(String::new());
+                e.truncated = true;
+            }
+        }
+        r.incomplete |= e.truncated;
+        r.entries.push(e);
+    }
+    for r in &mut records {
+        let mut indices = HashSet::new();
+        let mut seq = HashSet::new();
+        for e in &r.entries {
+            ensure!(
+                indices.insert(e.index) && seq.insert(e.seq),
+                "InvalidReplayLog: duplicate call"
+            );
+        }
+        r.incomplete |= r.end.is_none()
+            || (0..r.entries.len()).any(|i| !indices.contains(&i) || !seq.contains(&i));
+        r.entries.sort_by_key(|e| e.index);
+    }
+    Ok(records)
+}
