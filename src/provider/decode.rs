@@ -8,8 +8,8 @@ use hyper::body::Incoming;
 type HttpResponse = http::Response<Incoming>;
 use serde::Deserialize;
 
-const MAX_EVENT: usize = 2 * 1024 * 1024;
-const MAX_STREAM: usize = 16 * 1024 * 1024;
+pub(super) const MAX_EVENT: usize = 2 * 1024 * 1024;
+pub(super) const MAX_STREAM: usize = 16 * 1024 * 1024;
 const MAX_CALLS: usize = 65;
 
 #[derive(Default)]
@@ -96,6 +96,7 @@ struct Chunk {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Choice {
+    index: usize,
     finish_reason: Option<String>,
     delta: Delta,
 }
@@ -153,6 +154,9 @@ impl Accumulator {
         let chunk: Chunk = serde_json::from_slice(data).map_err(|_| invalid())?;
         if chunk.error.is_some() {
             return Err(Failure::terminal("provider stream reported an error"));
+        }
+        if chunk.choices.len() > 1 || chunk.choices.iter().any(|c| c.index != 0) {
+            return Err(invalid());
         }
         if let Some(usage) = chunk.usage {
             self.usage = usage.into();
@@ -243,10 +247,14 @@ fn validate_calls(calls: &[ToolCall], finish_reason: &str) -> AttemptResult<()> 
     if calls.len() > MAX_CALLS {
         return Err(Failure::terminal("too many provider tool calls"));
     }
+    let mut ids = std::collections::BTreeSet::new();
     if (finish_reason == "tool_calls" && calls.is_empty())
-        || calls
-            .iter()
-            .any(|c| c.id.is_empty() || c.function.name.is_empty() || c.kind != "function")
+        || calls.iter().any(|c| {
+            c.id.is_empty()
+                || c.function.name.is_empty()
+                || c.kind != "function"
+                || !ids.insert(&c.id)
+        })
     {
         return Err(invalid());
     }
@@ -404,6 +412,28 @@ mod tests {
             }
         }
         assert_eq!(events, [b"{\"a\":1}\n2".to_vec(), b"[DONE]".to_vec()]);
+    }
+
+    #[test]
+    fn chat_rejects_multiple_choices_and_duplicate_call_ids() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+        let cancel = AtomicBool::new(false);
+        let clock = Clock::new(super::super::Limits::default(), &cancel, Instant::now());
+        for data in [
+            br#"{"choices":[{"index":1,"delta":{"content":"wrong"}}]}"#.as_slice(),
+            br#"{"choices":[{"delta":{"content":"one"}},{"delta":{"content":"two"}}]}"#.as_slice(),
+        ] {
+            let mut accumulator = Accumulator::default();
+            assert!(
+                accumulator
+                    .push(data, &clock, &mut |_| panic!("unexpected delta"))
+                    .is_err()
+            );
+        }
+        let mut accumulator = Accumulator::default();
+        accumulator.push(br#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"same","function":{"name":"run","arguments":"{}"}},{"index":1,"id":"same","function":{"name":"run","arguments":"{}"}}]}}]}"#, &clock, &mut |_| {}).unwrap();
+        assert!(accumulator.finish().is_err());
     }
 
     #[test]
