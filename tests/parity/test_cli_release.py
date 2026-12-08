@@ -1,0 +1,424 @@
+"""Exercise the release fast path against committed Git trees."""
+import os
+import hashlib
+import io
+import platform
+import tarfile
+import zipfile
+import json
+import tomllib
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = Path(os.environ.get("NIB_TEST_BIN", ROOT / "target/debug/nib")).resolve()
+VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "scripts"))
+import release_artifact as artifact
+
+
+def isolated(root):
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(
+        ("NIB_", "CODEX_", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_", "GIT_"))}
+    env.update(HOME=str(root), USERPROFILE=str(root), NIB_HOME=str(root / "nib home"),
+               CODEX_HOME=str(root / "codex home"), NIB_PROVIDER="invalid")
+    return env
+
+
+CLASSIFIER = Path(__file__).resolve().parents[2] / 'scripts/ci_release_metadata.py'
+
+
+class ReleaseMetadataTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name)
+        self.env = isolated(self.repo) | dict(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_COUNT='0')
+        self.git('init', '-q', '-b', 'main')
+        self.git('config', 'user.name', 'CI Test')
+        self.git('config', 'user.email', 'ci@example.test')
+        self.release('1.0.0')
+        self.base = self.commit()
+
+    def git(self, *args):
+        return subprocess.check_output(['git', *args], cwd=self.repo, env=self.env, text=True).strip()
+
+    def commit(self):
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'fixture')
+        return self.git('rev-parse', 'HEAD')
+
+    def release(self, version='1.0.1', *, note_path=None, note=None, dependency='old-hash'):
+        (self.repo / 'Cargo.toml').write_text(
+            f'[package]\nname = "nib"\nversion = "{version}"\n[dependencies]\ndep = "{dependency}"\n')
+        (self.repo / 'Cargo.lock').write_text(
+            f'version = 4\n\n[[package]]\nname = "nib"\nversion = "{version}"\n')
+        path = self.repo / 'docs/releases' / (note_path or f'{version}.md')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(note if note is not None else
+                        f'# nib {version}\n\nNotes.\n\n---\n\n# nib {version}（中文）\n\n发行说明。\n',
+                        encoding='utf-8')
+        return path
+
+    def classify(self, *refs):
+        return subprocess.run([sys.executable, CLASSIFIER, *refs], cwd=self.repo, env=self.env,
+                              capture_output=True, text=True, check=False)
+
+    def assert_mode(self, mode, *refs):
+        result = self.classify(*refs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), mode)
+
+    def assert_invalid(self, message, *refs):
+        result = self.classify(*refs)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(message, result.stderr)
+        self.assertNotIn('metadata', result.stdout)
+
+    def test_version_and_matching_bilingual_note(self):
+        self.release()
+        self.assert_mode('metadata', self.base, self.commit())
+
+    def test_current_version_notes_only_and_empty_diff_use_full(self):
+        self.release('1.0.0', note='Reworded notes.')
+        self.assert_mode('full', self.base, self.commit())
+        self.assert_mode('full', self.base, self.base)
+
+    def test_mixed_change_uses_full_even_with_newline_in_filename(self):
+        self.release()
+        (self.repo / 'unknown\nchange').touch()
+        self.assert_mode('full', self.base, self.commit())
+
+    def test_dependency_change_uses_full_even_with_version_and_notes(self):
+        self.release(dependency='new-hash')
+        self.assert_mode('full', self.base, self.commit())
+
+    def test_lock_dependency_change_uses_full(self):
+        self.release()
+        with (self.repo / 'Cargo.lock').open('a') as lock:
+            lock.write('\n[[package]]\nname = "other"\nversion = "1.0.0"\n')
+        self.assert_mode('full', self.base, self.commit())
+
+    def test_stale_lock_uses_full(self):
+        old = (self.repo / 'Cargo.lock').read_bytes()
+        self.release()
+        (self.repo / 'Cargo.lock').write_bytes(old)
+        self.assert_mode('full', self.base, self.commit())
+
+    def test_manifest_mode_change_uses_full(self):
+        self.release()
+        (self.repo / 'Cargo.toml').chmod(0o755)
+        self.assert_mode('full', self.base, self.commit())
+
+    def test_unknown_manifest_edit_uses_full(self):
+        self.release()
+        with (self.repo / 'Cargo.toml').open('a') as manifest:
+            manifest.write('# trailing comment\n')
+        self.assert_mode('full', self.base, self.commit())
+
+    def test_invalid_version_syntax_blocks_fast_path(self):
+        self.release('1.01.1')
+        self.assert_invalid('stable X.Y.Z', self.base, self.commit())
+
+    def test_absent_matching_note_blocks_fast_path(self):
+        self.release().unlink()
+        self.assert_invalid('expected a change to docs/releases/1.0.1.md', self.base, self.commit())
+
+    def test_wrong_note_path_blocks_fast_path(self):
+        self.release(note_path='1.0.2.md')
+        self.assert_invalid('expected a change to docs/releases/1.0.1.md', self.base, self.commit())
+
+    def test_wrong_heading_blocks_fast_path(self):
+        note = self.release()
+        note.write_text(note.read_text(encoding='utf-8').replace('1.0.1（中文）', '1.0.2（中文）'),
+                        encoding='utf-8')
+        self.assert_invalid('heading', self.base, self.commit())
+
+    def test_empty_chinese_body_blocks_fast_path(self):
+        self.release(note='# nib 1.0.1\n\nNotes.\n---\n# nib 1.0.1（中文）\n')
+        self.assert_invalid('nonempty body', self.base, self.commit())
+
+    def test_symlink_note_blocks_fast_path(self):
+        note = self.release()
+        note.unlink()
+        note.symlink_to('1.0.0.md')
+        self.assert_invalid('regular, non-executable', self.base, self.commit())
+
+    def test_missing_history_fails_closed(self):
+        self.assert_mode('full', 'missing-base', self.base)
+        self.assert_mode('full', self.base, 'missing-head')
+
+    def test_pr_compares_merge_base_and_pinned_merge_snapshot(self):
+        self.git('switch', '-qc', 'release')
+        self.release()
+        head = self.commit()
+        self.git('switch', '-q', 'main')
+        (self.repo / 'new-on-base').touch()
+        advanced_base = self.commit()
+        self.git('merge', '--no-ff', '--no-edit', 'release')
+        merge = self.git('rev-parse', 'HEAD')
+        self.assert_mode('metadata', advanced_base, head, merge)
+        self.assert_mode('full', self.base, head, merge)  # Stale base SHA.
+
+        (self.repo / 'unexpected-integration-change').touch()
+        self.git('add', '-A')
+        self.git('commit', '--amend', '--no-edit')
+        self.assert_mode('full', advanced_base, head, 'HEAD')
+
+    def test_pr_with_mixed_authored_diff_uses_full_even_if_base_already_has_app_change(self):
+        self.git('switch', '-qc', 'mixed')
+        self.release()
+        (self.repo / 'app').touch()
+        head = self.commit()
+        self.git('switch', '-q', 'main')
+        (self.repo / 'app').touch()
+        advanced_base = self.commit()
+        self.git('merge', '--no-ff', '--no-edit', 'mixed')
+        self.assert_mode('metadata', advanced_base, 'HEAD')
+        self.assert_mode('full', advanced_base, head, 'HEAD')
+
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="nib cli 测试 ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.env = isolated(self.root)
+
+    def invoke(self, *args, input=b""):
+        return subprocess.run([str(BIN), *args], cwd=self.root, env=self.env,
+                              input=input, capture_output=True, timeout=5)
+
+    def test_help_without_configuration(self):
+        # Malformed config must not block help or produce Session files.
+        home = Path(self.env["NIB_HOME"])
+        home.mkdir()
+        (home / "config.toml").write_text("[malformed")
+        for args in (["--help"], ["-h"], ["ask", "--help"]):
+            result = self.invoke(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"Usage:", result.stdout)
+            self.assertIn(b"Ctrl+O", result.stdout)
+            self.assertEqual(result.stderr, b"")
+        for args in (["--x"], ["ask", "--x"], ["ask", "prompt", "--x"]):
+            result = self.invoke(*args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stderr, "nib: Unknown option: --x · run nib --help\n".encode())
+        self.assertEqual(list(home.iterdir()), [home / "config.toml"])
+
+    def test_version(self):
+        for flag in ("--version", "-V"):
+            result = self.invoke(flag)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.decode().strip(), f"nib {VERSION}")
+            self.assertEqual(result.stderr, b"")
+
+    def test_machine_error_code_stays_stable(self):
+        result = self.invoke("ask", "--json")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["error"]["message"], "MissingPrompt")
+        self.assertEqual(result.stderr, b"")
+
+    def test_missing_prompt_with_nonterminal_input(self):
+        result = self.invoke("ask", input=b"ignored\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"Missing prompt", result.stderr)
+
+    def test_invalid_options(self):
+        for args, message in [
+            (["--resume"], "MissingSessionId"),
+            (["--resume", "../outside"], "32 lowercase hexadecimal"),
+            (["-c", "--resume", "a" * 32], "Conflicting resume"),
+            (["--effort"], "Use --effort"),
+            (["ask", "--effort", "unknown", "prompt"], "Use --effort"),
+        ]:
+            with self.subTest(args=args):
+                result = self.invoke(*args)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message.encode(), result.stderr)
+                self.assertEqual(result.stdout, b"")
+
+    @unittest.skipUnless(os.name == "posix", "requires byte-valued argv")
+    def test_invalid_prompt_utf8(self):
+        for args, stdin in [([b"bad\xff"], b""), ([b"-"], b"bad\xff")]:
+            with self.subTest(args=args):
+                result = self.invoke("ask", *args, input=stdin)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(result.stderr, b"nib: Prompt is not valid UTF-8\n")
+
+    @unittest.skipUnless(os.name == "posix", "requires a PTY")
+    def test_terminal_prompt(self):
+        import errno
+        import pty
+        import select
+        import time
+
+        for text, status in [(b" \n", 0), (b"\x04", 0), (b"a request\n", 1), (b"bad\xff\n", 1)]:
+            with self.subTest(text=text):
+                master, slave = pty.openpty()
+                try:
+                    child = subprocess.Popen([str(BIN), "ask"], cwd=self.root, env=self.env,
+                                             stdin=slave, stderr=slave, stdout=subprocess.PIPE)
+                finally:
+                    os.close(slave)
+                screen = bytearray()
+                try:
+                    deadline = time.monotonic() + 5
+
+                    def drain():
+                        if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                            self.fail(f"Timed out reading terminal: {screen!r}")
+                        try:
+                            chunk = os.read(master, 4096)
+                        except OSError as error:
+                            if error.errno != errno.EIO:
+                                raise
+                            chunk = b""
+                        screen.extend(chunk)
+                        return bool(chunk)
+
+                    while b"nib > " not in screen and drain():
+                        pass
+                    self.assertIn(b"nib > ", screen)
+                    os.write(master, text)
+                    while drain():
+                        pass
+                    stdout, _ = child.communicate(timeout=5)
+                    self.assertEqual(child.returncode, status, screen)
+                    self.assertEqual(stdout, b"")
+                    self.assertEqual(b"nib:" in screen, status != 0)
+                    self.assertNotIn(b"\x1b[2K", screen)
+                    if text == b"bad\xff\n":
+                        self.assertIn(b"nib: Prompt is not valid UTF-8", screen)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                    child.communicate(timeout=5)
+                    os.close(master)
+
+    def test_basic_js_smoke(self):
+        result = self.invoke("js", "console.log(40+2)")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The Rust prototype preserves its existing JSON preview contract.
+        self.assertEqual(json.loads(result.stdout)["logs"], "42\n")
+
+    def test_unavailable_install_update_do_not_touch_home(self):
+        result = self.invoke("update", "9.9.9")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"unavailable", result.stderr)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+
+class ArtifactTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="release-fixture-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.payload = b"test"
+
+    def archive(self, os_name, arch, *, filename=None, kind=None, extra=False, mode=0o755):
+        path = self.root / artifact.asset_name(os_name, arch)
+        if path.suffix == ".zip":
+            with zipfile.ZipFile(path, "w") as z:
+                info = zipfile.ZipInfo(filename or "nib.exe")
+                if kind == "link":
+                    info.create_system = 3
+                    info.external_attr = 0o120777 << 16
+                z.writestr(info, self.payload)
+                if extra:
+                    z.writestr("extra", b"extra")
+        else:
+            with tarfile.open(path, "w:gz") as t:
+                info = tarfile.TarInfo(filename or "nib")
+                info.mode = mode
+                if kind == "link":
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = "elsewhere"
+                    t.addfile(info)
+                else:
+                    info.size = len(self.payload)
+                    t.addfile(info, io.BytesIO(self.payload))
+                if extra:
+                    t.addfile(tarfile.TarInfo("extra"))
+        self.sums(path)
+        return path
+
+    def sums(self, path):
+        (self.root / "SHA256SUMS").write_text(
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n")
+
+    def test_release_versions_platforms_and_checksums(self):
+        self.assertEqual(artifact.stable_version("v0.8.0"), "0.8.0")
+        with self.assertRaises(ValueError):
+            artifact.stable_version("../bad")
+        self.assertTrue(artifact.newer("0.9.0", "v0.8.0"))
+        self.assertFalse(artifact.newer("0.8.0", "0.8.0"))
+        self.assertFalse(artifact.newer("0.8.0", "0.9.0"))
+        for os_name, arch, expected in [
+            ("Linux", "amd64", "nib-x86_64-linux.tar.gz"),
+            ("Linux", "aarch64", "nib-aarch64-linux.tar.gz"),
+            ("Darwin", "arm64", "nib-aarch64-macos.tar.gz"),
+            ("Windows", "AMD64", "nib-x86_64-windows-preview.zip"),
+        ]:
+            with self.subTest(platform=expected):
+                self.assertEqual(self.archive(os_name, arch).name, expected)
+                self.assertEqual(artifact.verify(self.root, os_name, arch),
+                                 hashlib.sha256(self.payload).hexdigest())
+        for pair in [("windows", "aarch64"), ("macos", "x86_64"), ("linux", "riscv64")]:
+            with self.assertRaisesRegex(ValueError, "Unsupported platform"):
+                artifact.asset_name(*pair)
+
+    def test_checksum_failure_preserves_artifact(self):
+        path = self.archive("linux", "x86_64")
+        original = path.read_bytes()
+        sums = self.root / "SHA256SUMS"
+        good = sums.read_text()
+        for bad, message in [
+            ("0" * 64 + "  " + path.name, "Checksum mismatch"),
+            ("bad  " + path.name, "Invalid checksum"),
+            ("", "Missing or duplicate"),
+            (good * 2, "Missing or duplicate"),
+        ]:
+            sums.write_text(bad)
+            with self.assertRaisesRegex(ValueError, message):
+                artifact.verify(self.root, "linux", "x86_64")
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(set(self.root.iterdir()), {path, sums})
+        sums.write_text(good)
+        self.assertEqual(artifact.verify(self.root, "linux", "x86_64"),
+                         hashlib.sha256(self.payload).hexdigest())
+
+    def test_invalid_archives(self):
+        for os_name in ("linux", "windows"):
+            for options in (dict(filename="../nib"), dict(kind="link"), dict(extra=True)):
+                with self.subTest(os=os_name, options=options):
+                    self.archive(os_name, "x86_64", **options)
+                    with self.assertRaisesRegex(ValueError, "Invalid archive"):
+                        artifact.verify(self.root, os_name, "x86_64")
+
+    def test_worktree_binary_package(self):
+        # Native build packaging smoke: no execution of any archive content.
+        os_name, arch = platform.system(), platform.machine()
+        try:
+            artifact.asset_name(os_name, arch)
+        except ValueError:
+            self.skipTest("native build target is not a supported release platform")
+        self.payload = BIN.read_bytes()
+        path = self.archive(os_name, arch)
+        result = subprocess.run([sys.executable, ROOT / "scripts/release_artifact.py",
+                                 self.root, os_name, arch], env=isolated(self.root),
+                                cwd=self.root, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(path.name, result.stdout)
+        self.assertIn(hashlib.sha256(self.payload).hexdigest(), result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
