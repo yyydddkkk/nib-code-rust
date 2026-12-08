@@ -153,6 +153,80 @@ class TuiTest(unittest.TestCase):
         for marker in (b"\x1b[?1049l", b"\x1b[?2004l", b"\x1b[?1000l", b"\x1b[?25h"):
             self.assertIn(marker, t.read())
 
+    def test_local_model_catalog_is_read_only(self):
+        with fixture([]) as (t, _, requests):
+            home = Path(t.env["NIB_HOME"])
+            def snapshot():
+                return {p.relative_to(home): p.read_bytes() for p in home.rglob('*') if p.is_file()}
+            before = snapshot()
+            t.send("/model\r")
+            t.expect("Local catalog · read-only")
+            t.expect("codex/gpt-6.2-sol")
+            t.send("gpt-6.1-t")
+            t.expect("openai/gpt-6.1-terra")
+            self.assertTrue(t.shown("codex/gpt-6.1-terra"))
+            t.send("\x1b[B\t")
+            t.expect("/model openai/gpt-6.1-terra")
+            self.assertFalse(t.shown("active model unchanged"))
+            t.send("\r")
+            t.expect("Local catalog · active model unchanged")
+            t.expect("Context: 1050000 tokens")
+            t.expect("Reasoning can be disabled")
+            t.send("\x1b")
+            t.wait(lambda: not t.shown("active model unchanged"), "catalog details dismissed")
+            t.send("/model unknown\r")
+            t.expect("No matching catalog models")
+            t.send("\x1b")
+            t.wait(lambda: not t.shown("No matching catalog models"), "catalog dismissed")
+            t.send("\r")
+            t.expect("No matching catalog models")
+            t.send("\x15\x1b[200~/model deepseek/deepseek-v4\x1b[201~\r")
+            t.expect("deepseek/deepseek-v4-pro")
+            t.send("\r")
+            t.expect("Context: 1000000 tokens")
+            self.assertTrue(t.shown("mock-view-model"))
+            self.assertEqual(snapshot(), before)
+            self.assertEqual(requests, [])
+            t.send("\x1b")
+            t.wait(lambda: not t.shown("active model unchanged"), "details dismissed")
+            t.send("\x04")
+            self.assert_restored_terminal(t)
+            self.assertEqual(snapshot(), before)
+            self.assertEqual(requests, [])
+
+    def test_model_catalog_during_turn_does_not_cancel_or_queue(self):
+        release = threading.Event()
+
+        def gated(h):
+            if not release.wait(10):
+                return
+            raw = json.dumps(answer("Original turn completed")).encode()
+            h.send_response(200)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(raw)))
+            h.end_headers()
+            h.wfile.write(raw)
+
+        try:
+            with fixture([gated]) as (t, _, requests):
+                t.send("Original prompt\r")
+                t.wait(lambda: len(requests) == 1, "original request parked")
+                t.send("/model xai/grok-4.6\r")
+                t.expect("Local catalog · active model unchanged")
+                t.expect("xai/grok-4.6")
+                t.send("\x1b")
+                t.wait(lambda: not t.shown("active model unchanged"), "details dismissed")
+                t.expect("Waiting for model")
+                self.assertEqual(len(requests), 1)
+                release.set()
+                t.expect("Original turn completed")
+                t.send("\x04")
+                self.assert_restored_terminal(t)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0]["model"], "mock-view-model")
+        finally:
+            release.set()
+
     def test_resume_transcript_and_input_history(self):
         payload = "multiline 中文\n" * 6 + "paste-tail"
         with fixture([answer("First durable answer"), answer("Second durable answer"),
