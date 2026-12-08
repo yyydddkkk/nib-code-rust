@@ -1,9 +1,10 @@
 use super::SYSTEM;
 use crate::provider::Message;
 use anyhow::{Context, Result, bail, ensure};
+use nib::extensions::Snapshot;
 use ring::digest::{SHA256, digest};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{fs, io::ErrorKind, path::Path};
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -98,7 +99,11 @@ impl Tuning {
     }
 }
 
-pub fn system(home: &Path, cwd: &Path, max_steps: Option<usize>) -> Result<(String, String)> {
+pub fn system(
+    home: &Path,
+    cwd: &Path,
+    max_steps: Option<usize>,
+) -> Result<(String, String, Snapshot)> {
     let mut text = format!("{SYSTEM}\n\nWorking directory: {}", cwd.display());
     if let Some(n) = max_steps {
         text.push_str(&format!("\nThis Turn may use at most {n} Steps; when they run out, the Turn stops without another model request."));
@@ -128,7 +133,43 @@ pub fn system(home: &Path, cwd: &Path, max_steps: Option<usize>) -> Result<(Stri
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
         }
     }
-    Ok((text, hash))
+    let user_home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME")
+    }
+    .filter(|p| !p.is_empty())
+    .map(std::path::PathBuf::from);
+    let user_home = user_home.map(std::path::absolute).transpose()?;
+    let snapshot =
+        Snapshot::load_optional_user_home(&std::path::absolute(home)?, user_home.as_deref(), root)?;
+    Ok((snapshot.append_index(&text), hash, snapshot))
+}
+
+/// Store the full metadata catalog for exact resume plus the reference summary
+/// and declaration fields. These fields are not messages or tool bindings.
+pub fn record_extensions(header: &mut Value, snapshot: &Snapshot) -> Result<()> {
+    header["extensions"] = serde_json::to_value(snapshot)?;
+    header["skills"] = json!({"count":snapshot.indexed.len(), "found":snapshot.skills.len(),
+        "missing":snapshot.missing.len(), "skipped":snapshot.skipped});
+    header["plugin_skills"] = json!(
+        snapshot
+            .skills
+            .iter()
+            .filter(|s| s.plugin_root.is_some())
+            .collect::<Vec<_>>()
+    );
+    header["mcp_servers"] = serde_json::to_value(&snapshot.servers)?;
+    Ok(())
+}
+
+pub fn restore_extensions(header: &Value) -> Result<Snapshot> {
+    match header.get("extensions") {
+        None | Some(Value::Null) => Ok(Snapshot::default()),
+        Some(value) => {
+            serde_json::from_value(value.clone()).context("Invalid Session extension snapshot")
+        }
+    }
 }
 
 pub fn estimate(messages: &[Message]) -> u64 {

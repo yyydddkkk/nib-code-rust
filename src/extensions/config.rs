@@ -93,6 +93,40 @@ impl Settings {
     /// definitions with the same key. Parse extension sections separately,
     /// rather than forcing those two namespaces into one TOML table.
     pub fn parse(text: &str) -> Result<Self> {
+        // For ordinary TOML use its actual table structure. A section-looking
+        // line in unrelated string data must never enable extensions.
+        if let Ok(table) = toml::from_str::<toml::Table>(text) {
+            let mut sections = BTreeMap::new();
+            for (name, value) in table {
+                match name.as_str() {
+                    "skills" | "plugins" => {
+                        sections.insert(
+                            name,
+                            value
+                                .as_table()
+                                .context("Expected extension table")?
+                                .clone(),
+                        );
+                    }
+                    "mcp" => {
+                        let mut switches = toml::Table::new();
+                        for (id, value) in value.as_table().context("Expected MCP table")? {
+                            if let Some(definition) = value.as_table() {
+                                sections.insert(format!("mcp.{id}"), definition.clone());
+                            } else {
+                                switches.insert(id.clone(), value.clone());
+                            }
+                        }
+                        sections.insert(name, switches);
+                    }
+                    "mcp_dynamic" => bail!("Invalid MCP section"),
+                    _ => {}
+                }
+            }
+            return Self::from_sections(sections);
+        }
+        // Compatibility with the pinned MCP syntax, which permits a switch
+        // and a definition with the same key (not valid standard TOML).
         let mut sections = BTreeMap::<String, toml::Table>::new();
         let mut current = None;
         for line in text.lines() {
@@ -131,6 +165,13 @@ impl Settings {
                     value.get(key).context("Invalid extension key")?.clone(),
                 );
             }
+        }
+        Self::from_sections(sections)
+    }
+
+    fn from_sections(sections: BTreeMap<String, toml::Table>) -> Result<Self> {
+        for table in sections.values() {
+            ensure!(table.keys().all(|key| bare_name(key)), "Expected bare key");
         }
         let switches = |section: &str| -> Result<BTreeSet<String>> {
             let mut result = BTreeSet::new();

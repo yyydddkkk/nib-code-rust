@@ -53,7 +53,7 @@ fn valid_package_name(name: &str) -> bool {
     bare_name(name) && name.len() <= 100 && name.as_bytes()[0].is_ascii_alphanumeric()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Snapshot {
     /// All native skills and only enabled package entries (including manual-only entries).
     pub skills: Vec<Skill>,
@@ -69,6 +69,14 @@ pub struct Snapshot {
 impl Snapshot {
     /// Paths are deliberately explicit; the extension service never looks up HOME.
     pub fn load(home: &Path, user_home: &Path, project: &Path) -> Result<Self> {
+        Self::load_optional_user_home(home, Some(user_home), project)
+    }
+
+    pub fn load_optional_user_home(
+        home: &Path,
+        user_home: Option<&Path>,
+        project: &Path,
+    ) -> Result<Self> {
         let settings = match read_text(&home.join("config.toml"), JSON_LIMIT) {
             Ok(text) => Settings::parse(&text)?,
             Err(e)
@@ -79,12 +87,16 @@ impl Snapshot {
             }
             Err(e) => return Err(e),
         };
-        let (mut skills, mut skipped) = skills::discover(&[
-            user_home.join(".agents/skills"),
+        let mut roots = Vec::new();
+        if let Some(user_home) = user_home {
+            roots.push(user_home.join(".agents/skills"));
+        }
+        roots.extend([
             home.join("skills"),
             project.join(".agents/skills"),
             project.join(".nib/skills"),
-        ])?;
+        ]);
+        let (mut skills, mut skipped) = skills::discover(&roots)?;
         let installed = plugin::installed_names(home)?;
         let mut enabled_plugins = Vec::new();
         let mut servers: BTreeMap<_, _> = settings
@@ -145,7 +157,7 @@ impl Snapshot {
         }
         let selected: BTreeSet<_> = self.indexed.iter().collect();
         let mut out = format!(
-            "{base}\n\nUse tools.read to load a skill's SKILL.md when the task matches its description.\nResolve relative paths against the skill's directory (parent of SKILL.md).\n\n<available_skills>\n"
+            "{base}\n\nThe following skill descriptions are selected by the user. Skill bodies are available only when the user explicitly mentions $name or invokes an enabled package entry. Host reads and execution are unavailable.\n\n<available_skills>\n"
         );
         for skill in self.skills.iter().filter(|s| selected.contains(&s.name)) {
             use std::fmt::Write;
@@ -188,6 +200,58 @@ impl Snapshot {
             }
         }
         result
+    }
+
+    /// Expand only explicit user selections, never the index or model output.
+    /// Missing or invalid files are skipped; committed expanded messages are
+    /// replayed verbatim by Session, not expanded a second time.
+    pub fn expand(&self, text: &str) -> String {
+        use std::fmt::Write;
+        let invoked = self.command(text);
+        let mut used = self.mentioned(text);
+        if let Some(skill) = invoked
+            && !used.contains(&skill)
+        {
+            used.insert(0, skill);
+        }
+        let mut out = text.to_owned();
+        for skill in used {
+            // A package entry must still resolve to its original stored path.
+            // Never follow a replacement link into a different package or file.
+            if let Some(root) = &skill.plugin_root
+                && (!skill.location.starts_with(root)
+                    || fs::canonicalize(&skill.location).ok().as_ref() != Some(&skill.location))
+            {
+                continue;
+            }
+            let Ok(raw) = read_text(&skill.location, TEXT_LIMIT) else {
+                continue;
+            };
+            if !skill.command && skills::parse(&raw, &skill.name, &skill.location).is_err() {
+                continue;
+            }
+            let mut body = skills::body(&raw).to_owned();
+            if let Some(root) = &skill.plugin_root {
+                body = body.replace("${CLAUDE_PLUGIN_ROOT}", &root.to_string_lossy());
+            }
+            if invoked == Some(skill) {
+                let args = text
+                    .find(char::is_whitespace)
+                    .map_or("", |i| text[i..].trim());
+                body = body.replace("$ARGUMENTS", args);
+            }
+            if out.len() == text.len() {
+                out.push_str("\n\nSkills explicitly named in this message; relative paths resolve against the skill's directory (parent of SKILL.md).");
+            }
+            let _ = write!(
+                out,
+                "\n\n<skill name=\"{}\" location=\"{}\">\n{}\n</skill>",
+                escape(&skill.name),
+                escape(&skill.location.to_string_lossy()),
+                body
+            );
+        }
+        out
     }
 
     pub fn command(&self, text: &str) -> Option<&Skill> {
