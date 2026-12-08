@@ -95,12 +95,14 @@ class Terminal:
 
 
 @contextlib.contextmanager
-def fixture(replies, configured=False):
+def fixture(replies, configured=False, routes=None):
     requests = []
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
         def do_POST(self):
+            if routes is not None:
+                routes.append((self.path, self.headers.get("Authorization")))
             requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             reply = replies.pop(0)
             if callable(reply):
@@ -233,6 +235,10 @@ class TuiTest(unittest.TestCase):
                 t.send("\x1b")
                 t.wait(lambda: not t.shown("retry when idle"), "details dismissed")
                 t.expect("Waiting for model")
+                t.send("/effort high\r")
+                t.expect("retry when idle")
+                t.send("\x1b")
+                t.wait(lambda: not t.shown("retry when idle"), "effort panel dismissed")
                 self.assertEqual(len(requests), 1)
                 release.set()
                 t.expect("Original turn completed")
@@ -337,16 +343,122 @@ class TuiTest(unittest.TestCase):
                 self.assertTrue(t.shown("deepseek/deepseek-flash · low"))
 
             select("deepseek/not-in-catalog", "Unknown model context window")
-            select("openai/gpt-6.1-terra", "Switching services requires a new Session")
+            select("openai/gpt-6.1-terra", "openai/gpt-6.1-terra: No provider · run nib login")
             # Remove only the synthetic stored key. Existing provider remains
             # usable; preparing a replacement must fail before committing.
             (home / "auth.json").unlink()
-            select("deepseek/deepseek-v4-pro", "No provider · run nib login")
+            select("deepseek/deepseek-v4-pro", "deepseek/deepseek-v4-pro: No provider · run nib login")
             t.send("Still using first provider\r")
             t.expect("Still original")
             self.assertEqual(requests[0]["model"], "deepseek-flash")
             t.send("\x04")
             self.assert_restored_terminal(t)
+
+    def test_cross_service_switch_starts_fresh_and_resumes_each_identity(self):
+        first = answer("Original service answer")
+        first["choices"][0]["message"]["reasoning_content"] = "opaque original reasoning"
+        routes = []
+        with fixture([first, answer("Other service answer"), answer("Original resumed"),
+                      answer("Other resumed")], configured=True, routes=routes) as (t, _, requests):
+            home = Path(t.env["NIB_HOME"])
+            config = home / "config.toml"
+            # A distinct configured service on the same synthetic HTTP server.
+            base = re.search(r'base_url = "([^"]+)"', config.read_text())[1]
+            with config.open("a") as fp:
+                fp.write('\n[providers.second]\nprotocol = "chat_completions"\n'
+                         f'base_url = "{base}/second"\nmodel = "gpt-local"\n'
+                         'context_window = 128000\n')
+            config_before = config.read_bytes()
+            auth = home / "auth.json"
+            auth.write_text(json.dumps({"keys": {"deepseek": "stored-test-only", "second": "other-test-only"}}))
+            auth_before = auth.read_bytes()
+            old, = (home / "sessions").glob("*.jsonl")
+            t.send("Original service prompt\r")
+            t.expect("Original service answer")
+            t.wait(lambda: len(old.read_bytes().splitlines()) == 2, "original committed")
+            before = old.read_bytes()
+            t.send("/model second/gpt-local\r")
+            t.expect("Enter select")
+            self.assertEqual(list((home / "sessions").glob("*.jsonl")), [old])
+            t.send("\r")
+            t.expect("Selected model · second/gpt-local · low · new Session")
+            self.assertFalse(t.shown("Original service answer"))
+            self.assertEqual(len(requests), 1)
+            new, = set((home / "sessions").glob("*.jsonl")) - {old}
+            self.assertEqual(old.read_bytes(), before)
+            header = json.loads(new.read_bytes().splitlines()[0])
+            self.assertEqual((header["provider"], header["model"], header["profile"]),
+                             ("second", "gpt-local", "codex"))
+            self.assertEqual(len(header["messages"]), 1)
+            t.send("Other service prompt\r")
+            t.expect("Other service answer")
+            self.assertEqual(requests[1]["model"], "gpt-local")
+            self.assertEqual(len(requests[1]["messages"]), 2)
+            self.assertNotIn("opaque original reasoning", json.dumps(requests[1]))
+            t.env.update(NIB_BASE_URL=base, NIB_CONTEXT_WINDOW="1000000")
+            with t.resume("--resume", old.stem) as r:
+                r.expect("deepseek/deepseek-flash · low")
+                r.expect("Original service answer")
+                r.send("Original resume prompt\r")
+                r.expect("Original resumed")
+                self.assertEqual(requests[2]["model"], "deepseek-flash")
+                self.assertEqual(requests[2]["messages"][2]["reasoning_content"], "opaque original reasoning")
+                with r.resume("--resume", new.stem) as n:
+                    n.expect("second/gpt-local · low")
+                    n.expect("Other service answer")
+                    n.send("Other resume prompt\r")
+                    n.expect("Other resumed")
+                    self.assertEqual(requests[3]["model"], "gpt-local")
+                    self.assertEqual(requests[3]["messages"][2]["content"], "Other service answer")
+                    self.assertNotIn("Original service", json.dumps(requests[3]))
+            self.assertEqual(routes, [("/v1/chat/completions", "Bearer stored-test-only"),
+                                      ("/v1/second/chat/completions", "Bearer other-test-only"),
+                                      ("/v1/chat/completions", "Bearer stored-test-only"),
+                                      ("/v1/second/chat/completions", "Bearer other-test-only")])
+            self.assertEqual(config.read_bytes(), config_before)
+            self.assertEqual((home / "auth.json").read_bytes(), auth_before)
+
+    def test_effort_selection_is_local_durable_and_startup_overrides_win(self):
+        with fixture([answer("First answer"), answer("Xhigh answer"), answer("CLI answer"),
+                      answer("Saved answer")], configured=True) as (t, _, requests):
+            home = Path(t.env["NIB_HOME"])
+            log, = (home / "sessions").glob("*.jsonl")
+            config_before = (home / "config.toml").read_bytes()
+            t.send("First prompt\r")
+            t.expect("First answer")
+            before = log.read_bytes()
+            t.send("/effort invalid\r")
+            t.expect("Invalid effort")
+            self.assertEqual(log.read_bytes(), before)
+            t.send("\x1b")
+            t.wait(lambda: not t.shown("Invalid effort"), "invalid effort panel dismissed")
+            t.send("/effort\r")
+            t.expect("/effort xhigh")
+            t.send("\x1b")
+            t.wait(lambda: not t.shown("/effort xhigh"), "effort menu dismissed")
+            self.assertEqual(log.read_bytes(), before)
+            t.send("/effort xhigh\r")
+            t.expect("Selected model · deepseek/deepseek-flash · xhigh")
+            row = json.loads(log.read_bytes().splitlines()[-1])
+            self.assertEqual((row["from"], row["messages"], row["selected_effort"]), (3, [], "xhigh"))
+            self.assertEqual(len(requests), 1)
+            t.send("Xhigh prompt\r")
+            t.expect("Xhigh answer")
+            self.assertEqual(requests[1]["reasoning_effort"], "xhigh")
+            self.assertEqual(requests[1]["messages"][2]["content"], "First answer")
+            with t.resume("--resume", log.stem, "--effort", "medium") as r:
+                r.expect("deepseek/deepseek-flash · medium")
+                r.send("CLI prompt\r")
+                r.expect("CLI answer")
+                self.assertEqual(requests[2]["reasoning_effort"], "medium")
+                r.env.pop("NIB_REASONING_EFFORT")
+                with r.resume("--resume", log.stem) as n:
+                    n.expect("deepseek/deepseek-flash · xhigh")
+                    n.send("Saved prompt\r")
+                    n.expect("Saved answer")
+                    self.assertEqual(requests[3]["reasoning_effort"], "xhigh")
+            self.assertEqual((home / "config.toml").read_bytes(), config_before)
+            self.assertEqual(list((home / "sessions").glob("*.jsonl")), [log])
 
     def test_resume_transcript_and_input_history(self):
         payload = "multiline 中文\n" * 6 + "paste-tail"

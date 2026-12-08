@@ -171,8 +171,7 @@ fn effective_config(
     let effort = effort.map(Effort::parse).transpose()?;
     // Keep the original prototype's explicit endpoint-only invocation isolated
     // from ambient credential files until the full CLI is integrated.
-    if session.is_none_or(|(provider, _)| provider == "chat_completions")
-        && !env.contains_key("NIB_PROVIDER")
+    if !env.contains_key("NIB_PROVIDER")
         && env.get("NIB_BASE_URL").is_some_and(|v| !v.is_empty())
         && env.get("NIB_MODEL").is_some_and(|v| !v.is_empty())
         && env
@@ -181,6 +180,12 @@ fn effective_config(
     {
         let mut env = env.clone();
         env.insert("NIB_PROVIDER".into(), "chat_completions".into());
+        if let Some((provider, _)) = session
+            && provider != "chat_completions"
+        {
+            // The implicit endpoint belongs to Chat, not the selected service.
+            return config::load_session(&env, &config::home(&env)?, effort, session);
+        }
         let store = Store::default();
         let file = FileConfig::default();
         let lookup = Lookup {
@@ -223,13 +228,23 @@ fn connect(
             .unwrap_or("chat_completions");
         (provider, log.header["model"].as_str())
     });
-    let cfg = effective_config(env, effort, persisted)?;
+    let selected_effort = resumed
+        .as_ref()
+        .and_then(|(log, _)| log.header["selected_effort"].as_str().map(str::to_owned));
+    // Explicit startup overrides still win over a saved Session preference.
+    let effective_effort = effort.or_else(|| {
+        (!env.contains_key("NIB_THINKING") && !env.contains_key("NIB_REASONING_EFFORT"))
+            .then_some(selected_effort.as_deref())
+            .flatten()
+    });
+    let cfg = effective_config(env, effective_effort, persisted)?;
     if let Some((log, _)) = &mut resumed {
         // Session settings and future commits must label the resolved identity.
         log.header["provider"] = json!(cfg.provider);
         log.header["model"] = json!(cfg.model);
     }
-    let (provider, settings) = prepare_provider(cfg, env)?;
+    let (provider, mut settings) = prepare_provider(cfg, env)?;
+    settings.selected_effort = selected_effort;
     let effort = settings.effort.clone();
     let session = Session::open(provider, settings, resumed)?;
     Ok((session, effort))
@@ -297,6 +312,7 @@ fn prepare_provider(
             model: cfg.model,
             provider: cfg.provider,
             effort,
+            selected_effort: None,
             context_window: cfg.context_window,
             max_steps: cfg.limits.max_steps.map(usize::try_from).transpose()?,
             tune: env.get("NIB_TUNE").cloned().unwrap_or_default(),
@@ -314,7 +330,7 @@ fn start_interactive(effort: Option<&str>, resume: Option<&Resume>) -> Result<()
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
         interactive_tui(session, effort, cancel, env, effort_override)
     } else {
-        interactive(session, cancel)
+        interactive(session, cancel, env, effort_override)
     }
 }
 
@@ -364,29 +380,31 @@ fn interactive_tui(
                         break;
                     }
                 }
-                tui::Command::SelectModel { provider, model } => {
-                    let result = (|| -> Result<String> {
-                        ensure!(
-                            provider == session.provider_id(),
-                            "Switching services requires a new Session (not implemented here)"
-                        );
-                        let cfg = effective_config(
+                command
+                @ (tui::Command::SelectModel { .. } | tui::Command::SelectEffort { .. }) => {
+                    let result = match command {
+                        tui::Command::SelectModel { provider, model } => select_model(
+                            &mut session,
                             &runtime_env,
                             effort_override.as_deref(),
-                            Some((&provider, Some(&model))),
-                        )?;
-                        ensure!(
-                            cfg.provider == provider && cfg.model == model,
-                            "Selected model did not resolve"
-                        );
-                        let (replacement, settings) = prepare_provider(cfg, &runtime_env)?;
-                        let label = format!(
-                            "{}/{} · {}",
-                            settings.provider, settings.model, settings.effort
-                        );
-                        session.switch_model(replacement, settings)?;
-                        Ok(label)
-                    })();
+                            &provider,
+                            &model,
+                            None,
+                        ),
+                        tui::Command::SelectEffort { effort } => {
+                            let provider = session.provider_id().to_owned();
+                            let model = session.model().to_owned();
+                            select_model(
+                                &mut session,
+                                &runtime_env,
+                                effort_override.as_deref(),
+                                &provider,
+                                &model,
+                                Some(&effort),
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
                     if events
                         .send(tui::Event::ModelSelected(
                             result.map_err(|e| format!("{e:#}")),
@@ -431,12 +449,57 @@ fn interactive_tui(
     result
 }
 
+// Only interactive, user-originated commands reach this function. Resolve
+// and construct the complete replacement before touching the Session log.
+fn select_model(
+    session: &mut Session<ChatCompletions>,
+    env: &Env,
+    startup_effort: Option<&str>,
+    provider: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<tui::ModelSelection> {
+    let same = provider == session.provider_id() && model == session.model();
+    let selected = effort.or_else(|| same.then(|| session.selected_effort()).flatten());
+    // An explicit selection applies now. A changed model otherwise uses the
+    // normal config/environment/CLI precedence, not the old Session choice.
+    let effective = effort
+        .or_else(|| selected.filter(|s| *s == session.effort()))
+        .or(startup_effort);
+    let cfg = effective_config(env, effective, Some((provider, Some(model))))?;
+    ensure!(
+        cfg.provider == provider && cfg.model == model,
+        "Selected model did not resolve"
+    );
+    if let Some(value) = effort {
+        let value = config::Effort::parse(value)?;
+        ensure!(
+            value != config::Effort::None || cfg.can_disable_reasoning,
+            "Selected model does not support effort none"
+        );
+    }
+    let (replacement, mut settings) = prepare_provider(cfg, env)
+        .map_err(|error| anyhow::anyhow!("{provider}/{model}: {error:#}"))?;
+    settings.selected_effort = selected.map(str::to_owned);
+    let label = format!(
+        "{}/{} · {}",
+        settings.provider, settings.model, settings.effort
+    );
+    let fresh = session.switch_model(replacement, settings)?;
+    Ok(tui::ModelSelection { label, fresh })
+}
+
 fn compact_focus(prompt: &str) -> Option<&str> {
     let rest = prompt.trim().strip_prefix("/compact")?;
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
-fn interactive(mut session: Session<ChatCompletions>, cancel: Arc<AtomicBool>) -> Result<()> {
+fn interactive(
+    mut session: Session<ChatCompletions>,
+    cancel: Arc<AtomicBool>,
+    env: Env,
+    startup_effort: Option<String>,
+) -> Result<()> {
     let stdin = io::stdin();
     let terminal = stdin.is_terminal() && io::stdout().is_terminal();
     let mut input = stdin.lock();
@@ -455,6 +518,52 @@ fn interactive(mut session: Session<ChatCompletions>, cancel: Arc<AtomicBool>) -
             "/quit" => break,
             "/new" => session.reset()?,
             s if s.trim().is_empty() => {}
+            s if tui::model_argument(s.trim()).is_some()
+                || tui::effort_argument(s.trim()).is_some() =>
+            {
+                let provider = session.provider_id().to_owned();
+                let model = session.model().to_owned();
+                let selection = if let Some(query) = tui::model_argument(s.trim()) {
+                    match query.split_once('/') {
+                        Some((provider, model))
+                            if !provider.is_empty()
+                                && !model.is_empty()
+                                && !query.contains(char::is_whitespace) =>
+                        {
+                            select_model(
+                                &mut session,
+                                &env,
+                                startup_effort.as_deref(),
+                                provider,
+                                model,
+                                None,
+                            )
+                        }
+                        _ => Err(anyhow::anyhow!("Usage: /model <provider>/<model>")),
+                    }
+                } else {
+                    select_model(
+                        &mut session,
+                        &env,
+                        startup_effort.as_deref(),
+                        &provider,
+                        &model,
+                        tui::effort_argument(s.trim()),
+                    )
+                };
+                match selection {
+                    Ok(selection) => eprintln!(
+                        "Selected model · {}{}",
+                        terminal_text(&selection.label),
+                        if selection.fresh {
+                            " · new Session"
+                        } else {
+                            ""
+                        }
+                    ),
+                    Err(error) => eprintln!("Could not select model: {error:#}"),
+                }
+            }
             s if compact_focus(s).is_some() => {
                 if let Err(error) =
                     session.compact_manual(compact_focus(s).unwrap(), &cancel, |event| {

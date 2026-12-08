@@ -49,7 +49,7 @@ pub(super) fn choices(query: &str) -> Vec<Choice> {
 }
 
 /// Recognize only this command, not ordinary prompts beginning with /modelX.
-pub(super) fn argument(text: &str) -> Option<&str> {
+pub fn argument(text: &str) -> Option<&str> {
     let rest = text.strip_prefix("/model")?;
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }

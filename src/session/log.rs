@@ -564,6 +564,18 @@ impl Log {
             if let Some(next_model) = record["model"].as_str() {
                 model = next_model.to_owned();
             }
+            // Explicit selection checkpoints can set or clear the preference.
+            // Step effort is telemetry, not a startup preference.
+            if let Some(effort) = record.get("selected_effort") {
+                ensure!(
+                    effort.is_null()
+                        || effort
+                            .as_str()
+                            .is_some_and(|s| nib::config::Effort::parse(s).is_ok()),
+                    "Invalid Session effort preference"
+                );
+                header["selected_effort"] = effort.clone();
+            }
         }
         // Effective model is the latest committed model, not necessarily the header's.
         if !model.is_empty() {
