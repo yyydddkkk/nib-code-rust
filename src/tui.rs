@@ -1,4 +1,5 @@
 //! Presentation only: the caller owns Session and supplies events.
+mod catalog;
 mod editor;
 mod history;
 pub use history::History;
@@ -113,6 +114,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/simple", "Toggle Simple mode"),
     ("/help", "Keyboard shortcuts"),
     ("/status", "Turn details"),
+    ("/model", "Browse local model catalog (read-only)"),
 ];
 
 enum Menu {
@@ -121,6 +123,7 @@ enum Menu {
         hits: Vec<paths::Entry>,
     },
     Slash(Vec<&'static str>),
+    Models(Vec<catalog::Choice>),
     Panel(Vec<String>),
 }
 impl Menu {
@@ -128,6 +131,7 @@ impl Menu {
         match self {
             Self::Paths { hits, .. } => hits.len(),
             Self::Slash(h) => h.len(),
+            Self::Models(h) => h.len(),
             Self::Panel(h) => h.len(),
         }
     }
@@ -139,6 +143,9 @@ impl Menu {
                 h[i],
                 COMMANDS.iter().find(|(c, _)| *c == h[i]).unwrap().1
             ),
+            Self::Models(h) => h
+                .get(i)
+                .map_or_else(|| "No matching catalog models".into(), |c| c.qualified()),
             Self::Panel(h) => h[i].clone(),
         }
     }
@@ -192,7 +199,13 @@ impl Ui {
     }
     fn update_menu(&mut self) {
         self.selected = 0;
-        if self.editor.text.starts_with('/') && !self.editor.text.contains(char::is_whitespace) {
+        if let Some(query) = catalog::argument(self.editor.text.trim_start())
+            && self.editor.text != "/model"
+        {
+            self.menu = Some(Menu::Models(catalog::choices(query)));
+        } else if self.editor.text.starts_with('/')
+            && !self.editor.text.contains(char::is_whitespace)
+        {
             self.menu = Some(Menu::Slash(
                 COMMANDS
                     .iter()
@@ -234,6 +247,18 @@ impl Ui {
     }
     fn submit(&mut self, tx: &impl Fn(Command)) -> bool {
         let text = self.editor.text.trim();
+        // A catalog command is always local, even with no matches, after Esc,
+        // after bracketed paste, or while a Turn is active.
+        if let Some(query) = catalog::argument(text) {
+            let hits = catalog::choices(query);
+            if query.is_empty() {
+                self.editor.clear();
+                self.editor.insert("/model ");
+            }
+            self.menu = Some(Menu::Models(hits));
+            self.selected = 0;
+            return true;
+        }
         match text {
             "/quit" => return false,
             "/simple" => self.model.simple = !self.model.simple,
@@ -357,6 +382,19 @@ impl Ui {
                         self.editor.clear();
                         self.editor.insert(hits[self.selected]);
                         return self.submit(tx);
+                    }
+                    Menu::Models(hits) => {
+                        let choice = hits[self.selected];
+                        if k.code == KeyCode::Tab {
+                            self.editor.clear();
+                            self.editor
+                                .insert(&format!("/model {}", choice.qualified()));
+                            self.update_menu();
+                        } else {
+                            self.editor.clear();
+                            self.panel(choice.details());
+                        }
+                        return true;
                     }
                     Menu::Panel(_) => unreachable!(),
                 },
@@ -504,10 +542,14 @@ impl Ui {
                 self.width = w - 6;
                 let editor_rows = wrap(&self.editor.text, self.width);
                 let (cy, cx) = self.editor.position(&editor_rows);
-                let panel_h = self
-                    .menu
-                    .as_ref()
-                    .map_or(0, |m| m.len().min(h / 2).min(h.saturating_sub(4)));
+                let panel_h = self.menu.as_ref().map_or(0, |m| {
+                    let len = if matches!(m, Menu::Models(_)) {
+                        m.len().max(1)
+                    } else {
+                        m.len()
+                    };
+                    len.min(h / 2).min(h.saturating_sub(4))
+                });
                 let edit_h = editor_rows
                     .len()
                     .min((h - panel_h).saturating_sub(3).max(1))
@@ -577,6 +619,12 @@ impl Ui {
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(dim());
+                if matches!(self.menu, Some(Menu::Models(_))) {
+                    frame = frame.title_top(Line::styled(
+                        fit(" Local catalog · read-only ", w - 2),
+                        dim(),
+                    ));
+                }
                 if !simple && w > 12 {
                     frame = frame.title_bottom(
                         Line::styled(format!(" {} ", fit(&self.model_label, w - 8)), dim())
@@ -618,7 +666,10 @@ impl Ui {
                     let top = self.selected.saturating_sub(panel_h.saturating_sub(1));
                     for i in 0..panel_h {
                         let index = top + i;
-                        let style = if index == self.selected && !matches!(menu, Menu::Panel(_)) {
+                        let style = if index == self.selected
+                            && menu.len() > 0
+                            && !matches!(menu, Menu::Panel(_))
+                        {
                             Style::default().add_modifier(Modifier::REVERSED)
                         } else {
                             Style::default()
@@ -727,6 +778,32 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_selection_never_submits_or_queues_even_during_turn() {
+        let mut ui = Ui::new(".".into(), vec![], "mock".into());
+        let tx = |_: Command| panic!("catalog interaction must stay in UI");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        ui.model.active = true;
+        ui.editor.insert("/model GPT-6.1-T");
+        ui.update_menu();
+        ui.key(key(KeyCode::Down), &tx);
+        ui.key(key(KeyCode::Tab), &tx);
+        assert_eq!(ui.editor.text, "/model openai/gpt-6.1-terra");
+        ui.key(key(KeyCode::Enter), &tx);
+        assert!(matches!(&ui.menu, Some(Menu::Panel(lines)) if lines[1] == "openai/gpt-6.1-terra"));
+        assert!(ui.editor.text.is_empty());
+        ui.key(key(KeyCode::Esc), &tx);
+        ui.input(Input::Paste("/model unknown".into()), &tx);
+        ui.key(key(KeyCode::Enter), &tx);
+        assert!(matches!(&ui.menu, Some(Menu::Models(hits)) if hits.is_empty()));
+        ui.key(key(KeyCode::Esc), &tx);
+        assert!(ui.menu.is_none());
+        ui.key(key(KeyCode::Enter), &tx);
+        assert!(ui.queued.is_empty());
+        assert!(ui.model.active);
+        assert_eq!(ui.model_label, "mock");
+    }
+
     #[test]
     fn prediction_is_only_an_editable_ghost_and_late_generations_are_dropped() {
         let mut ui = Ui::new(".".into(), vec![], "mock".into());
