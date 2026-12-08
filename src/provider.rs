@@ -144,6 +144,8 @@ pub struct AttemptReport {
     pub max_gap_ms: Option<u64>,
     pub max_content_gap_ms: Option<u64>,
     pub error: Option<String>,
+    pub error_name: Option<&'static str>,
+    pub transport: &'static str,
     pub codes: Vec<metrics::ArgumentTiming>,
 }
 
@@ -439,7 +441,8 @@ impl ChatCompletions {
         step_started: Instant,
     ) -> AttemptResult<Reply> {
         check_cancel(cancel)?;
-        let clock = timing::Clock::new(self.limits, cancel, step_started);
+        let clock = timing::Clock::new(self.limits, cancel, step_started)
+            .with_websocket(self.wire.provider == "codex" && self.wire.codex_websocket);
         on_event(StreamEvent::AttemptStarted);
         let result = self.transport.run(async {
             clock.check()?;

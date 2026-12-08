@@ -396,7 +396,11 @@ impl<P: Provider> Session<P> {
                 &self.messages,
                 &mut |event| {
                     match &event {
-                        StreamEvent::AttemptStarted => attempts += 1,
+                        StreamEvent::AttemptStarted => {
+                            attempts += 1;
+                            partial.clear();
+                        }
+                        StreamEvent::Retry { .. } => partial.clear(),
                         StreamEvent::AttemptFinished(report) => reports.push(report.clone()),
                         StreamEvent::Text(text) => partial.push_str(text),
                         _ => {}
@@ -414,8 +418,7 @@ impl<P: Provider> Session<P> {
                 Ok(reply) => reply,
                 Err(error) => {
                     if let Some(log) = &mut self.log {
-                        log.append(json!({"diagnostic":{"error_name":"ProviderFailure","message":error.to_string(),
-                            "attempts":attempts,"step":log.ordinal + 1,"model_attempts":reports}}))?;
+                        log.diagnose(&error.to_string(), attempts, &reports)?;
                     }
                     return Err(error);
                 }
@@ -534,16 +537,8 @@ impl<P: Provider> Session<P> {
             let mut record = json!({"usage":reply.usage,"turn_step":n,"effort":self.effort,
                 "ms":elapsed(start),"model_ms":model_ms,"run_ms":run_ms,"attempts":attempts.max(1),
                 "tool_bytes":0,"output_bytes":output_bytes,"run_results":results,"calls":[],"calls_omitted":0,
-                "transport":"sse","incremental":false,"deliveries":[],"model_attempts":reports});
-            if let Some(first) = reports.iter().filter_map(|r| r.first_data_ms).min() {
-                record["first_data_ms"] = json!(first);
-            }
-            if let Some(last) = reports.last() {
-                record["code"] = json!(last.codes);
-                if let Some(gap) = last.max_content_gap_ms {
-                    record["max_content_gap_ms"] = json!(gap);
-                }
-            }
+                "deliveries":[]});
+            log::step_metrics(&mut record, &reports);
             self.publish(*committed, record)?;
             *committed = self.messages.len();
             if let Some(log) = &mut self.log {

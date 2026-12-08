@@ -19,6 +19,14 @@ enum Expired {
 }
 
 impl Expired {
+    fn error_name(self) -> &'static str {
+        match self {
+            Self::Idle => "StreamIdleTimeout",
+            Self::Content => "StreamContentTimeout",
+            Self::Request => "ModelRequestTimeout",
+        }
+    }
+
     fn failure(self, limits: Limits) -> Failure {
         let (name, duration, detail) = match self {
             Self::Idle => ("Stream idle", limits.idle, "without receiving bytes"),
@@ -109,6 +117,7 @@ pub(super) struct Clock<'a> {
     state: HeaderClock,
     cancel: &'a AtomicBool,
     step_started: Instant,
+    transport: &'static str,
 }
 
 // Owned by the active header observer, never by an individual attempt's
@@ -225,6 +234,15 @@ impl Clock<'_> {
         let mut state = self.state.0.lock().unwrap();
         let start_ms = state.started.duration_since(self.step_started).as_millis() as u64;
         let explicit_bindings = state.explicit_bindings;
+        // Deadline expiry is latched by the Clock, not inferred from retry text.
+        // Cancellation takes precedence in check_cancel, even over a latched expiry.
+        let error_name = result.as_ref().err().map(|failure| {
+            if failure.reason == "provider request canceled" {
+                "Canceled"
+            } else {
+                state.expired.map_or("ProviderFailure", Expired::error_name)
+            }
+        });
         let metrics = &mut state.metrics;
         let codes = if let Ok(Reply {
             message: Message::Assistant { tool_calls, .. },
@@ -258,6 +276,8 @@ impl Clock<'_> {
             max_gap_ms: metrics.max_gap_ms,
             max_content_gap_ms: metrics.max_content_gap_ms,
             error: result.as_ref().err().map(|e| e.reason.clone()),
+            error_name,
+            transport: self.transport,
             codes,
         };
         metrics.reset();
@@ -271,7 +291,15 @@ impl<'a> Clock<'a> {
             state: HeaderClock(Arc::new(Mutex::new(State::new(limits, Instant::now())))),
             cancel,
             step_started,
+            transport: "sse",
         }
+    }
+
+    pub(super) fn with_websocket(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.transport = "websocket";
+        }
+        self
     }
 
     pub(super) fn finish(

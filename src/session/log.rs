@@ -1,6 +1,9 @@
 //! Main Session JSONL. A complete newline-terminated record is the commit unit.
 use super::context;
-use crate::{provider::Message, sandbox};
+use crate::{
+    provider::{AttemptReport, Message},
+    sandbox,
+};
 use anyhow::{Context, Result, ensure};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
@@ -83,6 +86,46 @@ pub fn encode_pure_run(
     serde_json::to_writer(&mut out, &row)?;
     out.write_all(b"\n")?;
     Ok(true)
+}
+
+// Keep the durable Attempt schema separate from the internal streaming event.
+fn attempt_records(reports: &[AttemptReport]) -> Value {
+    json!(reports.iter().map(|report| {
+        let mut row = json!({
+            "start_ms": report.start_ms, "end_ms": report.end_ms,
+            "bytes": report.bytes, "content_bytes": report.content_bytes,
+            "first_content_ms": report.first_content_ms, "last_content_ms": report.last_content_ms,
+            "max_gap_ms": report.max_gap_ms, "max_content_gap_ms": report.max_content_gap_ms,
+            "error_name": report.error_name, "detail": report.error,
+            "transport": report.transport,
+        });
+        if report.transport == "sse" {
+            row["incremental"] = json!(false);
+        }
+        row
+    }).collect::<Vec<_>>())
+}
+
+pub fn step_metrics(record: &mut Value, reports: &[AttemptReport]) {
+    record["model_attempts"] = attempt_records(reports);
+    // First data measures the whole Step, including any failed attempts.
+    if let Some(first) = reports.iter().filter_map(|r| r.first_data_ms).min() {
+        record["first_data_ms"] = json!(first);
+    }
+    // Gaps and argument progress belong only to the successful attempt.
+    if let Some(last) = reports.last().filter(|r| r.error.is_none()) {
+        record["transport"] = json!(last.transport);
+        if last.transport == "sse" {
+            record["incremental"] = json!(false);
+        }
+        record["code"] = json!(last.codes);
+        if let Some(gap) = last.max_gap_ms {
+            record["max_gap_ms"] = json!(gap);
+        }
+        if let Some(gap) = last.max_content_gap_ms {
+            record["max_content_gap_ms"] = json!(gap);
+        }
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -582,6 +625,22 @@ impl Log {
             file.sync_data()?;
         }
         Ok(file)
+    }
+
+    pub fn diagnose(
+        &mut self,
+        message: &str,
+        attempts: usize,
+        reports: &[AttemptReport],
+    ) -> Result<()> {
+        let error_name = reports
+            .last()
+            .and_then(|r| r.error_name)
+            .unwrap_or("ProviderFailure");
+        self.append(json!({"diagnostic": {
+            "error_name":error_name, "message":message, "attempts":attempts,
+            "step": self.ordinal + 1, "model_attempts":attempt_records(reports)
+        }}))
     }
 
     pub fn append(&mut self, mut record: Value) -> Result<()> {
