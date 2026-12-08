@@ -4,6 +4,7 @@ mod plugin;
 mod skills;
 #[cfg(test)]
 mod tests;
+mod validation;
 
 pub use config::{Server, Settings};
 pub use plugin::Package;
@@ -54,6 +55,7 @@ fn valid_package_name(name: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "validation::Wire")]
 pub struct Snapshot {
     /// All native skills and only enabled package entries (including manual-only entries).
     pub skills: Vec<Skill>,
@@ -77,19 +79,12 @@ impl Snapshot {
         user_home: Option<&Path>,
         project: &Path,
     ) -> Result<Self> {
-        let settings = match read_text(&home.join("config.toml"), JSON_LIMIT) {
-            Ok(text) => Settings::parse(&text)?,
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                Settings::default()
-            }
-            Err(e) => return Err(e),
-        };
+        let home = std::path::absolute(home)?;
+        let project = std::path::absolute(project)?;
+        let settings = load_settings(&home)?;
         let mut roots = Vec::new();
         if let Some(user_home) = user_home {
-            roots.push(user_home.join(".agents/skills"));
+            roots.push(std::path::absolute(user_home)?.join(".agents/skills"));
         }
         roots.extend([
             home.join("skills"),
@@ -97,15 +92,16 @@ impl Snapshot {
             project.join(".nib/skills"),
         ]);
         let (mut skills, mut skipped) = skills::discover(&roots)?;
-        let installed = plugin::installed_names(home)?;
+        let installed = plugin::installed_names(&home)?;
         let mut enabled_plugins = Vec::new();
         let mut servers: BTreeMap<_, _> = settings
             .servers
             .iter()
             .map(|s| (s.id.clone(), s.clone()))
             .collect();
+
         for name in &settings.plugins {
-            let package = plugin::registered(home, name)
+            let package = plugin::registered(&home, name)
                 .with_context(|| format!("Plugin {name} unavailable"))?;
             for skill in &package.skills {
                 ensure!(!skills.contains_key(&skill.name), "PluginSkillNameConflict");
@@ -139,7 +135,7 @@ impl Snapshot {
                 reason: "disable-model-invocation".into(),
             });
         }
-        Ok(Self {
+        let snapshot = Self {
             skills: skills.into_values().collect(),
             indexed,
             skipped,
@@ -147,7 +143,9 @@ impl Snapshot {
             installed,
             enabled_plugins,
             servers: servers.into_values().filter(|s| s.enabled).collect(),
-        })
+        };
+        snapshot.validate()?;
+        Ok(snapshot)
     }
 
     /// Pure rendering of frozen metadata. Does not read skill bodies.
@@ -262,6 +260,19 @@ impl Snapshot {
     }
 }
 
+fn load_settings(home: &Path) -> Result<Settings> {
+    match read_text(&home.join("config.toml"), JSON_LIMIT) {
+        Ok(text) => Settings::parse(&text),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(Settings::default())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -283,8 +294,18 @@ pub fn cli(args: &[String]) -> Result<()> {
             "{}",
             serde_json::to_string(&Package::load(Path::new(path))?)?
         ),
+        [cmd, home] if cmd == "catalog" => {
+            print!("{}", plugin::catalog(&fs::canonicalize(home)?)?);
+        }
+        [cmd, path] if cmd == "validate" => {
+            // A standalone frozen snapshot may outlive every source file.
+            let text = read_text(Path::new(path), 16 * JSON_LIMIT)?;
+            let snapshot: Snapshot =
+                serde_json::from_str(&text).context("Invalid extension snapshot")?;
+            println!("{}", snapshot.summary());
+        }
         _ => anyhow::bail!(
-            "Usage: nib extensions snapshot <nib-home> <user-home> <project> | manifest <directory>"
+            "Usage: nib extensions snapshot <nib-home> <user-home> <project> | manifest <directory> | catalog <nib-home> | validate <snapshot.json>"
         ),
     }
     Ok(())

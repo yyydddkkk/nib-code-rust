@@ -44,6 +44,53 @@ class Extensions(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         return result.stderr
 
+    def diagnostic(self, *args, ok=True):
+        result = subprocess.run([str(BIN), "extensions", *map(str, args)], cwd=self.project,
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        if ok:
+            return result.stdout
+        self.assertEqual(result.stdout, "")
+        return result.stderr
+
+    def test_catalog_diagnostics_without_enabling_or_execution(self):
+        self.assertEqual(self.diagnostic("catalog", self.data), "No plugins installed.\n")
+        package = self.package({"name": "example", "hooks": {}, "unsafe\n\x1b": True})
+        self.write(package / ".mcp.json", '{"local":{"command":"fixture-not-executed"}}')
+        self.write(self.data / "plugins/installed/broken", str(self.root))
+        listing = self.diagnostic("catalog", self.data)
+        self.assertIn("broken · off · unavailable: InvalidPluginPath", listing)
+        self.assertIn("example · off · 1 skill · 1 command · 1 MCP server", listing)
+        self.assertIn("Unsupported: hooks", listing)
+        self.assertIn(r"Unsupported: unsafe\n\u{1b}", listing)
+        self.assertNotIn("\x1b", listing)
+        self.assertNotIn("fixture-not-executed", listing)
+        self.assertFalse((self.data / "config.toml").exists())
+        self.assertEqual(self.snapshot()["skills"], [])
+        self.settings("[plugins]\nexample = true\nmissing = true\n")
+        listing = self.diagnostic("catalog", self.data)
+        self.assertIn("example · on", listing)
+        self.assertIn("missing · on · unavailable:", listing)
+        self.assertIn("Applies to new sessions.", listing)
+        self.assertFalse((self.data / "mcp").exists())
+
+    def test_validate_frozen_snapshot_without_source_files(self):
+        skill = self.write(self.project / ".nib/skills/example/SKILL.md",
+                           "---\ndescription: Example\n---\nFixture body")
+        self.settings("[skills]\nexample = true\nmissing = true\n")
+        snapshot = self.snapshot()
+        path = self.write(self.root / "snapshot.json", json.dumps(snapshot))
+        skill.unlink()
+        (self.data / "config.toml").unlink()
+        text = self.diagnostic("validate", path)
+        self.assertIn("Skills: 1 on · 1 found · 1 missing · 0 skipped", text)
+        self.assertIn("MCP: 0 declared (not connected)", text)
+        snapshot["indexed"].append("missing")
+        self.write(path, json.dumps(snapshot))
+        self.assertIn("Invalid indexed skill", self.diagnostic("validate", path, ok=False))
+        self.write(path, " " * (16 * 1024 * 1024 + 1))
+        self.assertIn("FileTooLarge", self.diagnostic("validate", path, ok=False))
+
     def snapshot(self, ok=True):
         return self.invoke("snapshot", self.data, self.home, self.project, ok=ok)
 

@@ -194,6 +194,82 @@ fn frozen_package_catalog_inherited_even_after_registration_removed() {
     put(&home.join("config.toml"), "[plugins]\nexample = false\n");
     let child = old.clone();
     assert_eq!(old, child);
+    // Validate a frozen catalog without the store, config or registration.
+    fs::remove_dir_all(&root).unwrap();
+    let value = serde_json::to_value(&old).unwrap();
+    let restored: Snapshot = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(restored, old);
+    assert_eq!(
+        restored.command("/example:check"),
+        old.command("/example:check")
+    );
+    assert_eq!(
+        restored.summary(),
+        "Skills: 1 on · 2 found · 0 missing · 0 skipped\nPlugins: 1 on · 1 installed\nMCP: 1 declared (not connected)"
+    );
+
+    // Each corruption is independently rejected, through the public serde
+    // interface used by Session restore, not just a separate CLI validator.
+    use serde_json::json;
+    type Mutation = (&'static str, fn(&mut serde_json::Value));
+    let cases: &[Mutation] = &[
+        ("unknown index", |v| v["indexed"] = json!(["absent"])),
+        ("manual index", |v| {
+            v["indexed"] = json!(["example:check", "example:review"])
+        }),
+        ("missing package index", |v| v["indexed"] = json!([])),
+        ("duplicate index", |v| {
+            v["indexed"] = json!(["example:review", "example:review"])
+        }),
+        ("duplicate skill", |v| {
+            let skill = v["skills"][0].clone();
+            v["skills"].as_array_mut().unwrap().push(skill);
+        }),
+        ("missing existing skill", |v| {
+            v["missing"] = json!(["example:check"])
+        }),
+        ("orphan package skill", |v| v["enabled_plugins"] = json!([])),
+        ("uninstalled package", |v| v["installed"] = json!([])),
+        ("different package copy", |v| {
+            v["enabled_plugins"][0]["skills"][0]["description"] = json!("different")
+        }),
+        ("relative path", |v| {
+            v["skills"][0]["location"] = json!("relative.md")
+        }),
+        ("escaping package path", |v| {
+            let path = format!(
+                "{}/../outside.md",
+                v["enabled_plugins"][0]["root"].as_str().unwrap()
+            );
+            v["skills"][0]["location"] = json!(path);
+            v["enabled_plugins"][0]["skills"][0]["location"] = json!(path);
+        }),
+        ("disabled server", |v| {
+            v["servers"][0]["enabled"] = json!(false)
+        }),
+        ("duplicate server", |v| {
+            let server = v["servers"][0].clone();
+            v["servers"].as_array_mut().unwrap().push(server);
+        }),
+        ("server mismatch", |v| {
+            v["enabled_plugins"][0]["servers"][0]["command"] = json!("other")
+        }),
+        ("invalid template", |v| {
+            v["servers"][0]["env_bindings"]["TOKEN"] = json!("${BAD-NAME}");
+            v["enabled_plugins"][0]["servers"][0]["env_bindings"]["TOKEN"] = json!("${BAD-NAME}");
+        }),
+        ("unknown snapshot field", |v| {
+            v["unrecognized"] = json!(true)
+        }),
+    ];
+    for (label, mutate) in cases {
+        let mut tampered = value.clone();
+        mutate(&mut tampered);
+        assert!(
+            serde_json::from_value::<Snapshot>(tampered).is_err(),
+            "{label}"
+        );
+    }
     assert!(
         Snapshot::load(&home, &user, &project)
             .unwrap()

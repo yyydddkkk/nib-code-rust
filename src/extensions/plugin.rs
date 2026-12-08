@@ -369,6 +369,65 @@ impl Package {
     }
 }
 
+/// Explicit, read-only inventory, including unavailable and disabled packages.
+pub(super) fn catalog(home: &Path) -> Result<String> {
+    use std::fmt::Write;
+    let settings = super::load_settings(home)?;
+    let mut names: BTreeSet<_> = installed_names(home)?.into_iter().collect();
+    names.extend(settings.plugins.iter().cloned());
+    if names.is_empty() {
+        return Ok("No plugins installed.\n".into());
+    }
+    let mut out = String::new();
+    for name in names {
+        let state = if settings.plugins.contains(&name) {
+            "on"
+        } else {
+            "off"
+        };
+        match registered(home, &name) {
+            Ok(package) => {
+                let commands = package.skills.iter().filter(|s| s.command).count();
+                let skills = package.skills.len() - commands;
+                let servers = package.servers.len();
+                let plural = |n| if n == 1 { "" } else { "s" };
+                let _ = writeln!(
+                    out,
+                    "{name} · {state} · {skills} skill{} · {commands} command{} · {servers} MCP server{}",
+                    plural(skills),
+                    plural(commands),
+                    plural(servers)
+                );
+                for item in package.unsupported {
+                    let _ = writeln!(out, "  Unsupported: {}", display(&item));
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    out,
+                    "{name} · {state} · unavailable: {}",
+                    display(&e.to_string())
+                );
+            }
+        }
+    }
+    out.push_str("Applies to new sessions. MCP declarations only.\n");
+    Ok(out)
+}
+
+// Manifest field names are untrusted terminal text.
+fn display(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
 pub(super) fn installed_names(home: &Path) -> Result<Vec<String>> {
     let directory = home.join("plugins/installed");
     let list = match entries(&directory) {
