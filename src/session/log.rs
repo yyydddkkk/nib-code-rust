@@ -18,6 +18,17 @@ use std::{
 // Keep the writer within the offline reader's input bound.
 pub const RECORD_LIMIT: usize = 64 * 1024 * 1024;
 
+// A record exceeding the limit is not a torn suffix: reject it without
+// repairing or changing the durable log. Bound reads even without a newline.
+fn read_record(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<usize> {
+    line.clear();
+    let n = reader
+        .take(RECORD_LIMIT as u64 + 1)
+        .read_until(b'\n', line)?;
+    ensure!(n <= RECORD_LIMIT, "Session record exceeds size limit");
+    Ok(n)
+}
+
 // Serialize directly into a capped Step buffer. Recording (including
 // serialization or size-limit failures) must never fail the model Step.
 pub fn encode_pure_run(
@@ -462,7 +473,7 @@ impl Log {
             .with_context(|| format!("Session {id} is locked"))?;
         let mut reader = BufReader::new(&file);
         let mut line = Vec::new();
-        reader.read_until(b'\n', &mut line)?;
+        read_record(&mut reader, &mut line)?;
         ensure!(line.ends_with(b"\n"), "incomplete Session header");
         let mut header: Value = serde_json::from_slice(&line)?;
         ensure!(
@@ -487,8 +498,7 @@ impl Log {
         let mut partial = false;
         let mut damaged = false;
         loop {
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 {
+            if read_record(&mut reader, &mut line)? == 0 {
                 break;
             }
             if !line.ends_with(b"\n") {
@@ -624,13 +634,14 @@ impl Log {
             {
                 continue;
             }
-            let mut header = String::new();
+            let mut header = Vec::new();
             let file = File::open(&path)?;
-            BufReader::new(file).read_line(&mut header)?;
-            if !header.ends_with('\n') {
+            if read_record(&mut BufReader::new(file), &mut header).is_err()
+                || !header.ends_with(b"\n")
+            {
                 continue;
             }
-            let Ok(header) = serde_json::from_str::<Value>(&header) else {
+            let Ok(header) = serde_json::from_slice::<Value>(&header) else {
                 continue;
             };
             if header["cwd"].as_str() != cwd.to_str()
@@ -787,6 +798,10 @@ impl Log {
         object.entry("messages").or_insert(json!([]));
         let mut bytes = serde_json::to_vec(&record)?;
         bytes.push(b'\n');
+        ensure!(
+            bytes.len() <= RECORD_LIMIT,
+            "Session record exceeds size limit"
+        );
         let offset = self.file.seek(SeekFrom::End(0))?;
         if let Err(error) = self
             .file

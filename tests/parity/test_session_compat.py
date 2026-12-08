@@ -111,6 +111,21 @@ class SessionCompatTest(unittest.TestCase):
                          expected + [message("assistant", "one"), message("user", "again")])
         self.assertEqual(sum(r.get("repair", False) for r in self.rows(path)), 1)
 
+    def test_oversized_record_rejected_without_repair(self):
+        import hashlib
+        path, _ = self.fixture()
+        with path.open('ab') as stream:
+            for _ in range(65):
+                stream.write(b'x' * (1024 * 1024))
+        def digest():
+            with path.open('rb') as stream:
+                return hashlib.file_digest(stream, 'sha256').hexdigest()
+        before = digest()
+        result = self.ask(path, 'never requested', ok=False)
+        self.assertIn('Session record exceeds size limit', result.stdout + result.stderr)
+        self.assertEqual(digest(), before)
+        self.assertEqual(self.requests, [])
+
     def test_unrepaired_interior_corruption_rejected_without_mutation(self):
         path, _ = self.fixture()
         valid = row({"from": 1, "messages": [message("user", "later")]})
