@@ -175,6 +175,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             if mock.mode == "partial":
                 events = events[:-1]
+            if mock.mode == "malformed-completion":
+                if mock.provider == "anthropic":
+                    events[-2]["delta"]["stop_reason"] = 42
+                else:
+                    events[-1]["response"]["status"] = 42
+            if mock.mode == "oversized-event":
+                events = [event("ping", padding="x" * (2 * 1024 * 1024))]
+
             if mock.mode == "fatal":
                 events = [event("response.failed", response=dict(error=dict(code="invalid_prompt", message="invalid prompt")))]
             if mock.mode == "codex-retry" and len(mock.posts) == 1:
@@ -534,6 +542,24 @@ class Protocols(unittest.TestCase):
             self.assertEqual(len(mock.posts),1)
             self.assertFalse(any("run_start" in e or "end" in e for e in events))
             self.assertEqual(events[-1]["error"]["steps"],0)
+
+    def test_malformed_completion_never_commits(self):
+        for provider in ("openai", "anthropic"):
+            with self.subTest(provider=provider):
+                mock, events = self.execute(provider, mode="malformed-completion", ok=False)
+                self.assertEqual(len(mock.posts), 1)
+                self.assertFalse(any("run_start" in e or "end" in e for e in events))
+                self.assertIn("InvalidResponse", events[-1]["error"]["message"])
+                self.assertEqual(events[-1]["error"]["steps"], 0)
+
+    def test_oversized_event_never_commits(self):
+        for provider in ("openai", "anthropic"):
+            with self.subTest(provider=provider):
+                mock, events = self.execute(provider, mode="oversized-event", ok=False)
+                self.assertEqual(len(mock.posts), 1)
+                self.assertFalse(any("run_start" in e or "end" in e for e in events))
+                self.assertIn("exceeds limit", events[-1]["error"]["message"])
+                self.assertEqual(events[-1]["error"]["steps"], 0)
 
     def test_partial_arguments_without_done(self):
         mock,events = self.execute("xai",mode="partial-tool",ok=False)

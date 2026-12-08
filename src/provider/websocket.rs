@@ -258,6 +258,7 @@ impl SessionSocket {
                         continuation: Some(c),
                         ..
                     } = &reply.message
+                        && c.includes_output
                         && let Some(id) = &c.response_id
                         && let Ok(output) = c
                             .items

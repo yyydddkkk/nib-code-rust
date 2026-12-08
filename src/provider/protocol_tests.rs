@@ -238,3 +238,189 @@ fn codex_retry_hints_and_fatal_stream_errors() {
         assert!(!error.retry);
     }
 }
+
+#[test]
+fn codex_error_detail_is_byte_bounded_and_keeps_retry_hint() {
+    let p = provider("codex", "gpt-6.2-sol", Protocol::Responses);
+    let cancel = AtomicBool::new(false);
+    let clock = timing::Clock::new(Limits::default(), &cancel, Instant::now());
+    let mut decoder = Decoder::new(Protocol::Responses);
+    let event = json!({"type":"error","error":{"code":"rate_limit_exceeded","message": format!("{} try again in 0.25s", "中".repeat(150))}});
+    let failure = decoder
+        .push(event.to_string().as_bytes(), &p, &clock, &mut |_| {})
+        .err()
+        .unwrap();
+    assert!(failure.retry);
+    assert_eq!(failure.delay_ms, Some(250));
+    assert!(failure.reason.len() < 400);
+    assert!(failure.reason.contains("rate_limit_exceeded"));
+}
+
+#[test]
+fn malformed_protocol_fields_do_not_complete_or_echo_payload() {
+    for (protocol, events) in [
+        (
+            Protocol::Responses,
+            vec![
+                json!({"type":"response.completed","response":{"status":42}}),
+                json!({"type":"response.completed","response":{"id":[]}}),
+                json!({"type":"response.completed","response":{"output":{}}}),
+                json!({"type":"response.completed","response":{"usage":{"output_tokens":"bad"}}}),
+                json!({"type":"response.output_item.done","output_index":-1,"item":{"type":"reasoning"}}),
+                json!({"type":"response.output_item.done","output_index":257,"item":{"type":"reasoning"}}),
+                json!({"type":"response.output_text.delta","output_index":null,"delta":"private-fixture"}),
+                json!({"type":"response.output_text.delta","delta":42,"private":"private-fixture"}),
+            ],
+        ),
+        (
+            Protocol::AnthropicMessages,
+            vec![
+                json!({"type":"message_start","message":[]}),
+                json!({"type":"message_start","message":{"usage":{"input_tokens":-1}}}),
+                json!({"type":"message_start","index":"0","message":{}}),
+            ],
+        ),
+    ] {
+        let p = provider("mock", "model", protocol);
+        let cancel = AtomicBool::new(false);
+        let clock = timing::Clock::new(Limits::default(), &cancel, Instant::now());
+        for event in events {
+            let mut decoder = Decoder::new(protocol);
+            let failure = decoder
+                .push(event.to_string().as_bytes(), &p, &clock, &mut |_| {
+                    panic!("unexpected delta")
+                })
+                .err()
+                .unwrap();
+            assert!(failure.reason.contains("InvalidResponse"));
+            assert!(!failure.reason.contains("private-fixture"));
+        }
+    }
+}
+
+#[test]
+fn decoder_bounds_individual_and_cumulative_payloads() {
+    use super::decode::{MAX_EVENT, MAX_STREAM};
+    for protocol in [Protocol::Responses, Protocol::AnthropicMessages] {
+        let p = provider("mock", "model", protocol);
+        let cancel = AtomicBool::new(false);
+        let clock = timing::Clock::new(Limits::default(), &cancel, Instant::now());
+        let mut decoder = Decoder::new(protocol);
+        let oversized = vec![b' '; MAX_EVENT + 1];
+        let failure = decoder
+            .push(&oversized, &p, &clock, &mut |_| {})
+            .err()
+            .unwrap();
+        assert!(!failure.retry);
+        assert!(failure.reason.contains("event exceeds limit"));
+
+        let mut decoder = Decoder::new(protocol);
+        let mut event = br#"{"type":"ping"}"#.to_vec();
+        event.resize(MAX_EVENT, b' ');
+        for _ in 0..MAX_STREAM / MAX_EVENT {
+            assert!(
+                decoder
+                    .push(&event, &p, &clock, &mut |_| {})
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let failure = decoder
+            .push(br#"{"type":"ping"}"#, &p, &clock, &mut |_| {})
+            .err()
+            .unwrap();
+        assert!(!failure.retry);
+        assert!(failure.reason.contains("stream exceeds limit"));
+    }
+}
+
+#[test]
+fn responses_unreplayable_output_preserves_portable_history() {
+    let p = provider("codex", "gpt-6.2-sol", Protocol::Responses);
+    let cancel = AtomicBool::new(false);
+    let clock = timing::Clock::new(Limits::default(), &cancel, Instant::now());
+    let mut decoder = Decoder::new(Protocol::Responses);
+    let items = [
+        json!({"type":"reasoning","encrypted_content":"opaque"}),
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}),
+        json!({"type":"future_output","data":"unsupported"}),
+    ];
+    for (i, item) in items.iter().enumerate() {
+        let event = json!({"type":"response.output_item.done","output_index":i,"item":item});
+        assert!(
+            decoder
+                .push(event.to_string().as_bytes(), &p, &clock, &mut |_| {})
+                .unwrap()
+                .is_none()
+        );
+    }
+    let reply = decoder
+        .push(
+            br#"{"type":"response.done","response":{"id":"r","status":"completed"}}"#,
+            &p,
+            &clock,
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+    let Message::Assistant {
+        continuation: Some(c),
+        ..
+    } = &reply.message
+    else {
+        panic!("missing continuation")
+    };
+    assert!(!c.includes_output);
+    assert_eq!(c.items, [items[0].clone()]);
+    assert_eq!(
+        p.body(&[reply.message]).unwrap()["input"],
+        json!([items[0], {"role":"assistant","content":"hello"}])
+    );
+}
+
+#[test]
+fn anthropic_usage_signature_and_explicit_stop() {
+    let p = provider(
+        "anthropic",
+        "claude-sonnet-5-5",
+        Protocol::AnthropicMessages,
+    );
+    let cancel = AtomicBool::new(false);
+    let clock = timing::Clock::new(Limits::default(), &cancel, Instant::now());
+    let mut decoder = Decoder::new(Protocol::AnthropicMessages);
+    let mut push =
+        |event: Value| decoder.push(event.to_string().as_bytes(), &p, &clock, &mut |_| {});
+    for event in [
+        json!({"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":1,"cache_read_input_tokens":20,"cache_creation_input_tokens":30}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"th","signature":"","opaque":{"tag":["preserve",17]}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"ink"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sign"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"ed"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"hello"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8}}),
+    ] {
+        assert!(push(event).unwrap().is_none());
+    }
+    let reply = push(json!({"type":"message_stop"})).unwrap().unwrap();
+    assert_eq!(reply.usage.prompt_tokens, 62);
+    assert_eq!(reply.usage.completion_tokens, 8);
+    assert_eq!(reply.usage.prompt_cache_hit_tokens, 20);
+    assert_eq!(reply.usage.prompt_cache_write_tokens, 30);
+    let Message::Assistant {
+        content,
+        reasoning_content,
+        continuation: Some(c),
+        ..
+    } = reply.message
+    else {
+        panic!()
+    };
+    assert_eq!(content.as_deref(), Some("hello"));
+    assert_eq!(reasoning_content.as_deref(), Some("think"));
+    assert_eq!(
+        c.items[0],
+        json!({"type":"thinking","thinking":"think","signature":"signed","opaque":{"tag":["preserve",17]}})
+    );
+}

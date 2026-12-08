@@ -5,6 +5,8 @@ use super::{
     ToolCall, Usage, timing::Clock,
 };
 use serde_json::{Value, json};
+
+use super::decode::{MAX_EVENT, MAX_STREAM};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn invalid() -> Failure {
@@ -19,14 +21,32 @@ fn string<'a>(v: &'a Value, key: &str) -> AttemptResult<&'a str> {
     v[key].as_str().ok_or_else(invalid)
 }
 fn index(v: &Value, key: &str) -> AttemptResult<usize> {
-    let index = v[key].as_u64().unwrap_or(0);
+    let index = match v.get(key) {
+        None => 0, // Legacy providers omit the first slot.
+        Some(value) => value.as_u64().ok_or_else(invalid)?,
+    };
     if index > 256 {
         return Err(invalid());
     }
     Ok(index as usize)
 }
-fn tokens(v: &Value, key: &str) -> u64 {
-    v[key].as_u64().unwrap_or(0)
+fn optional_string<'a>(v: &'a Value, key: &str) -> AttemptResult<Option<&'a str>> {
+    match &v[key] {
+        Value::Null => Ok(None),
+        value => value.as_str().map(Some).ok_or_else(invalid),
+    }
+}
+fn optional_object(v: &Value) -> AttemptResult<()> {
+    if !v.is_null() && !v.is_object() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+fn tokens(v: &Value, key: &str) -> AttemptResult<u64> {
+    match &v[key] {
+        Value::Null => Ok(0),
+        value => value.as_u64().ok_or_else(invalid),
+    }
 }
 fn text_delta(
     text: &str,
@@ -84,6 +104,17 @@ impl Decoder {
         clock: &Clock<'_>,
         emit: &mut dyn FnMut(StreamEvent),
     ) -> AttemptResult<Option<Reply>> {
+        if data.len() > MAX_EVENT {
+            return Err(Failure::terminal("provider event exceeds limit"));
+        }
+        let total = match self {
+            Self::Responses(r) => &mut r.bytes,
+            Self::Anthropic(a) => &mut a.bytes,
+        };
+        *total = total.saturating_add(data.len());
+        if *total > MAX_STREAM {
+            return Err(Failure::terminal("provider stream exceeds limit"));
+        }
         let v: Value = serde_json::from_slice(data).map_err(|_| invalid())?;
         match self {
             Self::Responses(r) => r.push(v, p, clock, emit),
@@ -94,6 +125,7 @@ impl Decoder {
 
 #[derive(Default)]
 pub(super) struct Responses {
+    bytes: usize,
     pending: BTreeSet<usize>,
     argument_slots: BTreeSet<usize>,
     items: BTreeMap<usize, Value>,
@@ -109,6 +141,7 @@ impl Responses {
         clock: &Clock<'_>,
         emit: &mut dyn FnMut(StreamEvent),
     ) -> AttemptResult<Option<Reply>> {
+        index(&v, "output_index")?;
         match string(&v, "type")? {
             "response.output_text.delta" | "response.refusal.delta" => {
                 let delta = string(&v, "delta")?;
@@ -149,21 +182,23 @@ impl Responses {
                 if !response.is_object() {
                     return Err(invalid());
                 }
-                if response["status"]
-                    .as_str()
-                    .is_some_and(|s| s != "completed")
-                {
+                if optional_string(response, "status")?.is_some_and(|s| s != "completed") {
                     return Err(response_error(&v, p));
                 }
                 if !self.pending.is_empty() {
                     return Err(incomplete());
                 }
+                let response_id = optional_string(response, "id")?.map(str::to_owned);
+                if !response["output"].is_null()
+                    && !response["output"]
+                        .as_array()
+                        .is_some_and(|items| items.len() <= 257)
+                {
+                    return Err(invalid());
+                }
                 if self.items.is_empty()
                     && let Some(items) = response["output"].as_array()
                 {
-                    if items.len() > 257 {
-                        return Err(invalid());
-                    }
                     self.items.extend(items.iter().cloned().enumerate());
                 }
                 if self.argument_slots.iter().any(|i| {
@@ -179,23 +214,26 @@ impl Responses {
                 let mut calls = Vec::new();
                 let mut final_text = String::new();
                 let mut items = Vec::new();
+                let mut replayable = true;
                 for (i, item) in std::mem::take(&mut self.items) {
                     if i != items.len() {
                         return Err(invalid());
                     }
-                    if item["status"].as_str().is_some_and(|s| s != "completed") {
+                    if optional_string(&item, "status")?.is_some_and(|s| s != "completed") {
                         return Err(incomplete());
                     }
                     match string(&item, "type")? {
                         "message" => {
+                            optional_string(&item, "phase")?;
                             let content = item["content"].as_array().ok_or_else(invalid)?;
                             for part in content {
-                                final_text.push_str(match string(part, "type")? {
-                                    "output_text" => string(part, "text")?,
-                                    "refusal" => string(part, "refusal")?,
-                                    _ => return Err(invalid()),
-                                });
+                                match string(part, "type")? {
+                                    "output_text" => final_text.push_str(string(part, "text")?),
+                                    "refusal" => final_text.push_str(string(part, "refusal")?),
+                                    _ => replayable = false,
+                                }
                             }
+                            replayable &= optional_string(&item, "role")? == Some("assistant");
                         }
                         "reasoning" => {}
                         "function_call" | "custom_tool_call" => {
@@ -209,24 +247,32 @@ impl Responses {
                             push_call(&mut calls, &item, "call_id", custom, args)?;
                             clock.bind_arguments(i, calls.len() - 1, wire.len())?;
                         }
-                        _ => return Err(invalid()),
+                        // New output types may not be replayable as input. Keep the
+                        // supported portable text/calls and opaque reasoning instead.
+                        _ => replayable = false,
                     }
                     items.push(item);
                 }
+                replayable &= self.text == final_text || self.text.is_empty();
+                if !replayable {
+                    items.retain(|item| item["type"] == "reasoning");
+                }
+                let u = &response["usage"];
+                optional_object(u)?;
+                optional_object(&u["input_tokens_details"])?;
+                let usage = Usage {
+                    prompt_tokens: tokens(u, "input_tokens")?,
+                    completion_tokens: tokens(u, "output_tokens")?,
+                    prompt_cache_hit_tokens: tokens(&u["input_tokens_details"], "cached_tokens")?,
+                    prompt_cache_write_tokens: tokens(
+                        &u["input_tokens_details"],
+                        "cache_write_tokens",
+                    )?,
+                };
                 if self.text.is_empty() && !final_text.is_empty() {
                     text_delta(&final_text, false, clock, emit)?;
                     self.text = final_text;
                 }
-                let u = &response["usage"];
-                let usage = Usage {
-                    prompt_tokens: tokens(u, "input_tokens"),
-                    completion_tokens: tokens(u, "output_tokens"),
-                    prompt_cache_hit_tokens: tokens(&u["input_tokens_details"], "cached_tokens"),
-                    prompt_cache_write_tokens: tokens(
-                        &u["input_tokens_details"],
-                        "cache_write_tokens",
-                    ),
-                };
                 let mut completed = reply(
                     p,
                     std::mem::take(&mut self.text),
@@ -240,7 +286,8 @@ impl Responses {
                     ..
                 } = &mut completed.message
                 {
-                    c.response_id = response["id"].as_str().map(str::to_owned);
+                    c.response_id = response_id;
+                    c.includes_output = replayable;
                 }
                 return Ok(Some(completed));
             }
@@ -367,7 +414,14 @@ fn safe_detail(s: &str, p: &ChatCompletions) -> String {
     {
         text = text.replace(secret, "[redacted]");
     }
-    text.chars().filter(|c| !c.is_control()).take(300).collect()
+    let mut clipped = String::new();
+    for c in text.chars().filter(|c| !c.is_control()) {
+        if clipped.len() + c.len_utf8() > 300 {
+            break;
+        }
+        clipped.push(c);
+    }
+    clipped
 }
 
 fn push_call(
@@ -426,6 +480,7 @@ struct Block {
 
 #[derive(Default)]
 pub(super) struct Anthropic {
+    bytes: usize,
     blocks: Vec<Block>,
     started: bool,
     reason: Option<String>,
@@ -433,14 +488,19 @@ pub(super) struct Anthropic {
 }
 
 impl Anthropic {
-    fn merge_usage(&mut self, usage: &Value) {
-        if let Some(u) = usage.as_object() {
-            for (k, v) in u {
-                if v.is_u64() {
-                    self.usage[k] = v.clone();
-                }
+    fn merge_usage(&mut self, usage: &Value) -> AttemptResult<()> {
+        optional_object(usage)?;
+        for key in [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ] {
+            if !usage[key].is_null() {
+                self.usage[key] = json!(tokens(usage, key)?);
             }
         }
+        Ok(())
     }
 
     fn push(
@@ -450,6 +510,7 @@ impl Anthropic {
         clock: &Clock<'_>,
         emit: &mut dyn FnMut(StreamEvent),
     ) -> AttemptResult<Option<Reply>> {
+        index(&v, "index")?;
         match string(&v, "type")? {
             "error" => {
                 let kind = v["error"]["type"].as_str().unwrap_or("api_error");
@@ -466,18 +527,37 @@ impl Anthropic {
                 });
             }
             "message_start" => {
-                if self.started {
+                if self.started
+                    || !self.blocks.is_empty()
+                    || self.reason.is_some()
+                    || !v["message"].is_object()
+                {
                     return Err(invalid());
                 }
                 self.started = true;
-                self.merge_usage(&v["message"]["usage"]);
+                self.merge_usage(&v["message"]["usage"])?;
             }
             "content_block_start" => {
-                if index(&v, "index")? != self.blocks.len() || !v["content_block"].is_object() {
+                if !self.started
+                    || self.reason.is_some()
+                    || index(&v, "index")? != self.blocks.len()
+                    || !v["content_block"].is_object()
+                {
                     return Err(invalid());
                 }
+                let mut block = v["content_block"].clone();
+                for key in ["text", "thinking", "signature"] {
+                    if block.get(key).is_some() {
+                        string(&block, key)?;
+                    }
+                }
+                match string(&block, "type")? {
+                    "text" if block.get("text").is_none() => block["text"] = json!(""),
+                    "thinking" if block.get("thinking").is_none() => block["thinking"] = json!(""),
+                    _ => {}
+                }
                 self.blocks.push(Block {
-                    value: v["content_block"].clone(),
+                    value: block,
                     args: String::new(),
                     done: false,
                 });
@@ -502,9 +582,14 @@ impl Anthropic {
                             return Err(invalid());
                         }
                         let text = string(d, key)?;
-                        let mut accumulated = b.value[key].as_str().unwrap_or("").to_owned();
+                        let value = &mut b.value[key];
+                        if value.is_null() {
+                            *value = json!("");
+                        }
+                        let Value::String(accumulated) = value else {
+                            return Err(invalid());
+                        };
                         accumulated.push_str(text);
-                        b.value[key] = json!(accumulated);
                         if key != "signature" {
                             text_delta(text, key == "thinking", clock, emit)?;
                         }
@@ -529,8 +614,18 @@ impl Anthropic {
                 b.done = true;
             }
             "message_delta" => {
-                self.merge_usage(&v["usage"]);
-                if let Some(reason) = v["delta"]["stop_reason"].as_str() {
+                if !self.started {
+                    return Err(incomplete());
+                }
+                self.merge_usage(&v["usage"])?;
+                optional_object(&v["delta"])?;
+                if let Some(reason) = optional_string(&v["delta"], "stop_reason")? {
+                    if self.blocks.iter().any(|b| !b.done) {
+                        return Err(incomplete());
+                    }
+                    if self.reason.as_deref().is_some_and(|old| old != reason) {
+                        return Err(invalid());
+                    }
                     self.reason = Some(reason.into());
                 }
             }
@@ -587,13 +682,13 @@ impl Anthropic {
                     return Err(invalid());
                 }
                 let u = &self.usage;
-                let hit = tokens(u, "cache_read_input_tokens");
-                let write = tokens(u, "cache_creation_input_tokens");
+                let hit = tokens(u, "cache_read_input_tokens")?;
+                let write = tokens(u, "cache_creation_input_tokens")?;
                 let usage = Usage {
-                    prompt_tokens: tokens(u, "input_tokens")
+                    prompt_tokens: tokens(u, "input_tokens")?
                         .saturating_add(hit)
                         .saturating_add(write),
-                    completion_tokens: tokens(u, "output_tokens"),
+                    completion_tokens: tokens(u, "output_tokens")?,
                     prompt_cache_hit_tokens: hit,
                     prompt_cache_write_tokens: write,
                 };
