@@ -262,10 +262,13 @@ class Protocols(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         env = {k: v for k,v in os.environ.items() if not k.startswith(("NIB_", "OPENAI_", "CODEX_", "ANTHROPIC_", "DEEPSEEK_", "XAI_"))}
         env.update(HOME=directory.name, NIB_HOME=directory.name, CODEX_HOME=directory.name,
-                   NIB_PROVIDER=provider, NIB_API_KEY=KEY, NIB_CODEX_ACCOUNT_ID=ACCOUNT,
+                   NIB_PROVIDER=provider, NIB_API_KEY=KEY, OPENAI_API_KEY=KEY,
+                   ANTHROPIC_API_KEY=KEY, XAI_API_KEY=KEY, NIB_CONTEXT_WINDOW="128000",
                    NIB_BASE_URL=f"http://127.0.0.1:{mock.server_port}", NIB_CODEX_TRANSPORT=transport,
                    NIB_CODEX_RUN_TOOL="custom" if custom else "function",
                    NIB_MODEL=model or ("claude-sonnet-5-5" if provider == "anthropic" else "gpt-6.2-sol"))
+        if provider == "codex":
+            (Path(directory.name) / "auth.json").write_text(json.dumps({"tokens": {"access_token": KEY, "account_id": ACCOUNT, "refresh_token": "synthetic-refresh"}}))
         return mock, directory.name, env
 
     def execute(self, provider, *, mode="normal", custom=False, transport="sse", effort="high", model=None, ok=True, overrides=None):

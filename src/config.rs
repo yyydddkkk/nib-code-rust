@@ -592,6 +592,13 @@ impl FileConfig {
             reasoning.set(e);
         }
         let mut limits = self.limits.clone();
+        if env.contains_key("NIB_MAX_STEPS") {
+            limits.max_steps = Some(positive_env(
+                env,
+                "NIB_MAX_STEPS",
+                limits.max_steps.unwrap_or(16),
+            )?);
+        }
         limits.run_output_bytes =
             positive_env(env, "NIB_RUN_OUTPUT_BYTES", limits.run_output_bytes)?;
         limits.stream_idle_timeout_s = positive_env(

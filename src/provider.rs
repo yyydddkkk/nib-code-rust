@@ -203,6 +203,7 @@ pub struct ChatCompletions {
 }
 
 impl ChatCompletions {
+    #[cfg(test)]
     pub fn new(base_url: &str, model: String, key: Option<String>) -> Result<Self> {
         Self::resolved(base_url, model, key, WireConfig::default())
     }
@@ -252,7 +253,6 @@ impl ChatCompletions {
             wire,
             model,
             key,
-            key_hint: "NIB_API_KEY".into(),
             effort: "default".into(),
             thinking: None,
             deepseek: true,
@@ -297,10 +297,6 @@ impl ChatCompletions {
         self.thinking = thinking;
         self.deepseek = deepseek;
         Ok(())
-    }
-
-    pub fn set_key_hint(&mut self, hint: &str) {
-        self.wire.key_hint = hint.into();
     }
 
     pub fn set_limits(&mut self, limits: Limits) -> Result<()> {
@@ -533,11 +529,15 @@ impl Provider for ChatCompletions {
         object.remove("reasoning_effort");
         match self.wire.protocol {
             Protocol::ChatCompletions | Protocol::AnthropicMessages => {
-                if self.deepseek || self.wire.protocol == Protocol::AnthropicMessages { object.insert("thinking".into(), json!({"type":"disabled"})); }
+                if self.deepseek || self.wire.protocol == Protocol::AnthropicMessages {
+                    object.insert("thinking".into(), json!({"type":"disabled"}));
+                }
                 object.remove("output_config");
                 object.insert("max_tokens".into(), json!(max_tokens));
             }
-            Protocol::Responses => { object.remove("reasoning"); }
+            Protocol::Responses => {
+                object.remove("reasoning");
+            }
         }
         self.complete_body(body, &mut |_| {}, cancel)
     }

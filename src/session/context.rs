@@ -143,6 +143,7 @@ pub fn estimate(messages: &[Message]) -> u64 {
                     content,
                     reasoning_content,
                     tool_calls,
+                    ..
                 } => {
                     (content.as_ref().map_or(0, String::len) / 3
                         + reasoning_content.as_ref().map_or(0, String::len) / 3)

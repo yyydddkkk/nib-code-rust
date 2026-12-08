@@ -54,7 +54,7 @@ class SessionLogTest(unittest.TestCase):
         self.assertEqual(events[-1]["error"]["steps"], 1)
         self.assertEqual(step["run_results"][0]["tool_call_id"], "run-1")
         self.assertEqual(step["output_bytes"], len(step["messages"][-1]["content"].encode()))
-        self.assertEqual(next(e["run_end"]["output"] for e in events if "run_end" in e), step["messages"][-1]["content"])
+        # The runtime presents a bounded human-readable preview, while the\n        # model history and durable record retain the exact structured result.\n        recorded = json.loads(step["messages"][-1]["content"])\n        self.assertTrue(recorded["ok"])\n        self.assertEqual(recorded["value"], "42")\n        self.assertEqual(next(e["run_end"]["output"] for e in events if "run_end" in e), "result: 42")
         self.assertEqual(events[-1]["error"]["timing"]["output_bytes"], step["output_bytes"])
         self.assertEqual(events[-1]["error"]["usage"]["prompt_tokens"], 100)
         safe = path.read_bytes()

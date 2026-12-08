@@ -1,6 +1,6 @@
 # nib (Rust)
 
-An independent Rust implementation of nib. The first milestone is a working Session loop, not feature parity with nib's Zig implementation.
+An independent Rust implementation of nib. The initial six parallel migration branches are integrated; behavioral parity with Zig is not yet established.
 
 ```sh
 cargo build --locked
@@ -21,11 +21,13 @@ Sessions append completed Steps to JSONL under `$NIB_HOME/sessions` (default `$H
 
 ## Architecture
 
-- `provider.rs` and `provider/`: typed Chat Completions requests, incremental SSE decoding, bounded responses, a reusable Hyper HTTP/1 client (rustls, Hickory DNS) on a current-thread Tokio runtime, deadline monitoring and retry/cancellation.
+- `provider.rs` and `provider/`: Chat Completions, Responses, Anthropic Messages and Codex SSE/WebSocket protocol implementations, bounded responses, a reusable Hyper HTTP/1 client (rustls, Hickory DNS) on a current-thread Tokio runtime, deadline monitoring and retry/cancellation.
 - `session.rs` and `session/`: Session owns its history, frozen instructions and append-only log. A Turn repeats model Steps until a final answer or Step cap (prototype default 16, `NIB_MAX_STEPS` override). Completed Run results go back to the model with their original call IDs. Context compaction requests a bounded summary without tools.
 - `sandbox.rs` and `sandbox/`: fresh QuickJS runtime per Run (rquickjs), with top-level await, console output, expression results, cancellation, and separate owned Run records and presentation previews. No filesystem, process, or network host bindings. The current prototype limits JS execution to one second and 32 MiB of engine allocations; the default display budget is 32 KiB. `js --record <code>` emits an in-memory diagnostic record. See the [runtime handoff](src/sandbox/README.md) for integration gaps.
 - `config.rs`, `config/`, `auth.rs`, and `auth/`: provider catalogs, resolved settings, credential stores and loopback-only mock OAuth.
-- `main.rs`: line interface, `ask`, standalone `js`, and the minimal config/auth CLI adapter.
+- `tools/`: independent authorized-workspace file service, search and undo history; not yet bound to the model's Run runtime.
+- `tui.rs` and `tui/`: event-driven terminal interface with input editing, transcript rendering, and native terminal recovery.
+- `main.rs`: line interface, TUI adapter, `ask`, standalone `js`, and the minimal config/auth CLI adapter.
 
 The Session and QuickJS execution loop remains synchronous; Tokio is scoped to network I/O. During migration, use isolated configuration, credential and Session homes. Host tools, background tasks and full product parity remain incomplete.
 

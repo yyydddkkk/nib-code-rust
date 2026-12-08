@@ -11,7 +11,10 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -151,6 +154,13 @@ impl<P: Provider> Session<P> {
 
     pub fn id(&self) -> &str {
         self.log.as_ref().map_or("", |log| log.id.as_str())
+    }
+
+    pub fn model(&self) -> &str {
+        self.log
+            .as_ref()
+            .and_then(|log| log.header["model"].as_str())
+            .unwrap_or("unknown")
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -393,9 +403,17 @@ impl<P: Provider> Session<P> {
                 }
                 let bytes = content.len() as u64;
                 let ms = elapsed(run_start);
+                let mut display = result.logs.clone();
+                if let Some(value) = &result.value {
+                    display.push_str("result: ");
+                    display.push_str(value);
+                }
+                if let Some(error) = &result.error {
+                    display.push_str(error);
+                }
                 on_event(SessionEvent::RunEnd {
                     result: &result,
-                    output: &content,
+                    output: &display,
                 });
                 let mut record = json!({"tool_call_id":call.id,"ok":result.ok,"run_ms":ms,"tool_bytes":0,"output_bytes":bytes,"calls_omitted":0});
                 if self.explicit_cap {
@@ -455,7 +473,8 @@ impl<P: Provider> Session<P> {
 }
 
 fn execute(call: &ToolCall, cancel: Arc<AtomicBool>) -> sandbox::RunResult {
-    let args = if matches!(call.kind.as_str(), "function" | "custom") && call.function.name == "run" {
+    let args = if matches!(call.kind.as_str(), "function" | "custom") && call.function.name == "run"
+    {
         serde_json::from_str::<RunArgs>(&call.function.arguments)
             .map_err(|_| "invalid Run arguments")
     } else {

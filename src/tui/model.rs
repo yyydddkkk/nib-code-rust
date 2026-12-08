@@ -45,7 +45,7 @@ impl Event {
                 attempt, reason, ..
             }) => Self::Retry(format!("Retrying · attempt {attempt}/5 · {reason}")),
             SessionEvent::RunStart(code) => Self::RunStart(code.into()),
-            SessionEvent::RunEnd(result) => {
+            SessionEvent::RunEnd { result, .. } => {
                 let mut parts = vec![result.logs.clone()];
                 if let Some(v) = &result.value {
                     parts.push(format!("result: {v}"));

@@ -60,6 +60,11 @@ pub fn messages_to_log(messages: &[Message], model: &str) -> Result<Value> {
     let mut result = serde_json::to_value(messages)?;
     for msg in result.as_array_mut().unwrap() {
         let obj = msg.as_object_mut().unwrap();
+        if obj.get("continuation").is_some_and(|c| {
+            c["protocol"] == "chat_completions" && c["items"].as_array().is_some_and(Vec::is_empty)
+        }) {
+            obj.remove("continuation");
+        }
         if let Some(reasoning) = obj.remove("reasoning_content") {
             obj.insert(
                 "reasoning".into(),

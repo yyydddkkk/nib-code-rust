@@ -15,7 +15,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 fn main() -> ExitCode {
@@ -108,10 +108,10 @@ fn entry() -> Result<()> {
             }
         }
         None => start_interactive(None)?,
-        Some("-c" | "--continue") if args.len() == 1 => {
-            start_interactive(Some(&Resume::Latest))?
+        Some("-c" | "--continue") if args.len() == 1 => start_interactive(Some(&Resume::Latest))?,
+        Some("--resume") if args.len() == 2 => {
+            start_interactive(Some(&Resume::Id(args[1].clone())))?
         }
-        Some("--resume") if args.len() == 2 => start_interactive(Some(&Resume::Id(args[1].clone())))?,
         _ => bail!("invalid arguments; see --help"),
     }
     Ok(())
@@ -223,19 +223,31 @@ fn effective_config(effort: Option<&str>) -> Result<nib::config::Resolved> {
     config::load(&env, &config::home(&env)?, effort)
 }
 
-fn connect(effort: Option<&str>, resume: Option<&Resume>) -> Result<(Session<ChatCompletions>, String)> {
+fn connect(
+    effort: Option<&str>,
+    resume: Option<&Resume>,
+) -> Result<(Session<ChatCompletions>, String)> {
     let home = nib::config::home(&env::vars().collect())?;
     let cwd = env::current_dir()?;
     let directory = home.join("sessions");
     let resumed = match resume {
-        Some(Resume::Latest) => Some(session::log::Log::resume(&directory, &session::log::Log::latest(&directory, &cwd)?)?),
+        Some(Resume::Latest) => Some(session::log::Log::resume(
+            &directory,
+            &session::log::Log::latest(&directory, &cwd)?,
+        )?),
         Some(Resume::Id(id)) => Some(session::log::Log::resume(&directory, id)?),
         None => None,
     };
     let mut cfg = effective_config(effort)?;
     if let Some((log, _)) = &resumed {
-        ensure!(log.header["provider"] == cfg.provider, "resumed provider differs from selected provider");
-        cfg.model = log.header["model"].as_str().context("missing Session model")?.to_owned();
+        ensure!(
+            log.header["provider"] == cfg.provider,
+            "resumed provider differs from selected provider"
+        );
+        cfg.model = log.header["model"]
+            .as_str()
+            .context("missing Session model")?
+            .to_owned();
     }
     let model = cfg.model.clone();
     ensure!(
@@ -248,15 +260,27 @@ fn connect(effort: Option<&str>, resume: Option<&Resume>) -> Result<(Session<Cha
         nib::config::Protocol::Responses => Protocol::Responses,
         nib::config::Protocol::AnthropicMessages => Protocol::AnthropicMessages,
     };
-    let key = cfg.credential.tokens.as_ref().map(|t| t.access_token.clone()).or_else(|| cfg.credential.api_key().map(str::to_owned));
+    let key = cfg
+        .credential
+        .tokens
+        .as_ref()
+        .map(|t| t.access_token.clone())
+        .or_else(|| cfg.credential.api_key().map(str::to_owned));
     let wire = WireConfig {
-        provider: cfg.provider.clone(), protocol, custom_run: cfg.custom_run,
+        provider: cfg.provider.clone(),
+        protocol,
+        custom_run: cfg.custom_run,
         account_id: cfg.credential.tokens.as_ref().map(|t| t.account_id.clone()),
-        cache_key: format!("rust-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()),
+        cache_key: format!(
+            "rust-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ),
         reasoning_summary: matches!(cfg.reasoning_summary, nib::config::Summary::Auto),
         fast: cfg.codex_fast,
         codex_websocket: matches!(cfg.codex_transport, nib::config::CodexTransport::Websocket),
-        max_output: cfg.max_output, key_hint: cfg.key_hint().to_owned(),
+        max_output: cfg.max_output,
+        key_hint: cfg.key_hint().to_owned(),
     };
     let mut provider = ChatCompletions::resolved(&cfg.base_url, cfg.model, key, wire)?;
     // The streaming checkpoint treats an implicit effort on the legacy
@@ -267,7 +291,11 @@ fn connect(effort: Option<&str>, resume: Option<&Resume>) -> Result<(Session<Cha
     });
     provider.configure_reasoning(
         thinking,
-        cfg.reasoning.effort.map(|e| e.as_str()),
+        if thinking == Some(false) {
+            Some("off")
+        } else {
+            cfg.reasoning.effort.map(|e| e.as_str())
+        },
         matches!(cfg.provider.as_str(), "deepseek" | "chat_completions"),
     )?;
     provider.set_limits(Limits {
@@ -275,12 +303,20 @@ fn connect(effort: Option<&str>, resume: Option<&Resume>) -> Result<(Session<Cha
         content: Duration::from_secs(cfg.limits.stream_content_timeout_s),
         request: Duration::from_secs(cfg.limits.request_timeout_s),
     })?;
-    let session = Session::open(provider, session::Settings {
-        home, cwd, model, provider: cfg.provider, effort: effort.clone(),
-        context_window: cfg.context_window,
-        max_steps: cfg.limits.max_steps.map(usize::try_from).transpose()?,
-        tune: env::var("NIB_TUNE").unwrap_or_default(),
-    }, resumed)?;
+    let session = Session::open(
+        provider,
+        session::Settings {
+            home,
+            cwd,
+            model,
+            provider: cfg.provider,
+            effort: effort.clone(),
+            context_window: cfg.context_window,
+            max_steps: cfg.limits.max_steps.map(usize::try_from).transpose()?,
+            tune: env::var("NIB_TUNE").unwrap_or_default(),
+        },
+        resumed,
+    )?;
     Ok((session, effort))
 }
 
@@ -289,7 +325,9 @@ fn start_interactive(resume: Option<&Resume>) -> Result<()> {
     let cancel = cancellation()?;
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
         interactive_tui(session, effort, cancel)
-    } else { interactive(session, cancel) }
+    } else {
+        interactive(session, cancel)
+    }
 }
 
 // Thin adapter: Session runs on its own thread; the TUI only consumes events
@@ -303,7 +341,7 @@ fn interactive_tui(
     let (commands, work) = mpsc::channel();
     let (events, receive) = mpsc::channel();
     let root = env::current_dir()?;
-    let label = format!("{} · {}", env::var("NIB_MODEL")?, effort);
+    let label = format!("{} · {}", session.model(), effort);
     let worker_cancel = cancel.clone();
     let worker = std::thread::spawn(move || {
         for command in work {
@@ -324,7 +362,11 @@ fn interactive_tui(
                         break;
                     }
                 }
-                tui::Command::Reset => { if let Err(error) = session.reset() { let _ = events.send(tui::Event::End(Err(error.to_string()))); } },
+                tui::Command::Reset => {
+                    if let Err(error) = session.reset() {
+                        let _ = events.send(tui::Event::End(Err(error.to_string())));
+                    }
+                }
                 tui::Command::Quit => break,
                 tui::Command::Cancel => {}
             }
