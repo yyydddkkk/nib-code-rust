@@ -249,12 +249,7 @@ pub struct Settings {
     pub reasoning_summary: Option<Summary>,
     pub fast: Option<bool>,
 }
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Hooks {
-    pub after_edit: Vec<String>,
-    pub turn_end: Vec<String>,
-}
+pub use crate::platform::Hooks;
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxMode {
@@ -450,6 +445,7 @@ pub struct Resolved {
     pub reasoning_summary: Summary,
     pub simple: bool,
     pub open: Option<String>,
+    #[serde(skip_serializing)]
     pub hooks: Hooks,
     pub sandbox: Sandbox,
     pub enabled_skills: Vec<String>,
