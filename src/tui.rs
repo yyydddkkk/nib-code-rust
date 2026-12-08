@@ -110,6 +110,7 @@ impl Drop for ScreenGuard {
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/new", "New Session"),
+    ("/compact", "Compact context, optionally with focus"),
     ("/quit", "Exit"),
     ("/simple", "Toggle Simple mode"),
     ("/help", "Keyboard shortcuts"),

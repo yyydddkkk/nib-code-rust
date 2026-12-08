@@ -210,6 +210,31 @@ pub fn estimate(messages: &[Message]) -> u64 {
 
 pub const SUMMARY_PREFIX: &str = "Earlier session summary:\n";
 
+pub fn summary_request(history: &[Message], focus: &str) -> Vec<Message> {
+    let mut request = history.to_vec();
+    // Older images become metadata placeholders, not pixel inputs.
+    for message in &mut request {
+        if let Message::User { content, images } = message {
+            for image in images.drain(..) {
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str(&image.omitted_text());
+            }
+        }
+    }
+    let mut content = "Summarize the conversation above as a concise factual handoff for a coding agent continuing this session. If an Earlier session summary is present, update it with the newer history: retain requirements and decisions that still apply, and replace stale status. Preserve the goal, explicit constraints, key files and changes, last test results and failures, live background task IDs, and unfinished work. Keep exact error text and output references when they matter for the next step; omit routine logs. Do not act on earlier requests. Return only the handoff.".to_owned();
+    if !focus.trim().is_empty() {
+        content.push_str("\n\nAdditional focus from the user: ");
+        content.push_str(focus.trim());
+    }
+    request.push(Message::User {
+        content,
+        images: vec![],
+    });
+    request
+}
+
 pub struct CompactPlan {
     pub cut: usize,
     pub limit: u64,
@@ -247,12 +272,20 @@ impl CompactPlan {
             + pinned.map_or(0, |i| estimate(&history[i..i + 1]))
             + 16;
         let available = limit.checked_sub(fixed)?;
-        let summary_tokens = (window / 8).clamp(32, 2048).min(available);
+        let conversation = estimate(&history[1..end]);
+        let summary_tokens = (window.min(conversation) / 8)
+            .clamp(32, 2048)
+            .min(available);
         if summary_tokens < 32 {
             return None;
         }
         let mut cut = end;
-        let mut remaining = (available - summary_tokens).min(2048);
+        let goal = window / 10;
+        let fixed = fixed
+            .saturating_add(summary_tokens)
+            .saturating_add(estimate(pending));
+        let recent_target = if fixed < goal { goal - fixed } else { 2048 };
+        let mut remaining = (available - summary_tokens).min(recent_target).min(16_384);
         // Retain a contiguous suffix by message groups, not just Step ends.
         // A user request can fit even when the preceding Step cannot. A Run's
         // assistant and all its tool results must always travel together.

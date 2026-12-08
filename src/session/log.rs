@@ -312,6 +312,18 @@ fn valid_history(messages: &[Message]) -> bool {
 }
 
 impl Log {
+    /// The recorded cache route is independent of the child Session ID.
+    pub fn cache_key(&self) -> &str {
+        self.header["cache_key"]
+            .as_str()
+            .filter(|key| !key.is_empty())
+            .unwrap_or(&self.id)
+    }
+
+    pub fn is_fork(&self) -> bool {
+        !self.header["forked_from"].is_null()
+    }
+
     pub fn image_directory(&self) -> PathBuf {
         self.directory.join(format!("{}.images", self.id))
     }
@@ -369,7 +381,15 @@ impl Log {
         let mut model = header["model"].as_str().unwrap_or("").to_owned();
         let mut history = decode_messages(&header["messages"], &header, &model)?;
         ensure!(valid_history(&history), "invalid Session header history");
-        let mut ordinal = 0;
+        // The inherited prefix is not work performed by the child.
+        let mut ordinal = if header["forked_from"].is_null() {
+            history
+                .iter()
+                .filter(|m| matches!(m, Message::Assistant { .. }))
+                .count()
+        } else {
+            0
+        };
         let mut context_tokens = header["context_tokens"]
             .as_u64()
             .unwrap_or_else(|| context::estimate(&history));
@@ -440,7 +460,7 @@ impl Log {
                 valid_history(&next),
                 "Invalid Session log: invalid message history"
             );
-            if from == history.len() {
+            if from == history.len() && record["forked_from"].is_null() {
                 ordinal += next[from..]
                     .iter()
                     .filter(|m| matches!(m, Message::Assistant { .. }))
@@ -510,7 +530,10 @@ impl Log {
             let Ok(header) = serde_json::from_str::<Value>(&header) else {
                 continue;
             };
-            if header["cwd"].as_str() != cwd.to_str() || !header["parent_session_id"].is_null() {
+            if header["cwd"].as_str() != cwd.to_str()
+                || !header["parent_session_id"].is_null()
+                || !header["forked_from"].is_null()
+            {
                 continue;
             }
             let modified = entry.metadata()?.modified()?;

@@ -712,6 +712,12 @@ impl Transport {
             .await
     }
 
+    /// A new Session must not reuse the old websocket handshake or its
+    /// incremental response state, even when the model is unchanged.
+    pub(super) fn reset_session_socket(&self) {
+        self.websocket.borrow_mut().take();
+    }
+
     pub(super) async fn request_provider(
         &self,
         provider: &ChatCompletions,

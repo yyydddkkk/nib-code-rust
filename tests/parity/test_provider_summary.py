@@ -16,7 +16,9 @@ FAILED = "discarded partial summary"
 SUMMARY = "summary complete"
 FINAL = "final answer"
 PENDING = "pending " + "z" * 500
-BUDGET = 250  # CompactPlan's 2000-token window divided by eight.
+# Pinned compact.zig budgets one eighth of min(window, conversation).
+# Three user/assistant pairs: 8 + 5//3 + 8 + 1400//3 tokens each.
+BUDGET = 3 * (8 + 5 // 3 + 8 + 1400 // 3) // 8
 
 
 def stream(protocol, text, complete=True):
@@ -188,6 +190,30 @@ class ProviderSummary(unittest.TestCase):
             self.assertEqual(summary["include"], ["reasoning.encrypted_content"])
             self.assertEqual(summary["prompt_cache_key"], continued["prompt_cache_key"])
         self.assertNotIn("Keep the summary within", json.dumps(continued))
+
+    def test_resumed_fork_uses_parent_cache_route_and_reset_uses_new_identity(self):
+        with fixture("codex", "gpt-6.2-sol", "responses") as (home, cwd, env, requests, replies, _):
+            directory = home / "sessions"
+            directory.mkdir()
+            child, parent = "b" * 32, "a" * 32
+            path = directory / (child + ".jsonl")
+            header = {"from": 0, "cwd": str(cwd), "provider": "codex", "model": "gpt-6.2-sol",
+                      "parent_session_id": parent, "cache_key": parent,
+                      "forked_from": {"session": parent, "message_count": 2},
+                      "messages": [{"role": "system", "content": "frozen"},
+                                   {"role": "user", "content": "inherited"}]}
+            path.write_text(json.dumps(header) + "\n")
+            replies[:] = [stream("responses", FINAL)] * 3
+            self.ask(cwd, env, "--resume", child, "child first")
+            self.ask(cwd, env, "--resume", child, "child again")
+            self.assertEqual([body["prompt_cache_key"] for _, body in requests], [parent, parent])
+            result = subprocess.run([str(BIN), "--resume", child], cwd=cwd, env=env,
+                                    input="/new\nfresh\n/quit\n", text=True,
+                                    capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            fresh, = set(directory.glob("*.jsonl")) - {path}
+            self.assertEqual(requests[-1][1]["prompt_cache_key"], fresh.stem)
+            self.assertEqual(json.loads(path.read_text().splitlines()[0]), header)
 
     def test_summary_retries_without_committing_failed_text(self):
         for provider, model, protocol, reasoning_summary in [

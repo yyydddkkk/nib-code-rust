@@ -89,6 +89,17 @@ struct RunArgs {
     _effort: Option<serde_json::Value>,
 }
 
+// Distinguish a failed durable append from an ineffective summary. A
+// poisoned log must not be used for subsequent Step commits.
+#[derive(Debug)]
+struct CompactionCommitError(anyhow::Error);
+impl std::fmt::Display for CompactionCommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "commit compaction: {}", self.0)
+    }
+}
+impl std::error::Error for CompactionCommitError {}
+
 fn elapsed(start: Instant) -> u64 {
     start.elapsed().as_millis() as u64
 }
@@ -129,7 +140,7 @@ impl<P: Provider> Session<P> {
     }
 
     pub fn open(
-        provider: P,
+        mut provider: P,
         settings: Settings,
         resumed: Option<(log::Log, Vec<Message>)>,
     ) -> Result<Self> {
@@ -151,6 +162,7 @@ impl<P: Provider> Session<P> {
             (log, messages, tuning, extensions)
         };
         let context_tokens = log.context_tokens;
+        provider.set_cache_key(log.cache_key());
         Ok(Self {
             provider,
             messages,
@@ -182,6 +194,10 @@ impl<P: Provider> Session<P> {
     pub fn reset(&mut self) -> Result<()> {
         if let Some(log) = &self.log {
             let mut header = log.header.clone();
+            // /new must not inherit the child lineage or parent cache route.
+            for key in ["parent_session_id", "forked_from", "cache_key", "task_ids"] {
+                header.as_object_mut().unwrap().remove(key);
+            }
             header["tuning"] = serde_json::to_value(&self.tuning)?;
             if let Some((home, cwd)) = &self.context_source {
                 let (system, sha, extensions) =
@@ -190,7 +206,9 @@ impl<P: Provider> Session<P> {
                 header["system_sha"] = json!(sha);
                 context::record_extensions(&mut header, &extensions)?;
                 let messages = vec![Message::System { content: system }];
-                self.log = Some(log::Log::create(&log.directory, header, &messages)?);
+                let next = log::Log::create(&log.directory, header, &messages)?;
+                self.provider.set_cache_key(next.cache_key());
+                self.log = Some(next);
                 self.messages = messages;
                 self.extensions = extensions;
             }
@@ -270,6 +288,19 @@ impl<P: Provider> Session<P> {
         result
     }
 
+    /// Manual compaction uses the same durable replacement as automatic
+    /// compaction, but bypasses the threshold and surfaces summary failures.
+    pub fn compact_manual(
+        &mut self,
+        focus: &str,
+        cancel: &AtomicBool,
+        mut on_event: impl FnMut(SessionEvent<'_>),
+    ) -> Result<()> {
+        let mut committed = self.messages.len();
+        let mut stats = TurnStats::default();
+        self.compact_history(&mut committed, &mut stats, cancel, focus, &mut on_event)
+    }
+
     fn compact(
         &mut self,
         committed: &mut usize,
@@ -277,6 +308,16 @@ impl<P: Provider> Session<P> {
         cancel: &AtomicBool,
         on_event: &mut impl FnMut(SessionEvent<'_>),
     ) -> Result<()> {
+        // The first child request must see the inherited cache prefix even if
+        // the parent was near its context window. Resume of an unstarted child
+        // retains that exception; the first child Step ends it.
+        if self
+            .log
+            .as_ref()
+            .is_some_and(|log| log.is_fork() && log.ordinal == 0)
+        {
+            return Ok(());
+        }
         let pending = &self.messages[*committed..];
         let before = context::estimate(&self.messages[..*committed]);
         if self
@@ -287,62 +328,74 @@ impl<P: Provider> Session<P> {
         {
             return Ok(());
         }
-        let Some(plan) =
-            context::CompactPlan::new(&self.messages[..*committed], pending, self.context_window)
-        else {
+        // Summary failures are best effort, but persistence failures are not.
+        if let Err(error) = self.compact_history(committed, stats, cancel, "", on_event) {
+            if cancel.load(Ordering::Acquire)
+                || error.downcast_ref::<CompactionCommitError>().is_some()
+            {
+                return Err(error);
+            }
+            on_event(SessionEvent::Notice(&format!(
+                "automatic compaction failed, continuing without it: {error}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn compact_history(
+        &mut self,
+        committed: &mut usize,
+        stats: &mut TurnStats,
+        cancel: &AtomicBool,
+        focus: &str,
+        on_event: &mut impl FnMut(SessionEvent<'_>),
+    ) -> Result<()> {
+        ensure!(!cancel.load(Ordering::Acquire), "Canceled");
+        let history = &self.messages[..*committed];
+        let before = context::estimate(history);
+        let pending = &self.messages[*committed..];
+        let Some(plan) = context::CompactPlan::new(history, pending, self.context_window) else {
+            on_event(SessionEvent::Notice(
+                if history
+                    .iter()
+                    .filter(|m| matches!(m, Message::Assistant { .. }))
+                    .count()
+                    < 3
+                {
+                    "compaction skipped: fewer than three complete Steps"
+                } else {
+                    "compaction skipped: no room for a summary within the context budget"
+                },
+            ));
             return Ok(());
         };
-        let mut request = self.messages[..plan.cut].to_vec();
-        // Compaction receives metadata placeholders, not image pixels.
-        for message in &mut request {
-            if let Message::User { content, images } = message {
-                for image in images.drain(..) {
-                    content.push('\n');
-                    content.push_str(&image.omitted_text());
-                }
-            }
-        }
-        request.push(Message::User { images: vec![], content: "Summarize the earlier conversation for continuation. Preserve the user's intent, decisions, concrete results and unresolved work. If there is an earlier summary, update it with the newer history. Return only the summary.".into() });
+        let request = context::summary_request(&history[..plan.cut], focus);
         let summary = self
             .provider
             .summarize(&request, plan.summary_tokens, cancel);
         ensure!(!cancel.load(Ordering::Acquire), "Canceled");
-        let summary = match summary {
-            Ok(reply) => {
-                add_usage(&mut stats.usage, &reply.usage);
-                on_event(SessionEvent::Usage(&stats.usage));
-                reply
-            }
-            Err(e) => {
-                on_event(SessionEvent::Notice(&format!(
-                    "automatic compaction failed, continuing without it: {e}"
-                )));
-                return Ok(());
-            }
-        };
+        let summary = summary?;
+        add_usage(&mut stats.usage, &summary.usage);
+        on_event(SessionEvent::Usage(&stats.usage));
         let Message::Assistant {
             content: Some(text),
             tool_calls,
             ..
         } = summary.message
         else {
-            return Ok(());
+            bail!("invalid compaction summary");
         };
-        if !tool_calls.is_empty() || summary.finish_reason != "stop" {
-            return Ok(());
-        }
-        let replacement = match plan.replacement(&self.messages[..*committed], &text) {
-            Ok(value) => value,
-            Err(e) => {
-                on_event(SessionEvent::Notice(&e.to_string()));
-                return Ok(());
-            }
-        };
+        ensure!(
+            tool_calls.is_empty() && summary.finish_reason == "stop",
+            "invalid compaction summary"
+        );
+        let replacement = plan.replacement(history, &text)?;
         let after = context::estimate(&replacement);
         ensure!(!cancel.load(Ordering::Acquire), "Canceled");
         if let Some(log) = &mut self.log {
             log.append(json!({"from":1, "messages":log::messages_to_log(&replacement[1..], log.header["model"].as_str().unwrap_or(""))?,
-                "context_tokens":after,"deliveries":[]}))?;
+                "context_tokens":after,"deliveries":[]}))
+                .map_err(CompactionCommitError)?;
         }
         let pending = self.messages.split_off(*committed);
         self.messages = replacement;

@@ -190,6 +190,109 @@ class SessionCompatTest(unittest.TestCase):
                          expected + [message("user", "new prompt")])
         self.assertEqual(self.rows(path)[-1]["from"], len(expected))
 
+    def fork_fixture(self):
+        # Pinned session.zig/log schema: inherited messages (including
+        # synthetic closing results) live in the child header, not Steps.
+        root, root_header = self.fixture(
+            {"from": 1, "messages": [message("user", "root"), message("assistant", "parent answer")]})
+        child = root.with_name("b" * 32 + ".jsonl")
+        inherited = root_header["messages"] + [
+            message("user", "old"), message("assistant", "x" * 3000),
+            message("user", "older"), message("assistant", "y" * 3000),
+            message("user", "delegate"),
+            message("assistant", None, tool_calls=[
+                {"id": "c", "type": "function", "function": {"name": "run", "arguments": "{}"}}]),
+            message("tool", f"[forked as child agent a1 from session {root.stem}; this tool call continues independently in the parent session; its result is not available in this child]", tool_call_id="c"),
+        ]
+        header = dict(root_header, messages=inherited, parent_session_id=root.stem,
+                      forked_from={"session": root.stem, "message_count": len(inherited) - 1},
+                      cache_key=root.stem, context_tokens=2200,
+                      plugin_skills=[], mcp_servers=[])
+        child.write_bytes(row(header))
+        return root, child, header
+
+    def test_fork_resume_first_request_ordinal_and_root_latest(self):
+        self.env["NIB_CONTEXT_WINDOW"] = "2000"
+        root, child, header = self.fork_fixture()
+        original = root.read_bytes()
+        self.replies.append(400)
+        self.ask(child, "failed child", ok=False)
+        self.assertEqual(self.rows(child)[-1]["diagnostic"]["step"], 1)
+        self.assertEqual(self.requests[-1][2]["messages"],
+                         header["messages"] + [message("user", "failed child")])
+        self.replies.append(answer("child answer"))
+        self.ask(child, "child first")
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.requests[-1][2]["messages"],
+                         header["messages"] + [message("user", "child first")])
+        self.assertEqual(self.rows(child)[0], header)
+        self.assertEqual(self.rows(child)[-1]["from"], len(header["messages"]))
+        self.replies.extend([answer("handoff"), 400])
+        self.ask(child, "child next", ok=False)
+        self.assertNotIn("tools", self.requests[-2][2])
+        compact, diagnostic = self.rows(child)[-2:]
+        self.assertEqual(compact["from"], 1)
+        self.assertEqual(diagnostic["diagnostic"]["step"], 2)
+        self.assertEqual(root.read_bytes(), original)
+        self.replies.append(answer("root resumed"))
+        result = self.invoke("ask", "-c", "root next")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.requests[-1][2]["messages"],
+                         header["messages"][:1] + [message("user", "root"),
+                         message("assistant", "parent answer"), message("user", "root next")])
+
+    def test_manual_focus_compaction_and_failed_summary_are_durable(self):
+        path, header = self.fixture(
+            {"from": 1, "messages": [message("user", "first"), message("assistant", "x" * 6000)]},
+            {"from": 3, "messages": [message("user", "second"), message("assistant", "y" * 6000)]},
+            {"from": 5, "messages": [message("user", "last"), message("assistant", "short result")]})
+        before = path.read_bytes()
+        self.replies.extend([400, answer(""), answer("focused summary")])
+        result = self.invoke("--resume", path.stem,
+                             text="/compact failed\n/compact empty\n/compact   test state  \n/quit\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("400", result.stderr)
+        self.assertIn("compacted context:", result.stderr)
+        self.assertEqual(len(self.requests), 3)
+        for _, _, request in self.requests:
+            self.assertNotIn("tools", request)
+            self.assertEqual(request["messages"][0], header["messages"][0])
+        self.assertTrue(self.requests[-1][2]["messages"][-1]["content"].endswith(
+            "Additional focus from the user: test state"))
+        self.assertTrue(path.read_bytes().startswith(before))
+        self.assertEqual(len(self.rows(path)), 5)
+        compact = self.rows(path)[-1]
+        self.assertEqual(compact["from"], 1)
+        self.assertEqual(compact["messages"][0]["content"], "Earlier session summary:\nfocused summary")
+        self.assertIn(message("user", "last"), compact["messages"])
+        self.replies.append(answer("resumed"))
+        self.ask(path, "next")
+        self.assertEqual(self.requests[-1][2]["messages"],
+                         header["messages"] + compact["messages"] + [message("user", "next")])
+
+    def test_manual_compaction_skips_short_history(self):
+        path, _ = self.fixture()
+        before = path.read_bytes()
+        result = self.invoke("--resume", path.stem, text="/compact\n/quit\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("fewer than three complete Steps", result.stderr)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.requests, [])
+
+    def test_new_after_fork_is_independent_root(self):
+        root, child, header = self.fork_fixture()
+        before = child.read_bytes()
+        self.replies.append(answer("fresh"))
+        result = self.invoke("--resume", child.stem, text="/new\nfresh prompt\n/quit\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(child.read_bytes(), before)
+        new, = set(child.parent.glob("*.jsonl")) - {root, child}
+        fresh = self.rows(new)[0]
+        for key in ("parent_session_id", "forked_from", "cache_key"):
+            self.assertNotIn(key, fresh)
+        self.assertNotEqual(fresh["messages"], header["messages"])
+        self.assertEqual(len(self.requests[-1][2]["messages"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

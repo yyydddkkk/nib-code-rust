@@ -168,6 +168,9 @@ pub enum StreamEvent {
 }
 
 pub trait Provider {
+    // Session owns the stable cache identity, including inherited fork routes.
+    fn set_cache_key(&mut self, _key: &str) {}
+
     fn supports_images(&self) -> bool {
         false
     }
@@ -563,6 +566,13 @@ fn wait_retry(delay: Duration, cancel: &AtomicBool) -> AttemptResult<()> {
 }
 
 impl Provider for ChatCompletions {
+    fn set_cache_key(&mut self, key: &str) {
+        if self.wire.cache_key != key {
+            self.transport.reset_session_socket();
+            self.wire.cache_key = key.to_owned();
+        }
+    }
+
     fn supports_images(&self) -> bool {
         self.wire.vision
     }
