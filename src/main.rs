@@ -45,6 +45,11 @@ fn entry() -> Result<()> {
         }
         cli::Command::Extensions(args) => nib::extensions::cli(&args)?,
         cli::Command::Replay(args) => nib::replay::cli(&args, &config::home(&runtime_env()?)?)?,
+        cli::Command::ClearImages(id) => {
+            let sessions = config::home(&runtime_env()?)?.join("sessions");
+            let count = nib::image::clear_session(&sessions, &id)?;
+            println!("Removed {count} stored images; Session history retained.");
+        }
         cli::Command::Logout(args) => nib::auth::cli::logout(&runtime_env()?, &args)?,
         cli::Command::ConfigShow => {
             let cfg = effective_config(&runtime_env()?, None, None)?;

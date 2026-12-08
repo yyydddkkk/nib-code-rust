@@ -19,6 +19,9 @@ use std::{
 
 pub const MAX_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_PER_RUN: usize = 4;
+/// Logical bytes and directory entries, not reference count or allocated blocks.
+pub const MAX_SESSION_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_SESSION_FILES: usize = 1024;
 pub const ESTIMATED_TOKENS: u64 = 1500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +212,76 @@ fn open_directory(dir: &Path, create: bool) -> Result<File> {
 }
 
 #[cfg(unix)]
+fn valid_hash(hash: &str) -> bool {
+    hash.len() == 32
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(unix)]
+fn valid_filename(name: &str) -> bool {
+    name.split_once('.').is_some_and(|(hash, ext)| {
+        valid_hash(hash) && matches!(ext, "png" | "jpg" | "gif" | "webp")
+    })
+}
+
+// A fresh directory stream relative to the locked descriptor. Do not follow
+// entries, recurse, or trust d_type, names or metadata from the Session log.
+#[cfg(unix)]
+fn entries(directory: &File) -> Result<Vec<(std::ffi::CString, u64)>> {
+    use nix::{
+        dir::Dir,
+        fcntl::{AtFlags, OFlag},
+        sys::stat::{Mode, SFlag, fstatat},
+    };
+    let mut stream = Dir::openat(
+        directory,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut entries = Vec::new();
+    for entry in stream.iter() {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        ensure!(
+            entries.len() < MAX_SESSION_FILES,
+            "Session image storage file quota exceeded (1024 files)"
+        );
+        let stat = fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        ensure!(
+            SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG
+                && stat.st_nlink == 1
+                && stat.st_size >= 0,
+            "invalid entry in Session image storage"
+        );
+        entries.push((name.to_owned(), stat.st_size as u64));
+    }
+    Ok(entries)
+}
+
+#[cfg(unix)]
+fn check_quota(directory: &File, bytes: u64) -> Result<()> {
+    let entries = entries(directory)?;
+    ensure!(
+        entries.len() < MAX_SESSION_FILES,
+        "Session image storage file quota exceeded (1024 files)"
+    );
+    let used = entries
+        .iter()
+        .fold(0u64, |used, (_, size)| used.saturating_add(*size));
+    ensure!(
+        used.saturating_add(bytes) <= MAX_SESSION_BYTES,
+        "Session image storage byte quota exceeded (100 MiB)"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 fn read_entry(dir: &File, name: &std::ffi::OsStr) -> Result<Vec<u8>> {
     use nix::{
         fcntl::{OFlag, openat},
@@ -228,36 +301,23 @@ fn read_entry(dir: &File, name: &std::ffi::OsStr) -> Result<Vec<u8>> {
 
 #[cfg(unix)]
 pub fn store(dir: &Path, name: &str, data: &[u8]) -> Result<Image> {
-    use nix::{
-        errno::Errno,
-        fcntl::{OFlag, openat},
-        sys::stat::Mode,
-        unistd::{UnlinkatFlags, unlinkat},
-    };
+    use nix::errno::Errno;
     ensure!(data.len() <= MAX_BYTES, "image is larger than 5 MB");
     let info = probe(data)
         .ok_or_else(|| anyhow::anyhow!("unsupported image: expected png, jpeg, gif or webp"))?;
     let filename = filename(data, info.format);
     let directory = open_directory(dir, true)?;
+    // Serialize accounting and creation across cooperating processes. The
+    // directory itself is the lock, so no marker consumes quota or can be replaced.
+    directory.lock()?;
     let entry = std::ffi::OsStr::new(&filename);
-    match openat(
-        &directory,
-        entry,
-        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::S_IRUSR | Mode::S_IWUSR,
-    ) {
-        Ok(fd) => {
-            let mut file = File::from(fd);
-            if let Err(error) = file.write_all(data).and_then(|_| file.sync_data()) {
-                let _ = unlinkat(&directory, entry, UnlinkatFlags::NoRemoveDir);
-                return Err(error.into());
-            }
+    match read_entry(&directory, entry) {
+        Ok(existing) => ensure!(existing == data, "stored image is invalid"),
+        Err(error) if error.downcast_ref::<Errno>() == Some(&Errno::ENOENT) => {
+            check_quota(&directory, data.len() as u64)?;
+            write_entry(&directory, entry, data)?;
         }
-        Err(Errno::EEXIST) => ensure!(
-            read_entry(&directory, entry)? == data,
-            "stored image is invalid"
-        ),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error),
     }
     Ok(Image {
         path: dir.join(filename),
@@ -270,9 +330,103 @@ pub fn store(dir: &Path, name: &str, data: &[u8]) -> Result<Image> {
     })
 }
 
+#[cfg(unix)]
+fn write_entry(directory: &File, entry: &std::ffi::OsStr, data: &[u8]) -> Result<()> {
+    use nix::{
+        errno::Errno,
+        fcntl::{OFlag, openat},
+        sys::stat::Mode,
+        unistd::{UnlinkatFlags, unlinkat},
+    };
+    match openat(
+        directory,
+        entry,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    ) {
+        Ok(fd) => {
+            let mut file = File::from(fd);
+            if let Err(error) = file.write_all(data).and_then(|_| file.sync_data()) {
+                let _ = unlinkat(directory, entry, UnlinkatFlags::NoRemoveDir);
+                return Err(error.into());
+            }
+        }
+        Err(Errno::EEXIST) => ensure!(
+            read_entry(directory, entry)? == data,
+            "stored image is invalid"
+        ),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 #[cfg(not(unix))]
 pub fn store(_dir: &Path, _name: &str, _data: &[u8]) -> Result<Image> {
     anyhow::bail!("image attachments are not supported on this platform yet")
+}
+
+/// Explicit CLI maintenance only. Keep the log and directory, so historical
+/// references degrade to unavailable placeholders instead of losing history.
+#[cfg(unix)]
+pub fn clear_session(sessions: &Path, id: &str) -> Result<usize> {
+    use anyhow::Context;
+    use nix::{
+        errno::Errno,
+        fcntl::{OFlag, open, openat},
+        sys::stat::Mode,
+        unistd::{UnlinkatFlags, unlinkat},
+    };
+    use std::os::unix::fs::MetadataExt;
+    ensure!(valid_hash(id), "invalid Session ID");
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let parent = open(sessions, flags, Mode::empty())?;
+    let log: File = openat(
+        &parent,
+        format!("{id}.jsonl").as_str(),
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?
+    .into();
+    let metadata = log.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.nlink() == 1,
+        "invalid Session log"
+    );
+    log.try_lock()
+        .with_context(|| format!("Session {id} is locked"))?;
+    let directory: File = match openat(
+        &parent,
+        format!("{id}.images").as_str(),
+        flags,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd.into(),
+        Err(Errno::ENOENT) => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    directory.lock()?;
+    let entries = entries(&directory)?;
+    // Preflight before deleting anything. Unknown files and unsafe entries
+    // require manual inspection, not recursive or best-effort removal.
+    for (name, _) in &entries {
+        let name = name.to_str().unwrap_or("");
+        ensure!(
+            valid_filename(name),
+            "unknown file in Session image storage"
+        );
+        let data = read_entry(&directory, std::ffi::OsStr::new(name))?;
+        let info = probe(&data).ok_or_else(|| anyhow::anyhow!("invalid stored image"))?;
+        ensure!(filename(&data, info.format) == name, "invalid stored image");
+    }
+    for (name, _) in &entries {
+        unlinkat(&directory, name.as_c_str(), UnlinkatFlags::NoRemoveDir)?;
+    }
+    Ok(entries.len())
+}
+
+#[cfg(not(unix))]
+pub fn clear_session(_sessions: &Path, _id: &str) -> Result<usize> {
+    anyhow::bail!("image cleanup is not supported on this platform yet")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -313,14 +467,8 @@ impl Image {
             .file_name()
             .ok_or_else(|| anyhow::anyhow!("invalid image reference"))?;
         let name_text = name.to_str().unwrap_or("");
-        let (hash, extension) = name_text.split_once('.').unwrap_or_default();
         ensure!(
-            hash.len() == 32
-                && hash
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                && matches!(extension, "png" | "jpg" | "gif" | "webp")
-                && self.path == dir.join(name),
+            valid_filename(name_text) && self.path == dir.join(name),
             "image reference outside Session directory"
         );
         let data = read_entry(&open_directory(dir, false)?, name)?;
