@@ -179,6 +179,43 @@ impl<P: Provider> Session<P> {
             .unwrap_or("unknown")
     }
 
+    pub fn provider_id(&self) -> &str {
+        self.log
+            .as_ref()
+            .and_then(|log| log.header["provider"].as_str())
+            .unwrap_or("unknown")
+    }
+
+    /// Called by the Session owner between Turns. The replacement is fully
+    /// resolved and constructed before the durable identity is committed.
+    /// Existing messages (including origin-tagged continuations), system
+    /// instructions, tuning, extensions and Step ordinals remain untouched.
+    pub fn switch_model(&mut self, provider: P, settings: Settings) -> Result<()> {
+        ensure!(
+            settings.provider == self.provider_id(),
+            "Cannot switch services in place"
+        );
+        let log = self
+            .log
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Missing Session log"))?;
+        let tokens = context::estimate(&self.messages);
+        log.append(json!({
+            "from": self.messages.len(), "messages": [],
+            "model": settings.model, "context_tokens": tokens,
+        }))?;
+        log.header["model"] = json!(settings.model);
+        self.provider = provider;
+        self.context_window = settings.context_window;
+        self.context_tokens = tokens;
+        self.max_steps = settings.max_steps.unwrap_or(MAX_STEPS);
+        self.explicit_cap = settings.max_steps.is_some();
+        self.record_tools = settings.record_tools;
+        self.run_output_bytes = settings.run_output_bytes;
+        self.effort = settings.effort;
+        Ok(())
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         if let Some(log) = &self.log {
             let mut header = log.header.clone();
@@ -203,6 +240,7 @@ impl<P: Provider> Session<P> {
     fn publish(&mut self, from: usize, mut record: Value) -> Result<()> {
         if let Some(log) = &mut self.log {
             record["from"] = json!(from);
+            record["model"] = log.header["model"].clone();
             record["messages"] = log::messages_to_log(
                 &self.messages[from..],
                 log.header["model"].as_str().unwrap_or(""),

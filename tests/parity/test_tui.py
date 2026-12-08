@@ -95,7 +95,7 @@ class Terminal:
 
 
 @contextlib.contextmanager
-def fixture(replies):
+def fixture(replies, configured=False):
     requests = []
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -125,6 +125,20 @@ def fixture(replies):
                    CODEX_HOME=str(home / '.codex'), NIB_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
                    NIB_MODEL="mock-view-model", NIB_API_KEY="test-only", NO_PROXY="127.0.0.1",
                    TERM="xterm-256color", TERM_PROGRAM="Apple_Terminal")
+        if configured:
+            nib_home = Path(env["NIB_HOME"])
+            nib_home.mkdir()
+            (nib_home / "config.toml").write_text(
+                '# preserved configuration\nprovider = "deepseek"\neffort = "high"\n'
+                '[deepseek]\nmodel = "deepseek-v4-pro"\n'
+                f'base_url = "{env["NIB_BASE_URL"]}"\n'
+            )
+            (nib_home / "auth.json").write_text(json.dumps({"keys": {"deepseek": "stored-test-only"}}))
+            env.pop("NIB_BASE_URL")
+            env.pop("NIB_API_KEY")
+            env.pop("DEEPSEEK_API_KEY", None)
+            env.update(NIB_PROVIDER="deepseek", NIB_MODEL="deepseek-flash",
+                       NIB_REASONING_EFFORT="low")
         terminal = Terminal(root, env)
         try:
             terminal.expect("Ask about this project")
@@ -160,7 +174,7 @@ class TuiTest(unittest.TestCase):
                 return {p.relative_to(home): p.read_bytes() for p in home.rglob('*') if p.is_file()}
             before = snapshot()
             t.send("/model\r")
-            t.expect("Local catalog · read-only")
+            t.expect("Local catalog · Enter for details")
             t.expect("codex/gpt-6.2-sol")
             t.send("gpt-6.1-t")
             t.expect("openai/gpt-6.1-terra")
@@ -214,8 +228,10 @@ class TuiTest(unittest.TestCase):
                 t.send("/model xai/grok-4.6\r")
                 t.expect("Local catalog · active model unchanged")
                 t.expect("xai/grok-4.6")
+                t.send("\r")
+                t.expect("retry when idle")
                 t.send("\x1b")
-                t.wait(lambda: not t.shown("active model unchanged"), "details dismissed")
+                t.wait(lambda: not t.shown("retry when idle"), "details dismissed")
                 t.expect("Waiting for model")
                 self.assertEqual(len(requests), 1)
                 release.set()
@@ -226,6 +242,111 @@ class TuiTest(unittest.TestCase):
                 self.assertEqual(requests[0]["model"], "mock-view-model")
         finally:
             release.set()
+
+    def test_model_switch_is_durable_at_idle_and_retains_context(self):
+        first = answer("First answer")
+        first["choices"][0]["message"]["reasoning_content"] = "synthetic original reasoning"
+        with fixture([first, answer("Second answer"), answer("Third answer")], configured=True) as (t, _, requests):
+            home = Path(t.env["NIB_HOME"])
+            config = (home / "config.toml").read_bytes()
+            auth = (home / "auth.json").read_bytes()
+            log, = (home / "sessions").glob("*.jsonl")
+            header = log.read_bytes().splitlines()[0]
+            t.send("First prompt\r")
+            t.expect("First answer")
+            t.wait(lambda: len(log.read_bytes().splitlines()) == 2, "first Step committed")
+            before = log.read_bytes()
+            t.send("/model deepseek/deepseek-v4-pro\r")
+            t.expect("Enter select")
+            self.assertEqual(log.read_bytes(), before)
+            self.assertEqual(len(requests), 1)
+            t.send("\r")
+            t.expect("Selected model · deepseek/deepseek-v4-pro")
+            checkpoint = log.read_bytes().splitlines()
+            self.assertEqual(checkpoint[:2], before.splitlines())
+            row = json.loads(checkpoint[-1])
+            self.assertEqual((row["from"], row["messages"], row["model"]), (3, [], "deepseek-v4-pro"))
+            self.assertEqual(len(requests), 1)
+            # Resume immediately, before any Step on the new model. NIB_MODEL
+            # still overrides startup defaults but not this Session identity.
+            with t.resume("--resume", log.stem) as resumed:
+                resumed.expect("deepseek/deepseek-v4-pro · low")
+                resumed.expect("First answer")
+                resumed.send("Second prompt\r")
+                resumed.expect("Second answer")
+                resumed.wait(lambda: len(log.read_bytes().splitlines()) == 4, "second Step committed")
+                self.assertEqual(requests[1]["model"], "deepseek-v4-pro")
+                self.assertEqual(requests[1]["reasoning_effort"], "low")
+                self.assertEqual(requests[1]["messages"][0], requests[0]["messages"][0])
+                self.assertEqual(requests[1]["messages"][2]["content"], "First answer")
+                self.assertNotIn("reasoning_content", requests[1]["messages"][2])
+                resumed.send("/model deepseek/deepseek-flash\r")
+                resumed.expect("Enter select")
+                resumed.send("\r")
+                resumed.expect("Selected model · deepseek/deepseek-flash")
+                resumed.send("Third prompt\r")
+                resumed.expect("Third answer")
+                resumed.wait(lambda: len(log.read_bytes().splitlines()) == 6, "third Step committed")
+                self.assertEqual(requests[2]["model"], "deepseek-flash")
+                self.assertEqual(requests[2]["messages"][2]["reasoning_content"], "synthetic original reasoning")
+                self.assertEqual(requests[2]["messages"][4]["content"], "Second answer")
+                resumed.send("\x04")
+                self.assert_restored_terminal(resumed)
+            self.assertEqual(log.read_bytes().splitlines()[0], header)
+            self.assertEqual(list((home / "sessions").glob("*.jsonl")), [log])
+            self.assertEqual((home / "config.toml").read_bytes(), config)
+            self.assertEqual((home / "auth.json").read_bytes(), auth)
+
+    def test_explicit_endpoint_model_selection_before_first_turn(self):
+        with fixture([answer("Custom model answer")]) as (t, _, requests):
+            home = Path(t.env["NIB_HOME"])
+            log, = (home / "sessions").glob("*.jsonl")
+            original = log.read_bytes()
+            t.send("/model chat_completions/mock-selected\r")
+            t.expect("Enter select")
+            t.send("\r")
+            t.expect("Selected model · chat_completions/mock-selected")
+            self.assertEqual(requests, [])
+            header, checkpoint = log.read_bytes().splitlines()
+            self.assertEqual(header, original.rstrip(b"\n"))
+            row = json.loads(checkpoint)
+            self.assertEqual((row["from"], row["model"], row["messages"]), (1, "mock-selected", []))
+            with t.resume("--resume", log.stem) as resumed:
+                resumed.expect("chat_completions/mock-selected")
+                resumed.send("Explicit first prompt\r")
+                resumed.expect("Custom model answer")
+                self.assertEqual(requests[0]["model"], "mock-selected")
+                resumed.send("\x04")
+                self.assert_restored_terminal(resumed)
+            self.assertFalse((home / "config.toml").exists())
+            self.assertFalse((home / "auth.json").exists())
+
+    def test_model_switch_unavailable_leaves_old_provider_and_log(self):
+        with fixture([answer("Still original")], configured=True) as (t, _, requests):
+            home = Path(t.env["NIB_HOME"])
+            log, = (home / "sessions").glob("*.jsonl")
+            before = log.read_bytes()
+
+            def select(model, failure):
+                t.send(f"/model {model}\r")
+                t.expect("Enter select")
+                t.send("\r")
+                t.expect(failure)
+                self.assertEqual(log.read_bytes(), before)
+                self.assertEqual(requests, [])
+                self.assertTrue(t.shown("deepseek/deepseek-flash · low"))
+
+            select("deepseek/not-in-catalog", "Unknown model context window")
+            select("openai/gpt-6.1-terra", "Switching services requires a new Session")
+            # Remove only the synthetic stored key. Existing provider remains
+            # usable; preparing a replacement must fail before committing.
+            (home / "auth.json").unlink()
+            select("deepseek/deepseek-v4-pro", "No provider · run nib login")
+            t.send("Still using first provider\r")
+            t.expect("Still original")
+            self.assertEqual(requests[0]["model"], "deepseek-flash")
+            t.send("\x04")
+            self.assert_restored_terminal(t)
 
     def test_resume_transcript_and_input_history(self):
         payload = "multiline 中文\n" * 6 + "paste-tail"
