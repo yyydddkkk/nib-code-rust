@@ -1,15 +1,88 @@
 //! Main Session JSONL. A complete newline-terminated record is the commit unit.
 use super::context;
-use crate::provider::Message;
+use crate::{provider::Message, sandbox};
 use anyhow::{Context, Result, ensure};
 use ring::rand::{SecureRandom, SystemRandom};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+// Keep the writer within the offline reader's input bound.
+pub const RECORD_LIMIT: usize = 64 * 1024 * 1024;
+
+// Serialize directly into a capped Step buffer. Recording (including
+// serialization or size-limit failures) must never fail the model Step.
+pub fn encode_pure_run(
+    rows: &mut Vec<u8>,
+    step: usize,
+    run: usize,
+    id: &str,
+    start_ms_epoch: u64,
+    record: sandbox::RunRecord,
+) -> Result<bool> {
+    #[derive(Serialize)]
+    struct Row<'a> {
+        step: usize,
+        run: usize,
+        meta: Meta<'a>,
+    }
+    #[derive(Serialize)]
+    struct Meta<'a> {
+        start_ms_epoch: u64,
+        end: &'static str,
+        elapsed_ms: u128,
+        run_output_bytes: usize,
+        output_policy: u8,
+        incomplete: bool,
+        rust_pure: Pure<'a>,
+    }
+    #[derive(Serialize)]
+    struct Pure<'a> {
+        id: &'a str,
+        result: sandbox::PureResult,
+    }
+    let end = record.end().as_str();
+    let elapsed_ms = record.elapsed_ms();
+    let incomplete = record.incomplete();
+    let Some(result) = record.into_pure_result() else {
+        return Ok(false);
+    };
+    let row = Row {
+        step,
+        run,
+        meta: Meta {
+            start_ms_epoch,
+            end,
+            elapsed_ms,
+            run_output_bytes: sandbox::OUTPUT_BYTES,
+            output_policy: 0,
+            incomplete,
+            rust_pure: Pure { id, result },
+        },
+    };
+    struct Bounded<'a>(&'a mut Vec<u8>);
+    impl Write for Bounded<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0.len().saturating_add(buf.len()) > RECORD_LIMIT {
+                return Err(std::io::Error::other("recording exceeds replay limit"));
+            }
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Bounded(rows);
+    serde_json::to_writer(&mut out, &row)?;
+    out.write_all(b"\n")?;
+    Ok(true)
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -40,6 +113,8 @@ pub struct Log {
     pub ordinal: usize,
     pub context_tokens: u64,
     poisoned: bool,
+    calls: Option<File>,
+    recording_failed: bool,
 }
 
 fn create_directory(path: &Path) -> Result<()> {
@@ -219,6 +294,8 @@ impl Log {
             ordinal: 0,
             context_tokens: context::estimate(messages),
             poisoned: false,
+            calls: None,
+            recording_failed: false,
         };
         log.append(header)?;
         Ok(log)
@@ -306,8 +383,10 @@ impl Log {
                 continue;
             }
             if from == history.len() {
-                ordinal += next[from..].iter().filter(|m| matches!(m, Message::Assistant { content, .. }
-                    if !content.as_deref().is_some_and(|text| text.ends_with("[interrupted by user]") || text.ends_with("[interrupted: process terminated]")))).count();
+                ordinal += next[from..]
+                    .iter()
+                    .filter(|m| matches!(m, Message::Assistant { .. }))
+                    .count();
             }
             context_tokens = record["context_tokens"]
                 .as_u64()
@@ -329,6 +408,8 @@ impl Log {
             ordinal,
             context_tokens,
             poisoned: false,
+            calls: None,
+            recording_failed: false,
         };
         if partial {
             // Never turn a valid but unterminated JSON object into a commit.
@@ -374,6 +455,120 @@ impl Log {
         latest
             .map(|(_, id)| id)
             .context("No Session for this directory")
+    }
+
+    // Only called on opt-in, and only for a Step with actual Runs.
+    pub fn recording_id(&mut self) -> Option<String> {
+        if self.recording_failed {
+            return None;
+        }
+        match id() {
+            Ok(id) => Some(id),
+            Err(_) => {
+                self.disable_recording();
+                None
+            }
+        }
+    }
+
+    pub fn disable_recording(&mut self) {
+        self.calls = None;
+        if !self.recording_failed {
+            self.recording_failed = true;
+            eprintln!("warning: tool call recording disabled (cannot write calls JSONL)");
+        }
+    }
+
+    // Called after the main Step has committed. Recording failure is nonfatal.
+    pub fn record_runs(&mut self, step: usize, rows: &[u8]) {
+        if rows.is_empty() || self.recording_failed {
+            return;
+        }
+        if self.append_calls(step, rows).is_err() {
+            self.disable_recording();
+        }
+    }
+
+    fn append_calls(&mut self, step: usize, rows: &[u8]) -> Result<()> {
+        if self.calls.is_none() {
+            self.calls = Some(self.restore_calls(step)?);
+        }
+        let file = self.calls.as_mut().unwrap();
+        let offset = file.seek(SeekFrom::End(0))?;
+        ensure!(
+            offset.saturating_add(rows.len() as u64) <= RECORD_LIMIT as u64,
+            "recording exceeds replay limit"
+        );
+        if let Err(error) = file.write_all(rows).and_then(|_| file.sync_data()) {
+            let _ = file.set_len(offset);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    fn restore_calls(&self, step: usize) -> Result<File> {
+        let path = self.directory.join(format!("{}.calls.jsonl", self.id));
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.clone().create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                ensure!(
+                    fs::symlink_metadata(&path)?.is_file(),
+                    "not a regular sidecar"
+                );
+                options.open(&path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        file.try_lock()?;
+        ensure!(file.metadata()?.is_file(), "not a regular sidecar");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(RECORD_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= RECORD_LIMIT,
+            "recording exceeds replay limit"
+        );
+        // Pure synchronous Runs append in Step order. Remove orphan suffixes
+        // and torn tails; never rewrite interleaved legacy committed rows.
+        let mut offset = 0;
+        let mut retained = 0;
+        let mut orphan = false;
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            offset += line.len();
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let row: Value = serde_json::from_slice(line)?;
+            let n = row["step"].as_u64().context("missing recorded Step")?;
+            ensure!(n > 0, "invalid recorded Step");
+            if n >= step as u64 {
+                orphan = true;
+            } else {
+                ensure!(!orphan, "interleaved orphan recordings");
+                retained = offset;
+            }
+        }
+        if retained != bytes.len() {
+            file.set_len(retained as u64)?;
+            file.sync_data()?;
+        }
+        Ok(file)
     }
 
     pub fn append(&mut self, mut record: Value) -> Result<()> {

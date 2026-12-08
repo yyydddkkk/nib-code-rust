@@ -38,8 +38,66 @@ This module is an independent runtime slice, not an accepted migration gate.
   exposed. QuickJS is not a production OS security boundary.
 - The Session call site shares its existing cancellation token with each
   foreground Run and uses the preview for the existing tool envelope.
-  It still owns Step boundaries. Legacy Run effort arguments are inert.
-  No Session persistence or job APIs are introduced.
+  Session owns Step boundaries and optional pure Run persistence. Legacy
+  Run effort arguments are inert. No job APIs are introduced.
+
+## Pure Run recording and offline replay
+
+Recordings are off by default. `NIB_RECORD=on` enables the resolved
+`record_tools` setting; `NIB_RECORD=off` disables it. As in Zig, any
+other explicitly set value enables recording. Resume uses the current
+setting. Disabled execution does not read, write or repair sidecars.
+
+An eligible Run has valid Run arguments and no host calls. After all
+Runs in a Step finish and Session commits the main JSONL row, it appends
+zero or more newline-terminated metadata rows to
+`<session_id>.calls.jsonl` (mode 0600 on Unix). Assistant ordinals are
+1-based across Turns, including Run-free and interrupted assistant
+messages; Run indices are 0-based original tool-call array indices.
+Interrupted/incomplete Steps are not recorded; a later model failure
+does not discard an already committed Step. Each footer includes the
+start epoch, elapsed milliseconds, end state, budget, incomplete flag,
+and Rust-only `meta.rust_pure` with a recording ID and exact captured
+console bytes/count, source byte count, error or completion value.
+The main-log `run_results[].rust_recording_id` links the footer to its
+committed Step. This additive schema is not a Zig writer-parity claim.
+
+The main log remains authoritative. A crash after main commit but before
+sidecar sync can lose recording evidence, never invent a match. When
+first appending on enabled resume, the recorder removes an ahead-of-main
+suffix and an unterminated tail. Malformed complete rows and interleaved
+legacy orphan/committed rows disable recording rather than rewriting
+them. A native footer without its matching main-log ID is undetermined,
+even when a disabled resume has since reused its locator. Size and I/O
+failures disable recording nonfatally for that open Session. Both Step
+buffer and sidecar have a 64 MiB byte limit (the reader limit).
+
+`nib replay <id> --run 1:0 --json` or `--all --json` reads existing
+logs independently of the recording setting and without provider
+initialization. Native pure records use the same bounded sandbox,
+empty frozen tools object and preview renderer as Session. Strict replay
+compares the exact captured data, terminal state and model JSON envelope
+(including explicit Step countdown). Report output uses the normal
+Run display, with the existing replay masking policy. Replacement scripts
+do not claim a match. Legacy Zig-shaped replay fixtures still use the
+existing virtual recorded-call reader; no actual tool dispatch is added.
+
+Remaining differences:
+- Original time/random samples are not recorded. Replay freezes Date APIs
+  at the saved start epoch and substitutes deterministic Math.random;
+  accesses are flagged and outputs can diverge. Introspection of these
+  substituted APIs, resource timing and cancellation positions may differ.
+- Preview truncation alone need not lose evidence: if the full capture is
+  retained, replay compares both exact data and the unchanged bounded
+  preview. Source rejection, capture loss, timeout or cancellation mark
+  a native record incomplete; an unfinished footer is not a recording.
+  No new artifact or full-output renderer is introduced.
+- The sidecar contains raw captured JS data, not encrypted or redacted.
+  It is opt-in and never sent to the provider or read into resume context.
+  The Rust masking policy remains partial, as does Zig output parity.
+- No durable host-call rows, call hashes, deduplication, settlement order,
+  background/child recording, rerun sources or image integration are
+  implemented here. These need downstream owned interfaces and tests.
 
 ## Integration work required
 
@@ -60,17 +118,15 @@ This module is an independent runtime slice, not an accepted migration gate.
   timing and completion separately from JS Promise fulfillment. Configure
   JS-time budget excluding host waits. Apply OS/user-control policy outside
   the evaluator; do not interpret engine limits as sandbox policy.
-- **Session log/replay:** wire RunRecord into Step/Run identity, shared
-  output text, rerun source references, optional artifacts and durable
-  record persistence. The current model envelope remains prototype JSON
-  for existing loop compatibility; the reference shares one formatted
-  text between run_end, log and provider request. Implement reference
-  record format, full-result hashes/deduplication, 1 MiB UTF-8 recorded
-  result bounds, creation/end markers, replay and nonfatal recording
-  failures when real owned call delivery and persistence are available.
-  The in-memory call tally only records successfully delivered mock
-  results/error text and capped metadata (256 entries); no claim of
-  durable or replay-compatible recording is made.
+- **Session log/replay:** the bounded pure record path is described above.
+  The current model envelope remains prototype JSON for existing loop
+  compatibility; the reference shares one formatted text between run_end,
+  log and provider request. Implement reference call record format,
+  full-result hashes/deduplication, 1 MiB UTF-8 recorded call-result
+  bounds, source references, artifacts, creation/delivery accounting
+  and replay once real owned call delivery is available. The in-memory
+  call tally only records delivered mock results/error text and capped
+  metadata (256 entries); no durable call recording is claimed.
 - **Presentation:** use the resolved Run output budget (plus Step
   countdown outside that budget). Add credential masking before
   capture, source excerpts/caret, full-output artifact retention,
@@ -109,7 +165,7 @@ This module is an independent runtime slice, not an accepted migration gate.
   background owners should retain the original assertions.
 - Other reference tests not covered: admission and queue cancellation
   with outstanding workers, creation/stopped facts, native timing,
-  virtual replay, recording OOM/injection and durable JSONL format;
+  legacy host-call replay, recording OOM/injection and full Zig JSONL format;
   redaction and bounded source diagnostic excerpts, artifact saves,
   Run job transfer/image OOM and exact Session output formatting.
   Keep those cases in the integration inventory. Do not accept the

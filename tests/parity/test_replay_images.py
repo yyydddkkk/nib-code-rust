@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BIN = Path(os.environ.get("NIB_TEST_BIN", Path(__file__).resolve().parents[2] / "target/debug/nib")).resolve()
 ID = "0123456789abcdef" * 2
@@ -159,6 +161,178 @@ class Replay(unittest.TestCase):
         row["result"]={"same_as":"missing"}
         self.fixture("await tools.read();","result: \"\"",[row,meta()])
         report=self.replay("--run","1:0")
+        self.assertTrue(report["incomplete"])
+        self.assertIsNone(report["match"])
+
+    def mock(self):
+        replies, requests = [], []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                if not replies:
+                    self.send_error(500)
+                    return
+                data = json.dumps(replies.pop(0)).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def close():
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+        self.addCleanup(close)
+        return replies, requests, f"http://127.0.0.1:{server.server_port}/v1"
+
+    def ask(self, mock, codes, record=None, resume=False, **extra):
+        replies, requests, url = mock
+        calls = [{"id": f"r{i}", "type": "function", "function": {
+            "name": "run", "arguments": json.dumps({"code": code})}}
+            for i, code in enumerate(codes)]
+        if calls:
+            replies.append({"choices": [{"message": {"role": "assistant", "tool_calls": calls},
+                                         "finish_reason": "tool_calls"}]})
+        replies.append({"choices": [{"message": {"role": "assistant", "content": "done"},
+                                     "finish_reason": "stop"}]})
+        env = dict(self.env, NIB_BASE_URL=url, NIB_MODEL="mock", NIB_API_KEY="test-only",
+                   NO_PROXY="127.0.0.1", **extra)
+        if record is None:
+            env.pop("NIB_RECORD", None)
+        else:
+            env["NIB_RECORD"] = record
+        args = ["ask", "--json"]
+        if resume:
+            args += ["--resume", self.id]
+        result = subprocess.run([str(BIN), *args, "Calculate"], cwd=self.root, env=env,
+                                text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        self.id = events[0]["start"]["session_id"]
+        self.main = self.sessions / (self.id + ".jsonl")
+        self.calls = self.sessions / (self.id + ".calls.jsonl")
+        self.assertEqual(events[-1]["end"]["text"], "done")
+        self.assertFalse(replies)
+        return events, requests[-1]["messages"]
+
+    def native_replay(self, *args, ok=True):
+        before = {p: p.read_bytes() for p in self.sessions.iterdir() if p.is_file()}
+        proc = subprocess.run([str(BIN), "replay", self.id, *args, "--json"], cwd=self.root,
+                              env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode == 0, ok, proc.stdout + proc.stderr)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.sessions.iterdir() if p.is_file()})
+        return json.loads(proc.stdout) if ok else proc.stderr
+
+    def test_record_then_offline_replay_exact_result(self):
+        mock = self.mock()
+        codes = ['console.log("计算", 6 * 7); await Promise.resolve({n:42})',
+                 'console.log("before"); throw new Error("fixture")',
+                 'console.log("only"); undefined',
+                 'console.log("x".repeat(40000)); 7']
+        events, messages = self.ask(mock, codes, "on", NIB_MAX_STEPS="3")
+        tool_outputs = [msg["content"] for msg in messages if msg["role"] == "tool"]
+        self.assertEqual(len(tool_outputs), 4)
+        previews = [json.loads(text.split("\n[2 Steps left")[0]) for text in tool_outputs]
+        self.assertEqual(previews[0], {"ok": True, "logs": "计算 42\n", "value": '{"n":42}', "truncated": False})
+        self.assertFalse(previews[1]["ok"])
+        self.assertTrue(previews[3]["truncated"])
+        rows = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual([(r["step"], r["run"]) for r in rows], [(1, i) for i in range(4)])
+        self.assertEqual(self.calls.stat().st_mode & 0o777, 0o600)
+        for row in rows:
+            self.assertGreater(row["meta"]["start_ms_epoch"], 0)
+            self.assertGreaterEqual(row["meta"]["elapsed_ms"], 0)
+            self.assertEqual(row["meta"]["run_output_bytes"], 32768)
+        exact = rows[0]["meta"]["rust_pure"]["result"]
+        self.assertEqual(exact["console"], "计算 42\n")
+        self.assertEqual(exact["value"], '{"n":42}')
+        self.assertEqual(exact["console_bytes"], len(exact["console"].encode()))
+        self.assertEqual(rows[1]["meta"]["end"], "error")
+        self.assertEqual(rows[1]["meta"]["rust_pure"]["result"]["error"], previews[1]["error"])
+        self.assertEqual(rows[3]["meta"]["rust_pure"]["result"]["console"], "x" * 40000 + "\n")
+        self.assertEqual(rows[3]["meta"]["rust_pure"]["result"]["value"], "7")
+        # Offline process is not given a base URL, model or key.
+        report = self.native_replay("--all")
+        self.assertEqual((report["total"], report["matched"], report["undetermined"]), (4, 4, 0), report)
+        self.assertEqual(report["reports"][0]["output"], '计算 42\nresult: {"n":42}')
+        self.assertEqual(report["reports"][2]["output"], "only\n")
+        self.assertEqual(report["reports"][3]["output"], previews[3]["logs"] + "result: " + previews[3]["value"])
+        self.assertEqual([event["run_end"]["output"] for event in events if "run_end" in event],
+                         [r["output"] for r in report["reports"]])
+        self.assertEqual(self.native_replay("--run", "1:0"), report["reports"][0])
+        script = self.root / "diagnose.js"
+        script.write_text('console.log(Date.now(), Math.random(), Object.keys(tools)); 2+3')
+        diagnostic = self.native_replay("--run", "1:0", "--script", str(script))
+        self.assertIsNone(diagnostic["match"])
+        self.assertTrue(diagnostic["uses_time"])
+        self.assertTrue(diagnostic["uses_random"])
+        self.assertTrue(diagnostic["output"].endswith(" []\nresult: 5"))
+        self.assertEqual(len(mock[1]), 2)
+
+    def test_record_opt_in_resume_and_orphan_recovery(self):
+        mock = self.mock()
+        self.ask(mock, ["1+2"])
+        self.assertFalse(self.calls.exists())
+        self.ask(mock, ["2+3"], "on", resume=True)
+        retained = self.calls.read_bytes()
+        row = json.loads(retained)
+        self.assertEqual((row["step"], row["run"]), (3, 0))
+        # Simulate an ahead-of-main footer and a torn tail. Disabled resume
+        # must not touch these bytes, even when reusing the orphan's locator.
+        orphan = dict(row, step=5)
+        self.calls.write_bytes(retained + json.dumps(orphan).encode() + b"\n")
+        before = self.calls.read_bytes()
+        self.ask(mock, ["3+4"], "off", resume=True)
+        self.assertEqual(self.calls.read_bytes(), before)
+        stale = self.native_replay("--run", "5:0")
+        self.assertTrue(stale["incomplete"])
+        self.assertIsNone(stale["match"])
+        # First recording after resume removes the uncommitted suffix and
+        # partial tail without rewriting earlier committed rows.
+        orphan["step"] = 7
+        self.calls.write_bytes(retained + json.dumps(orphan).encode() + b"\n" + b'{"step":7')
+        self.ask(mock, ["4+5"], "on", resume=True)
+        data = self.calls.read_bytes()
+        self.assertTrue(data.startswith(retained))
+        rows = [json.loads(line) for line in data.splitlines()]
+        self.assertEqual([r["step"] for r in rows], [3, 7])
+        report = self.native_replay("--all")
+        self.assertEqual((report["total"], report["matched"]), (2, 2), report)
+        # An unterminated native footer is never a finished recording.
+        self.calls.write_bytes(data[:-1])
+        self.assertIn("ReplayMetadataNotFound", self.native_replay("--run", "7:0", ok=False))
+        self.assertEqual(self.native_replay("--all")["matched"], 1)
+
+    def test_recording_failure_is_nonfatal(self):
+        mock = self.mock()
+        self.ask(mock, ["10+1"], "off")
+        self.calls.mkdir()
+        _, messages = self.ask(mock, ['console.log("arithmetic"); 11+1'], "on", resume=True)
+        self.assertTrue(self.calls.is_dir())
+        self.assertEqual(json.loads(messages[-1]["content"])["value"], "12")
+
+    def test_native_recording_incomplete_and_output_divergence(self):
+        mock = self.mock()
+        self.ask(mock, ["7*6"], "on")
+        row = json.loads(self.calls.read_text())
+        row["meta"]["rust_pure"]["result"]["value"] = "41"
+        self.calls.write_text(json.dumps(row) + "\n")
+        report = self.native_replay("--run", "1:0")
+        self.assertIs(report["match"], False)
+        self.assertEqual(report["divergence"], "output differs")
+        row["meta"]["incomplete"] = True
+        self.calls.write_text(json.dumps(row) + "\n")
+        report = self.native_replay("--run", "1:0")
         self.assertTrue(report["incomplete"])
         self.assertIsNone(report["match"])
 

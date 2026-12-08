@@ -5,9 +5,9 @@ use rquickjs::{
     Coerced, Context, Ctx, Error, FromJs, Function, Object, Promise, Runtime, Value,
     context::EvalOptions,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{
         Arc,
@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const OUTPUT_BYTES: usize = 32 * 1024;
+pub const OUTPUT_BYTES: usize = 32 * 1024;
 const MEMORY_BYTES: usize = 32 * 1024 * 1024;
 const SOURCE_BYTES: usize = 64 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(1);
@@ -54,13 +54,38 @@ pub struct RunResult {
     pub truncated: bool,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+impl RunResult {
+    pub fn display(&self) -> String {
+        let mut text = self.logs.clone();
+        if let Some(value) = &self.value {
+            text.push_str("result: ");
+            text.push_str(value);
+        }
+        if let Some(error) = &self.error {
+            text.push_str(error);
+        }
+        text
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum End {
+pub enum End {
     Ok,
     Error,
     Timeout,
     Cancelled,
+}
+
+impl End {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Error => "error",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+        }
+    }
 }
 
 // In-memory Run record; Session owns durable identity, persistence, and policy.
@@ -76,7 +101,47 @@ pub struct RunRecord {
     elapsed_ms: u128,
 }
 
+// Exact pure computation result, independent of the preview and timing.
+// Source is already committed in the main log; no host call data is supported.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PureResult {
+    pub source_bytes: usize,
+    pub console: String,
+    pub console_bytes: usize,
+    pub console_count: usize,
+    pub value: Option<String>,
+    pub error: Option<String>,
+}
+
 impl RunRecord {
+    pub fn end(&self) -> &End {
+        &self.end
+    }
+
+    pub fn elapsed_ms(&self) -> u128 {
+        self.elapsed_ms
+    }
+
+    pub fn incomplete(&self) -> bool {
+        matches!(self.end, End::Timeout | End::Cancelled)
+            || self.source.len() != self.source_bytes
+            || self.console.full_truncated
+    }
+
+    pub fn into_pure_result(self) -> Option<PureResult> {
+        if self.calls.count != 0 {
+            return None;
+        }
+        Some(PureResult {
+            source_bytes: self.source_bytes,
+            console: self.console.full,
+            console_bytes: self.console.bytes,
+            console_count: self.console.count,
+            value: self.value,
+            error: self.error,
+        })
+    }
+
     pub fn preview(&self) -> RunResult {
         self.preview_with_budget(OUTPUT_BYTES)
     }
@@ -162,6 +227,39 @@ fn run_with(
     limits: Limits,
     capabilities: Rc<dyn Capabilities>,
 ) -> RunRecord {
+    run_inner(code, cancel, limits, capabilities, None)
+}
+
+// Replay uses the same empty capability set, limits, capture and formatter.
+// Only the clock/random substitutions differ from live pure evaluation.
+pub fn replay(code: &str, start_ms: i64) -> (RunRecord, bool, bool) {
+    let clock = ReplayClock {
+        start_ms,
+        accessed: Rc::new(Cell::new((false, false))),
+    };
+    let record = run_inner(
+        code,
+        Arc::new(AtomicBool::new(false)),
+        Limits::default(),
+        Rc::new(NoCapabilities),
+        Some(&clock),
+    );
+    let (time, random) = clock.accessed.get();
+    (record, time, random)
+}
+
+struct ReplayClock {
+    start_ms: i64,
+    accessed: Rc<Cell<(bool, bool)>>,
+}
+
+fn run_inner(
+    code: &str,
+    cancel: Arc<AtomicBool>,
+    limits: Limits,
+    capabilities: Rc<dyn Capabilities>,
+    clock: Option<&ReplayClock>,
+) -> RunRecord {
     let started = Instant::now();
     let console = Rc::new(RefCell::new(Capture::default()));
     let calls = Rc::new(RefCell::new(CallRecords::default()));
@@ -180,7 +278,10 @@ fn run_with(
             limits,
             console.clone(),
             calls.clone(),
-            capabilities,
+            Environment {
+                capabilities,
+                clock,
+            },
         )
     };
     let (end, value, error) = if cancel.load(Ordering::Acquire) {
@@ -226,6 +327,11 @@ const PRELUDE: &str = r#"
 })();
 "#;
 
+struct Environment<'a> {
+    capabilities: Rc<dyn Capabilities>,
+    clock: Option<&'a ReplayClock>,
+}
+
 fn evaluate(
     code: &str,
     cancel: Arc<AtomicBool>,
@@ -233,7 +339,7 @@ fn evaluate(
     limits: Limits,
     console: Rc<RefCell<Capture>>,
     calls: Rc<RefCell<CallRecords>>,
-    capabilities: Rc<dyn Capabilities>,
+    environment: Environment<'_>,
 ) -> Result<Option<String>, String> {
     let rt = Runtime::new().map_err(|e| e.to_string())?;
     rt.set_memory_limit(limits.memory_bytes);
@@ -243,8 +349,11 @@ fn evaluate(
     })));
     let context = Context::full(&rt).map_err(|e| e.to_string())?;
     context.with(|ctx| {
-        let result = install(&ctx, console, calls, capabilities)
+        let result = install(&ctx, console, calls, environment.capabilities)
             .and_then(|()| {
+                if let Some(clock) = environment.clock {
+                    install_replay_clock(&ctx, clock)?;
+                }
                 let mut options = EvalOptions::default();
                 options.promise = true;
                 options.filename = Some("<run>".into());
@@ -278,6 +387,41 @@ fn evaluate(
         let after = drain(&ctx).map_err(|e| describe_error(&ctx, e));
         result.and_then(|value| after.map(|()| value))
     })
+}
+
+fn install_replay_clock(ctx: &Ctx<'_>, clock: &ReplayClock) -> rquickjs::Result<()> {
+    let accessed = clock.accessed.clone();
+    ctx.globals().set(
+        "__replay_mark",
+        Function::new(ctx.clone(), move |random: bool| {
+            let (t, r) = accessed.get();
+            accessed.set((t || !random, r || random));
+        })?,
+    )?;
+    ctx.globals().set("__replay_start", clock.start_ms as f64)?;
+    ctx.eval(r#"
+        (() => {
+            const start = __replay_start, mark = __replay_mark, NativeDate = Date;
+            delete globalThis.__replay_start; delete globalThis.__replay_mark;
+            function ReplayDate(...args) {
+                if (!new.target) { mark(false); return new NativeDate(start).toString(); }
+                if (!args.length) { mark(false); args = [start]; }
+                return Reflect.construct(NativeDate, args, new.target);
+            }
+            ReplayDate.prototype = NativeDate.prototype;
+            Object.defineProperty(ReplayDate.prototype, 'constructor', {value:ReplayDate,writable:true,configurable:true});
+            ReplayDate.now = () => { mark(false); return start; };
+            ReplayDate.parse = NativeDate.parse;
+            ReplayDate.UTC = NativeDate.UTC;
+            globalThis.Date = ReplayDate;
+            let seed = 1;
+            Math.random = () => {
+                mark(true);
+                seed = (Math.imul(seed,1664525)+1013904223)>>>0;
+                return seed/4294967296;
+            };
+        })()
+    "#)
 }
 
 fn drain(ctx: &Ctx<'_>) -> rquickjs::Result<()> {

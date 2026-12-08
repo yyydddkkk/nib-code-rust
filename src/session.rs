@@ -30,6 +30,7 @@ pub struct Settings {
     pub context_window: u64,
     pub max_steps: Option<usize>,
     pub tune: String,
+    pub record_tools: bool,
 }
 
 pub struct Session<P> {
@@ -38,6 +39,7 @@ pub struct Session<P> {
     log: Option<log::Log>,
     max_steps: usize,
     explicit_cap: bool,
+    record_tools: bool,
     context_window: u64,
     context_tokens: u64,
     effort: String,
@@ -113,6 +115,7 @@ impl<P: Provider> Session<P> {
             log: None,
             max_steps: MAX_STEPS,
             explicit_cap: false,
+            record_tools: false,
             context_window: 128000,
             context_tokens: 0,
             effort: "default".into(),
@@ -151,6 +154,7 @@ impl<P: Provider> Session<P> {
             log: Some(log),
             max_steps: settings.max_steps.unwrap_or(MAX_STEPS),
             explicit_cap: settings.max_steps.is_some(),
+            record_tools: settings.record_tools,
             context_window: settings.context_window,
             context_tokens,
             effort: settings.effort,
@@ -320,6 +324,11 @@ impl<P: Provider> Session<P> {
         self.context_tokens = context::estimate(&self.messages);
         self.publish(*committed, json!({"deliveries":[]}))?;
         *committed = self.messages.len();
+        // The replay locator counts all appended assistant messages, including
+        // interrupted ones, even though they never get Run recordings.
+        if let Some(log) = &mut self.log {
+            log.ordinal += 1;
+        }
         Ok(())
     }
 
@@ -404,13 +413,21 @@ impl<P: Provider> Session<P> {
             let mut tools = Vec::new();
             let mut run_ms = 0;
             let mut output_bytes = 0;
-            for call in tool_calls {
+            let mut recording_id = if self.record_tools && !tool_calls.is_empty() {
+                self.log.as_mut().and_then(log::Log::recording_id)
+            } else {
+                None
+            };
+            let step = self.log.as_ref().map_or(0, |log| log.ordinal + 1);
+            let mut recorded = Vec::new();
+            for (index, call) in tool_calls.iter().enumerate() {
                 ensure!(!cancel.load(Ordering::Acquire), "Canceled");
                 if let Ok(args) = serde_json::from_str::<RunArgs>(&call.function.arguments) {
                     on_event(SessionEvent::RunStart(&args.code));
                 }
                 let run_start = Instant::now();
-                let result = execute(call, cancel.clone());
+                let start_ms = recording_id.as_ref().map(|_| log::now_ms());
+                let (result, owned) = execute(call, cancel.clone());
                 let mut content = serde_json::to_string(&result)?;
                 let remaining = self.max_steps - n;
                 // Preserve the prototype's JSON result; explicit limits add the reference hint.
@@ -419,14 +436,7 @@ impl<P: Provider> Session<P> {
                 }
                 let bytes = content.len() as u64;
                 let ms = elapsed(run_start);
-                let mut display = result.logs.clone();
-                if let Some(value) = &result.value {
-                    display.push_str("result: ");
-                    display.push_str(value);
-                }
-                if let Some(error) = &result.error {
-                    display.push_str(error);
-                }
+                let display = result.display();
                 on_event(SessionEvent::RunEnd {
                     result: &result,
                     output: &display,
@@ -434,6 +444,19 @@ impl<P: Provider> Session<P> {
                 let mut record = json!({"tool_call_id":call.id,"ok":result.ok,"run_ms":ms,"tool_bytes":0,"output_bytes":bytes,"calls_omitted":0});
                 if self.explicit_cap {
                     record["remaining_steps"] = json!(remaining);
+                }
+                if let (Some(id), Some(start_ms), Some(owned)) = (&recording_id, start_ms, owned) {
+                    match log::encode_pure_run(&mut recorded, step, index, id, start_ms, owned) {
+                        Ok(true) => record["rust_recording_id"] = json!(id),
+                        Ok(false) => {}
+                        Err(_) => {
+                            recorded.clear();
+                            recording_id = None;
+                            if let Some(log) = &mut self.log {
+                                log.disable_recording();
+                            }
+                        }
+                    }
                 }
                 results.push(record);
                 run_ms += ms;
@@ -473,6 +496,7 @@ impl<P: Provider> Session<P> {
             *committed = self.messages.len();
             if let Some(log) = &mut self.log {
                 log.ordinal += 1;
+                log.record_runs(step, &recorded);
             }
             stats.steps += 1;
             stats.timing.model_ms += model_ms;
@@ -488,7 +512,10 @@ impl<P: Provider> Session<P> {
     }
 }
 
-fn execute(call: &ToolCall, cancel: Arc<AtomicBool>) -> sandbox::RunResult {
+fn execute(
+    call: &ToolCall,
+    cancel: Arc<AtomicBool>,
+) -> (sandbox::RunResult, Option<sandbox::RunRecord>) {
     let args = if matches!(call.kind.as_str(), "function" | "custom") && call.function.name == "run"
     {
         serde_json::from_str::<RunArgs>(&call.function.arguments)
@@ -497,14 +524,20 @@ fn execute(call: &ToolCall, cancel: Arc<AtomicBool>) -> sandbox::RunResult {
         Err("unknown tool")
     };
     match args {
-        Ok(args) => sandbox::run(&args.code, cancel).preview(),
-        Err(error) => sandbox::RunResult {
-            ok: false,
-            logs: String::new(),
-            value: None,
-            error: Some(error.into()),
-            truncated: false,
-        },
+        Ok(args) => {
+            let record = sandbox::run(&args.code, cancel);
+            (record.preview(), Some(record))
+        }
+        Err(error) => (
+            sandbox::RunResult {
+                ok: false,
+                logs: String::new(),
+                value: None,
+                error: Some(error.into()),
+                truncated: false,
+            },
+            None,
+        ),
     }
 }
 
@@ -612,6 +645,72 @@ mod tests {
         ));
         assert!(turn(&mut session, "three", |_| {}).is_err());
         assert_eq!(session.messages.len(), 6);
+    }
+
+    #[test]
+    fn recording_obeys_completed_step_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = || Settings {
+            home: temp.path().join("home"),
+            cwd: temp.path().into(),
+            model: "mock".into(),
+            provider: "chat_completions".into(),
+            effort: "default".into(),
+            context_window: 128000,
+            max_steps: None,
+            tune: String::new(),
+            record_tools: true,
+        };
+        let mut reply = call("first");
+        if let Message::Assistant { tool_calls, .. } = &mut reply.message {
+            let mut second = tool_calls[0].clone();
+            second.id = "second".into();
+            tool_calls.push(second);
+        }
+        let mut session = Session::open(
+            Mock {
+                replies: [reply].into(),
+            },
+            settings(),
+            None,
+        )
+        .unwrap();
+        let path = temp
+            .path()
+            .join("home/sessions")
+            .join(format!("{}.calls.jsonl", session.id()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = session.turn(
+            "arithmetic".into(),
+            &cancel,
+            &mut TurnStats::default(),
+            |event| {
+                if matches!(event, SessionEvent::RunEnd { .. }) {
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert!(!path.exists());
+        assert_eq!(session.log.as_ref().unwrap().ordinal, 0);
+
+        // A later failed model Step must not discard a committed Run.
+        let mut session = Session::open(
+            Mock {
+                replies: [call("r")].into(),
+            },
+            settings(),
+            None,
+        )
+        .unwrap();
+        let path = temp
+            .path()
+            .join("home/sessions")
+            .join(format!("{}.calls.jsonl", session.id()));
+        assert!(turn(&mut session, "arithmetic", |_| {}).is_err());
+        let row: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(row["step"], 1);
+        assert_eq!(row["meta"]["rust_pure"]["result"]["value"], "42");
     }
 
     #[test]

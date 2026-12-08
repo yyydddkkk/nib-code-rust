@@ -1,6 +1,6 @@
 mod cli;
 mod provider;
-mod sandbox;
+use nib::sandbox;
 mod session;
 mod tui;
 
@@ -278,6 +278,7 @@ fn connect(
             context_window: cfg.context_window,
             max_steps: cfg.limits.max_steps.map(usize::try_from).transpose()?,
             tune: env::var("NIB_TUNE").unwrap_or_default(),
+            record_tools: cfg.record_tools,
         },
         resumed,
     )?;

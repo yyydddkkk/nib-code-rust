@@ -5,4 +5,5 @@ pub mod extensions;
 pub mod image;
 pub mod platform;
 pub mod replay;
+pub mod sandbox;
 pub mod tools;
