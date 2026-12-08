@@ -109,7 +109,7 @@ class Terminal:
 
 
 @contextlib.contextmanager
-def fixture(replies, configured=False, routes=None):
+def fixture(replies, configured=False, routes=None, vision=None):
     requests = []
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -136,7 +136,7 @@ def fixture(replies, configured=False, routes=None):
         root.mkdir()
         home = Path(tmp) / "home"
         home.mkdir()
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("NIB_", "XDG_"))}
+        env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT") if k in os.environ}
         env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), NIB_HOME=str(home / '.nib'),
                    CODEX_HOME=str(home / '.codex'), NIB_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
                    NIB_MODEL="mock-view-model", NIB_API_KEY="test-only", NO_PROXY="127.0.0.1",
@@ -155,6 +155,15 @@ def fixture(replies, configured=False, routes=None):
             env.pop("DEEPSEEK_API_KEY", None)
             env.update(NIB_PROVIDER="deepseek", NIB_MODEL="deepseek-flash",
                        NIB_REASONING_EFFORT="low")
+        if vision is not None:
+            nib_home = Path(env["NIB_HOME"])
+            nib_home.mkdir(exist_ok=True)
+            (nib_home / "config.toml").write_text(
+                '[providers.site]\nprotocol = "chat_completions"\n'
+                f'base_url = "{env.pop("NIB_BASE_URL")}"\n'
+                'model = "mock-view-model"\ncontext_window = 128000\n'
+                f'vision = {str(vision).lower()}\napi_key_env = "NIB_API_KEY"\n')
+            env["NIB_PROVIDER"] = "site"
         terminal = Terminal(root, env)
         try:
             terminal.expect("Ask about this project")
@@ -474,6 +483,77 @@ class TuiTest(unittest.TestCase):
                     self.assertEqual(requests[3]["reasoning_effort"], "xhigh")
             self.assertEqual((home / "config.toml").read_bytes(), config_before)
             self.assertEqual(list((home / "sessions").glob("*.jsonl")), [log])
+
+    def test_explicit_image_selection_and_resume(self):
+        from test_user_images import png
+        data = png((11, 22, 33))
+        encoded = base64.b64encode(data).decode()
+        with fixture([answer("Text only"), answer("Image seen"), answer("Recalled text")],
+                     vision=True) as (t, root, requests):
+            shot = root / "synthetic shot.png"
+            shot.write_bytes(data)
+            sessions = Path(t.env["NIB_HOME"]) / "sessions"
+            log = next(sessions.glob("*.jsonl"))
+            # Ordinary pasted file paths stay text. No capture or file read.
+            t.send("\x1b[200~synthetic shot.png\x1b[201~\r")
+            t.expect("Text only")
+            self.assertEqual(requests[0]["messages"][-1]["content"], shot.name)
+            self.assertFalse(log.with_suffix(".images").exists())
+            t.send("/image synthetic shot.png\r")
+            t.expect("[Image #1]")
+            t.expect("1 selected image(s)")
+            self.assertEqual(len(requests), 1)
+            self.assertFalse(log.with_suffix(".images").exists())
+            t.send("/image-clear\r")
+            t.expect("Image selections cleared")
+            t.send("/image synthetic shot.png\r")
+            t.expect("1 selected image(s)")
+            t.send("Describe this\r")
+            t.expect("Image seen")
+            t.expect("[Image #1] synthetic shot.png")
+            parts = requests[1]["messages"][-1]["content"]
+            self.assertEqual(parts, [
+                {"type": "text", "text": "Describe this"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + encoded}},
+            ])
+            user = next(m for row in map(json.loads, log.read_text().splitlines())
+                        for m in row["messages"] if m.get("images"))
+            self.assertEqual(user["images"][0]["name"], shot.name)
+            self.assertNotIn(encoded, log.read_text())
+            # History metadata remains visible even after the stored bytes disappear.
+            for stored in log.with_suffix(".images").iterdir():
+                stored.unlink()
+            shot.unlink()
+            before = log.read_bytes()
+            with t.resume("--resume", log.stem) as r:
+                r.expect("Image seen")
+                r.expect("[Image #1] synthetic shot.png · 1×1")
+                self.assertEqual(log.read_bytes(), before)
+                self.assertEqual(len(requests), 2)
+                r.send("\x1b[A")
+                r.wait(lambda: "Describe this" in r.rows()[-2], "text-only history recall")
+                self.assertFalse(r.shown("selected image(s)"))
+                r.send("\r")
+                r.expect("Recalled text")
+                self.assertEqual(requests[-1]["messages"][-1]["content"], "Describe this")
+                self.assertNotIn(encoded, json.dumps(requests[-1]))
+
+    def test_image_selection_preflight_failures_do_not_send(self):
+        with fixture([], vision=False) as (t, _, requests):
+            t.send("/image absent.png\r")
+            t.expect("1 selected image(s)")
+            t.send("Describe\r")
+            t.expect("has no image input")
+            self.assertEqual(requests, [])
+            self.assertFalse(t.shown("selected image(s)"))
+        with fixture([], vision=True) as (t, root, requests):
+            (root / "invalid.png").write_text("not an image")
+            t.send("/image invalid.png\r")
+            t.expect("1 selected image(s)")
+            t.send("Describe\r")
+            t.expect("unsupported image")
+            self.assertEqual(requests, [])
+            self.assertFalse(t.shown("selected image(s)"))
 
     def test_resume_transcript_and_input_history(self):
         payload = "multiline 中文\n" * 6 + "paste-tail"
