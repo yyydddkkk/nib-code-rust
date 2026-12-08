@@ -110,6 +110,40 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
         end: rec.end.clone(),
     };
     let Some(run) = run else { return report };
+    if let Some(pure) = &rec.pure {
+        // A native sidecar is evidence only for its exact committed Run.
+        if run.recording_id.as_ref() != Some(&pure.id) {
+            return report;
+        }
+        let (record, time, random) = crate::sandbox::replay(script.unwrap_or(&run.code), rec.start);
+        report.uses_time = time;
+        report.uses_random = random;
+        let preview = record.preview();
+        report.output = engine::mask(&preview.display());
+        let mut content = serde_json::to_string(&preview).expect("serialize Run preview");
+        if let Some(left) = run.remaining_steps.filter(|n| *n <= 3) {
+            content.push_str(&format!("\n[{left} Steps left in this Turn]"));
+        }
+        report.incomplete = rec.incomplete || record.incomplete() || run.expected.is_none();
+        let end_equal = Some(record.end().as_str()) == rec.end.as_deref();
+        if let Some(result) = record.into_pure_result() {
+            if script.is_none() && !report.incomplete {
+                let equal =
+                    result == pure.result && end_equal && run.expected.as_ref() == Some(&content);
+                report.r#match = Some(equal);
+                if !equal {
+                    report.divergence = Some("output differs".into());
+                }
+            }
+        } else {
+            report.incomplete = true;
+        }
+        return report;
+    }
+    // Never attach a legacy recording to a newly recorded native Run.
+    if run.recording_id.is_some() {
+        return report;
+    }
     let eval = engine::evaluate(script.unwrap_or(&run.code), rec, script.is_some());
     let mut text = eval.output;
     if script.is_none()

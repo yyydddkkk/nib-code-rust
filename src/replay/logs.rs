@@ -20,6 +20,7 @@ pub(super) struct Run {
     pub summary: Option<String>,
     pub source_reference: bool,
     pub remaining_steps: Option<u64>,
+    pub recording_id: Option<String>,
     background: Option<String>,
 }
 
@@ -181,6 +182,7 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
                     summary: None,
                     source_reference: source.is_some_and(|s| s.1),
                     remaining_steps: None,
+                    recording_id: None,
                     background: None,
                 };
                 if let Some(result) = row["run_results"]
@@ -190,6 +192,7 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
                     run.background = string(result, "background_id");
                     run.summary = string(result, "completion_summary");
                     run.remaining_steps = result["remaining_steps"].as_u64();
+                    run.recording_id = string(result, "rust_recording_id");
                     if run.background.is_some() {
                         expected = None;
                     } else if let Some(own) = string(result, "output") {
@@ -230,6 +233,12 @@ pub(super) struct Entry {
     #[serde(default)]
     pub truncated: bool,
 }
+#[derive(Deserialize)]
+pub(super) struct PureRecording {
+    pub id: String,
+    pub result: crate::sandbox::PureResult,
+}
+
 pub(super) struct Recording {
     pub key: Key,
     pub start: i64,
@@ -238,6 +247,7 @@ pub(super) struct Recording {
     pub policy: u64,
     pub incomplete: bool,
     pub entries: Vec<Entry>,
+    pub pure: Option<PureRecording>,
 }
 pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
     let mut records = Vec::<Recording>::new();
@@ -260,6 +270,7 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
                 policy: 0,
                 incomplete: false,
                 entries: vec![],
+                pure: None,
             });
             records.len() - 1
         });
@@ -286,6 +297,22 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
             if let Some(v) = meta.get("output_policy") {
                 r.policy = v.as_u64().context("InvalidReplayLog")?;
                 ensure!(r.policy <= 2, "InvalidReplayLog");
+            }
+            if let Some(pure) = meta.get("rust_pure") {
+                ensure!(
+                    r.entries.is_empty()
+                        && r.budget == crate::sandbox::OUTPUT_BYTES
+                        && r.policy == 0,
+                    "InvalidReplayLog: invalid pure recording"
+                );
+                let pure: PureRecording = serde_json::from_value(pure.clone())?;
+                ensure!(
+                    !pure.id.is_empty(),
+                    "InvalidReplayLog: missing recording ID"
+                );
+                r.incomplete |= pure.result.console.len() != pure.result.console_bytes
+                    || pure.result.source_bytes > super::MAX_SCRIPT;
+                r.pure = Some(pure);
             }
             continue;
         }
