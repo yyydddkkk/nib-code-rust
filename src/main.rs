@@ -229,7 +229,16 @@ fn connect(
         log.header["provider"] = json!(cfg.provider);
         log.header["model"] = json!(cfg.model);
     }
-    let model = cfg.model.clone();
+    let (provider, settings) = prepare_provider(cfg, env)?;
+    let effort = settings.effort.clone();
+    let session = Session::open(provider, settings, resumed)?;
+    Ok((session, effort))
+}
+
+fn prepare_provider(
+    cfg: config::Resolved,
+    env: &Env,
+) -> Result<(ChatCompletions, session::Settings)> {
     ensure!(
         cfg.credential.source.available() || cfg.provider == "chat_completions",
         "No provider · run nib login"
@@ -263,7 +272,7 @@ fn connect(
         max_output: cfg.max_output,
         key_hint: cfg.key_hint().to_owned(),
     };
-    let mut provider = ChatCompletions::resolved(&cfg.base_url, cfg.model, key, wire)?;
+    let mut provider = ChatCompletions::resolved(&cfg.base_url, cfg.model.clone(), key, wire)?;
     // The streaming checkpoint treats an implicit effort on the legacy
     // Chat Completions identity as enabled thinking. Keep that wire contract;
     // the independent resolved configuration retains the original tri-state.
@@ -284,31 +293,30 @@ fn connect(
         content: Duration::from_secs(cfg.limits.stream_content_timeout_s),
         request: Duration::from_secs(cfg.limits.request_timeout_s),
     })?;
-    let session = Session::open(
+    Ok((
         provider,
         session::Settings {
-            home,
-            cwd,
-            model,
+            home: config::home(env)?,
+            cwd: env::current_dir()?,
+            model: cfg.model,
             provider: cfg.provider,
-            effort: effort.clone(),
+            effort,
             context_window: cfg.context_window,
             max_steps: cfg.limits.max_steps.map(usize::try_from).transpose()?,
-            tune: env::var("NIB_TUNE").unwrap_or_default(),
+            tune: env.get("NIB_TUNE").cloned().unwrap_or_default(),
             record_tools: cfg.record_tools,
             run_output_bytes: usize::try_from(cfg.limits.run_output_bytes)?,
         },
-        resumed,
-    )?;
-    Ok((session, effort))
+    ))
 }
 
 fn start_interactive(effort: Option<&str>, resume: Option<&Resume>) -> Result<()> {
     let env = runtime_env()?;
+    let effort_override = effort.map(str::to_owned);
     let (session, effort) = connect(&env, effort, resume)?;
     let cancel = cancellation()?;
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        interactive_tui(session, effort, cancel, &config::home(&env)?)
+        interactive_tui(session, effort, cancel, env, effort_override)
     } else {
         interactive(session, cancel)
     }
@@ -320,13 +328,15 @@ fn interactive_tui(
     mut session: Session<ChatCompletions>,
     effort: String,
     cancel: Arc<AtomicBool>,
-    home: &std::path::Path,
+    runtime_env: Env,
+    effort_override: Option<String>,
 ) -> Result<()> {
     use std::sync::mpsc;
     let (commands, work) = mpsc::channel();
     let (events, receive) = mpsc::channel();
     let root = env::current_dir()?;
-    let label = format!("{} · {}", session.model(), effort);
+    let home = config::home(&runtime_env)?;
+    let label = format!("{}/{} · {}", session.provider_id(), session.model(), effort);
     let history = tui::History::load(
         &home
             .join("sessions")
@@ -347,6 +357,38 @@ fn interactive_tui(
                         });
                     if events
                         .send(tui::Event::End(result.map_err(|e| format!("{e:#}"))))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                tui::Command::SelectModel { provider, model } => {
+                    let result = (|| -> Result<String> {
+                        ensure!(
+                            provider == session.provider_id(),
+                            "Switching services requires a new Session (not implemented here)"
+                        );
+                        let cfg = effective_config(
+                            &runtime_env,
+                            effort_override.as_deref(),
+                            Some((&provider, Some(&model))),
+                        )?;
+                        ensure!(
+                            cfg.provider == provider && cfg.model == model,
+                            "Selected model did not resolve"
+                        );
+                        let (replacement, settings) = prepare_provider(cfg, &runtime_env)?;
+                        let label = format!(
+                            "{}/{} · {}",
+                            settings.provider, settings.model, settings.effort
+                        );
+                        session.switch_model(replacement, settings)?;
+                        Ok(label)
+                    })();
+                    if events
+                        .send(tui::Event::ModelSelected(
+                            result.map_err(|e| format!("{e:#}")),
+                        ))
                         .is_err()
                     {
                         break;

@@ -42,6 +42,7 @@ use std::{
 
 pub enum Command {
     Submit { prompt: String, turn: u64 },
+    SelectModel { provider: String, model: String },
     Cancel,
     Reset,
     Quit,
@@ -114,7 +115,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/simple", "Toggle Simple mode"),
     ("/help", "Keyboard shortcuts"),
     ("/status", "Turn details"),
-    ("/model", "Browse local model catalog (read-only)"),
+    ("/model", "Choose model"),
 ];
 
 enum Menu {
@@ -125,6 +126,10 @@ enum Menu {
     Slash(Vec<&'static str>),
     Models(Vec<catalog::Choice>),
     Panel(Vec<String>),
+    ModelDetails {
+        qualified: String,
+        lines: Vec<String>,
+    },
 }
 impl Menu {
     fn len(&self) -> usize {
@@ -132,7 +137,7 @@ impl Menu {
             Self::Paths { hits, .. } => hits.len(),
             Self::Slash(h) => h.len(),
             Self::Models(h) => h.len(),
-            Self::Panel(h) => h.len(),
+            Self::Panel(h) | Self::ModelDetails { lines: h, .. } => h.len(),
         }
     }
     fn label(&self, i: usize) -> String {
@@ -146,7 +151,7 @@ impl Menu {
             Self::Models(h) => h
                 .get(i)
                 .map_or_else(|| "No matching catalog models".into(), |c| c.qualified()),
-            Self::Panel(h) => h[i].clone(),
+            Self::Panel(h) | Self::ModelDetails { lines: h, .. } => h[i].clone(),
         }
     }
 }
@@ -168,6 +173,7 @@ struct Ui {
     dragging_thumb: bool,
     selection: selection::Selection,
     model_label: String,
+    selecting_model: bool,
     queued: std::collections::VecDeque<String>,
     turn: u64,
     ghost: Option<String>,
@@ -192,6 +198,7 @@ impl Ui {
             dragging_thumb: false,
             selection: Default::default(),
             model_label: label,
+            selecting_model: false,
             queued: Default::default(),
             turn: 0,
             ghost: None,
@@ -229,6 +236,53 @@ impl Ui {
         self.menu = Some(Menu::Panel(lines));
         self.selected = 0;
     }
+    fn model_details(&mut self, qualified: String, mut lines: Vec<String>) {
+        lines.push(if self.model.active {
+            "Turn running · retry selection when it ends".into()
+        } else {
+            "Enter select · Esc cancel".into()
+        });
+        self.editor.clear();
+        self.menu = Some(Menu::ModelDetails { qualified, lines });
+        self.selected = 0;
+    }
+    fn confirm_model(&mut self, qualified: String, tx: &impl Fn(Command)) {
+        if self.model.active || self.selecting_model {
+            self.panel(vec![
+                "Turn running or model selection pending · retry when idle".into(),
+            ]);
+            return;
+        }
+        let Some((provider, model)) = qualified.split_once('/') else {
+            return;
+        };
+        self.selecting_model = true;
+        self.ghost = None;
+        self.turn += 1; // invalidate old prediction generations
+        tx(Command::SelectModel {
+            provider: provider.into(),
+            model: model.into(),
+        });
+    }
+    fn model_selected(&mut self, result: Result<String, String>) {
+        self.selecting_model = false;
+        match result {
+            Ok(label) => {
+                let project = self
+                    .root
+                    .file_name()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or(".");
+                self.model.title = format!("{project} · {label}");
+                self.model_label = label.clone();
+                self.model
+                    .consume(Event::Notice(format!("Selected model · {label}")));
+            }
+            Err(error) => self
+                .model
+                .consume(Event::Notice(format!("Could not select model: {error}"))),
+        }
+    }
     fn start(&mut self, prompt: String, tx: &impl Fn(Command)) {
         self.turn += 1;
         self.ghost = None;
@@ -246,11 +300,30 @@ impl Ui {
         }
     }
     fn submit(&mut self, tx: &impl Fn(Command)) -> bool {
+        if self.selecting_model {
+            return true; // keep the draft; never send it with an uncertain identity
+        }
         let text = self.editor.text.trim();
         // A catalog command is always local, even with no matches, after Esc,
         // after bracketed paste, or while a Turn is active.
         if let Some(query) = catalog::argument(text) {
             let hits = catalog::choices(query);
+            if hits.is_empty()
+                && let Some((provider, model)) = query.split_once('/')
+                && !provider.is_empty()
+                && !model.is_empty()
+                && !query.contains(char::is_whitespace)
+            {
+                self.model_details(
+                    query.into(),
+                    vec![
+                        "Explicit model · active model unchanged".into(),
+                        query.into(),
+                        "Resolved settings will be validated on selection".into(),
+                    ],
+                );
+                return true;
+            }
             if query.is_empty() {
                 self.editor.clear();
                 self.editor.insert("/model ");
@@ -356,9 +429,19 @@ impl Ui {
             }
             _ => {}
         }
+        if k.code == KeyCode::Enter
+            && !shift
+            && matches!(self.menu, Some(Menu::ModelDetails { .. }))
+        {
+            let Some(Menu::ModelDetails { qualified, .. }) = self.menu.take() else {
+                unreachable!()
+            };
+            self.confirm_model(qualified, tx);
+            return true;
+        }
         if let Some(menu) = &self.menu
             && menu.len() > 0
-            && !matches!(menu, Menu::Panel(_))
+            && !matches!(menu, Menu::Panel(_) | Menu::ModelDetails { .. })
         {
             match k.code {
                 KeyCode::Up => {
@@ -391,17 +474,16 @@ impl Ui {
                                 .insert(&format!("/model {}", choice.qualified()));
                             self.update_menu();
                         } else {
-                            self.editor.clear();
-                            self.panel(choice.details());
+                            self.model_details(choice.qualified(), choice.details());
                         }
                         return true;
                     }
-                    Menu::Panel(_) => unreachable!(),
+                    Menu::Panel(_) | Menu::ModelDetails { .. } => unreachable!(),
                 },
                 _ => {}
             }
         }
-        if matches!(self.menu, Some(Menu::Panel(_))) {
+        if matches!(self.menu, Some(Menu::Panel(_) | Menu::ModelDetails { .. })) {
             self.menu = None;
         }
         match (k.code, ctrl, shift) {
@@ -556,7 +638,11 @@ impl Ui {
                     .min((h / 3).max(1));
                 self.editor.top = self.editor.top.min(cy).max((cy + 1).saturating_sub(edit_h));
                 let box_y = h - panel_h - edit_h - 2;
-                let mut status = self.model.status();
+                let mut status = if self.selecting_model {
+                    "Selecting model…".into()
+                } else {
+                    self.model.status()
+                };
                 if !self.queued.is_empty() {
                     status.push_str(&format!(" · {} queued", self.queued.len()));
                 }
@@ -621,7 +707,7 @@ impl Ui {
                     .border_style(dim());
                 if matches!(self.menu, Some(Menu::Models(_))) {
                     frame = frame.title_top(Line::styled(
-                        fit(" Local catalog · read-only ", w - 2),
+                        fit(" Local catalog · Enter for details ", w - 2),
                         dim(),
                     ));
                 }
@@ -668,7 +754,7 @@ impl Ui {
                         let index = top + i;
                         let style = if index == self.selected
                             && menu.len() > 0
-                            && !matches!(menu, Menu::Panel(_))
+                            && !matches!(menu, Menu::Panel(_) | Menu::ModelDetails { .. })
                         {
                             Style::default().add_modifier(Modifier::REVERSED)
                         } else {
@@ -725,6 +811,10 @@ pub fn run(
             match rx.try_recv() {
                 Ok(Event::Prediction { turn, suggestion }) => {
                     ui.prediction(turn, suggestion);
+                    dirty = true;
+                }
+                Ok(Event::ModelSelected(result)) => {
+                    ui.model_selected(result);
                     dirty = true;
                 }
                 Ok(event) => {
@@ -790,7 +880,9 @@ mod tests {
         ui.key(key(KeyCode::Tab), &tx);
         assert_eq!(ui.editor.text, "/model openai/gpt-6.1-terra");
         ui.key(key(KeyCode::Enter), &tx);
-        assert!(matches!(&ui.menu, Some(Menu::Panel(lines)) if lines[1] == "openai/gpt-6.1-terra"));
+        assert!(
+            matches!(&ui.menu, Some(Menu::ModelDetails { lines, .. }) if lines[1] == "openai/gpt-6.1-terra")
+        );
         assert!(ui.editor.text.is_empty());
         ui.key(key(KeyCode::Esc), &tx);
         ui.input(Input::Paste("/model unknown".into()), &tx);
@@ -802,6 +894,39 @@ mod tests {
         assert!(ui.queued.is_empty());
         assert!(ui.model.active);
         assert_eq!(ui.model_label, "mock");
+    }
+
+    #[test]
+    fn confirmed_selection_waits_for_session_ack_before_sending_draft() {
+        use std::cell::RefCell;
+        let mut ui = Ui::new(".".into(), vec![], "old".into());
+        let commands = RefCell::new(vec![]);
+        let tx = |command| commands.borrow_mut().push(command);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        ui.editor.insert("/model chat_completions/mock");
+        ui.key(enter, &tx);
+        assert!(commands.borrow().is_empty());
+        ui.key(enter, &tx);
+        assert!(matches!(
+            commands.borrow().as_slice(),
+            [Command::SelectModel { provider, model }] if provider == "chat_completions" && model == "mock"
+        ));
+        assert!(ui.selecting_model);
+        assert_eq!(ui.model_label, "old");
+        ui.editor.insert("unsent draft");
+        ui.key(enter, &tx);
+        assert_eq!(commands.borrow().len(), 1);
+        assert_eq!(ui.editor.text, "unsent draft");
+        assert!(ui.queued.is_empty());
+        ui.model_selected(Err("unavailable".into()));
+        assert_eq!(ui.model_label, "old");
+        assert!(!ui.selecting_model);
+        assert_eq!(ui.editor.text, "unsent draft");
+        assert_eq!(commands.borrow().len(), 1);
+        ui.key(enter, &tx);
+        assert!(
+            matches!(commands.borrow().last(), Some(Command::Submit { prompt, .. }) if prompt == "unsent draft")
+        );
     }
 
     #[test]

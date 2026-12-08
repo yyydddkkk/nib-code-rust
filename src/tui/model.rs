@@ -27,6 +27,7 @@ pub enum Event {
     },
     Usage(Usage),
     End(Result<String, String>),
+    ModelSelected(Result<String, String>),
     /// Supplied by the future Session prediction service, never requested by UI.
     #[allow(dead_code)]
     Prediction {
@@ -332,7 +333,7 @@ impl Model {
                 self.phase("Waiting for model");
             }
             Event::Usage(u) => self.usage = u,
-            Event::Prediction { .. } => {}
+            Event::Prediction { .. } | Event::ModelSelected(_) => {}
             Event::End(result) => {
                 match result {
                     Ok(answer) => {
