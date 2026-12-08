@@ -34,8 +34,23 @@ fn entry() -> Result<()> {
             println!("nib-rust {}", env!("CARGO_PKG_VERSION"))
         }
         Some("--help" | "-h") if args.len() == 1 => println!(
-            "nib-rust\n\nUsage: nib [ask [--json] [--effort <level>] <prompt> | js <code> | --version]\n\nProvider: NIB_BASE_URL, NIB_MODEL, NIB_API_KEY"
+            "nib-rust\n\nUsage: nib [ask [--json] [--effort <level>] <prompt> | js <code> | --version]\n\nnib login [service] [--device]\nnib logout <service>\nnib config show\n\nProvider: NIB_BASE_URL, NIB_MODEL, NIB_API_KEY"
         ),
+        Some("login") => {
+            nib::auth::cli::login(&env::vars().collect(), &args[1..], cancellation()?.as_ref())?
+        }
+        Some("logout") => nib::auth::cli::logout(&env::vars().collect(), &args[1..])?,
+        Some("config") if args.get(1).map(String::as_str) == Some("show") && args.len() == 2 => {
+            let cfg = effective_config(None)?;
+            println!(
+                "{}",
+                json!({"provider":cfg.provider,"protocol":cfg.protocol,"model":cfg.model,
+                "context_window":cfg.context_window,"reasoning":cfg.reasoning,"limits":cfg.limits,
+                "vision":cfg.vision,"custom_run":cfg.custom_run,"max_output":cfg.max_output,
+                "can_disable_reasoning":cfg.can_disable_reasoning,"small_model":cfg.small_model,
+                "credential":cfg.credential.source.description(),"stored":cfg.credential.stored})
+            );
+        }
         Some("js") if args.len() >= 2 => {
             let result = sandbox::run(&args[1..].join(" "));
             println!("{}", serde_json::to_string(&result)?);
@@ -146,40 +161,72 @@ fn cancellation() -> Result<Arc<AtomicBool>> {
     Ok(cancel)
 }
 
-fn connect(effort: Option<&str>) -> Result<(Session<ChatCompletions>, String)> {
-    let base = env::var("NIB_BASE_URL")
-        .context("set NIB_BASE_URL to an OpenAI-compatible Chat Completions base URL")?;
-    let model = env::var("NIB_MODEL").context("set NIB_MODEL")?;
-    let key = env::var("NIB_API_KEY").ok().filter(|s| !s.is_empty());
-    let effort = effort
-        .map(str::to_owned)
-        .or_else(|| {
-            env::var("NIB_REASONING_EFFORT")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "default".into());
-    let mut provider = ChatCompletions::new(&base, model, key)?;
-    provider.set_effort(&effort)?;
-    let mut limits = Limits::default();
-    limits.idle = duration_env("NIB_STREAM_IDLE_TIMEOUT_S", limits.idle)?;
-    limits.content = duration_env("NIB_STREAM_CONTENT_TIMEOUT_S", limits.content)?;
-    limits.request = duration_env("NIB_REQUEST_TIMEOUT_S", limits.request)?;
-    provider.set_limits(limits)?;
-    Ok((Session::new(provider), effort))
+fn effective_config(effort: Option<&str>) -> Result<nib::config::Resolved> {
+    use nib::{
+        auth::{Lookup, Store},
+        config::{self, Effort, Env, FileConfig},
+    };
+    let mut env: Env = env::vars().collect();
+    let effort = effort.map(Effort::parse).transpose()?;
+    // Keep the original prototype's explicit endpoint-only invocation isolated
+    // from ambient credential files until the full CLI is integrated.
+    if !env.contains_key("NIB_PROVIDER")
+        && env.get("NIB_BASE_URL").is_some_and(|v| !v.is_empty())
+        && env.get("NIB_MODEL").is_some_and(|v| !v.is_empty())
+        && env
+            .get("NIB_HOME")
+            .is_none_or(|h| !std::path::Path::new(h).join("config.toml").exists())
+    {
+        env.insert("NIB_PROVIDER".into(), "chat_completions".into());
+        let store = Store::default();
+        return FileConfig::default().resolve(
+            &env,
+            &Lookup {
+                env: &env,
+                nib: &store,
+                codex: &store,
+            },
+            effort,
+        );
+    }
+    config::load(&env, &config::home(&env)?, effort)
 }
 
-fn duration_env(name: &str, default: Duration) -> Result<Duration> {
-    let Some(value) = env::var_os(name) else {
-        return Ok(default);
-    };
-    let seconds: u64 = value
-        .to_str()
-        .context("invalid timeout")?
-        .parse()
-        .with_context(|| format!("invalid {name}"))?;
-    ensure!(seconds > 0, "{name} must be positive");
-    Ok(Duration::from_secs(seconds))
+fn connect(effort: Option<&str>) -> Result<(Session<ChatCompletions>, String)> {
+    let cfg = effective_config(effort)?;
+    ensure!(
+        cfg.credential.source.available() || cfg.provider == "chat_completions",
+        "No provider · run nib login"
+    );
+    ensure!(
+        cfg.protocol == nib::config::Protocol::ChatCompletions,
+        "Selected provider protocol is not integrated with the Session loop yet"
+    );
+    let effort = cfg.reasoning.chat_effort().to_owned();
+    let key_hint = cfg.key_hint().to_owned();
+    let mut provider = ChatCompletions::new(
+        &cfg.base_url,
+        cfg.model,
+        cfg.credential.api_key().map(str::to_owned),
+    )?;
+    provider.set_key_hint(&key_hint);
+    // The streaming checkpoint treats an implicit effort on the legacy
+    // Chat Completions identity as enabled thinking. Keep that wire contract;
+    // the independent resolved configuration retains the original tri-state.
+    let thinking = cfg.reasoning.thinking.or_else(|| {
+        (cfg.provider == "chat_completions" && cfg.reasoning.effort.is_some()).then_some(true)
+    });
+    provider.configure_reasoning(
+        thinking,
+        cfg.reasoning.effort.map(|e| e.as_str()),
+        matches!(cfg.provider.as_str(), "deepseek" | "chat_completions"),
+    )?;
+    provider.set_limits(Limits {
+        idle: Duration::from_secs(cfg.limits.stream_idle_timeout_s),
+        content: Duration::from_secs(cfg.limits.stream_content_timeout_s),
+        request: Duration::from_secs(cfg.limits.request_timeout_s),
+    })?;
+    Ok((Session::new(provider), effort))
 }
 
 fn interactive(mut session: Session<ChatCompletions>, cancel: Arc<AtomicBool>) -> Result<()> {

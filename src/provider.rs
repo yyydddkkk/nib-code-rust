@@ -125,7 +125,10 @@ pub struct ChatCompletions {
     endpoint: String,
     model: String,
     key: Option<String>,
+    key_hint: String,
     effort: String,
+    thinking: Option<bool>,
+    deepseek: bool,
     limits: Limits,
     transport: transport::Transport,
 }
@@ -156,7 +159,10 @@ impl ChatCompletions {
             endpoint: format!("{}/chat/completions", base_url.trim_end_matches('/')),
             model,
             key,
+            key_hint: "NIB_API_KEY".into(),
             effort: "default".into(),
+            thinking: None,
+            deepseek: true,
             limits: Limits::default(),
             transport: transport::Transport::new(loopback)?,
         })
@@ -179,7 +185,29 @@ impl ChatCompletions {
             "invalid reasoning effort"
         );
         self.effort = effort.into();
+        self.thinking = match effort {
+            "default" => None,
+            "off" => Some(false),
+            _ => Some(true),
+        };
         Ok(())
+    }
+
+    /// Effective configuration keeps explicit thinking separate from effort.
+    pub fn configure_reasoning(
+        &mut self,
+        thinking: Option<bool>,
+        effort: Option<&str>,
+        deepseek: bool,
+    ) -> Result<()> {
+        self.set_effort(effort.unwrap_or("default"))?;
+        self.thinking = thinking;
+        self.deepseek = deepseek;
+        Ok(())
+    }
+
+    pub fn set_key_hint(&mut self, hint: &str) {
+        self.key_hint = hint.into();
     }
 
     pub fn set_limits(&mut self, limits: Limits) -> Result<()> {
@@ -206,13 +234,17 @@ impl ChatCompletions {
                 "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"], "additionalProperties": false}
             }}]
         });
-        match self.effort.as_str() {
-            "default" => {}
-            "off" => body["thinking"] = json!({"type": "disabled"}),
-            effort => {
-                body["thinking"] = json!({"type": "enabled"});
-                body["reasoning_effort"] = json!(effort);
+        if self.deepseek
+            && let Some(on) = self.thinking
+        {
+            body["thinking"] = json!({"type": if on { "enabled" } else { "disabled" }});
+        }
+        if self.thinking == Some(false) {
+            if !self.deepseek {
+                body["reasoning_effort"] = json!("none");
             }
+        } else if self.effort != "default" {
+            body["reasoning_effort"] = json!(self.effort);
         }
         body
     }
@@ -248,10 +280,17 @@ impl ChatCompletions {
             clock.check()?;
             result
         });
+        let result = result.map_err(|mut failure| {
+            if failure.reason == AUTH_FAILURE {
+                failure.reason = format!("{AUTH_FAILURE}; check {}", self.key_hint);
+            }
+            failure
+        });
         clock.finish(result, on_event)
     }
 }
 
+const AUTH_FAILURE: &str = "provider HTTP 401";
 const MAX_ATTEMPTS: usize = 5;
 const POLL: Duration = Duration::from_millis(20);
 type AttemptResult<T> = std::result::Result<T, Failure>;

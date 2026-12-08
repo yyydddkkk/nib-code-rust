@@ -748,7 +748,7 @@ impl Transport {
             // read. Bytes already accepted by the OS may still be in flight.
             upload.0.send_replace(Upload::Pause);
             return Err(match status {
-                401 => Failure::terminal("provider HTTP 401; check NIB_API_KEY"),
+                401 => Failure::terminal(super::AUTH_FAILURE),
                 // An HTTP forwarding proxy can echo its credentials in its
                 // own error body. Never expose untrusted proxy detail.
                 413 if forwarded => Failure::terminal("HTTP 413"),
