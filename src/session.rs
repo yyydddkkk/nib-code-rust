@@ -6,7 +6,10 @@ use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 use std::{
     collections::HashSet,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const MAX_STEPS: usize = 16;
@@ -35,6 +38,9 @@ pub enum SessionEvent<'a> {
 #[serde(deny_unknown_fields)]
 struct RunArgs {
     code: String,
+    // Removed per-Run effort scheduling remains inert for legacy callers.
+    #[serde(default, rename = "effort")]
+    _effort: Option<serde_json::Value>,
 }
 
 impl<P: Provider> Session<P> {
@@ -54,7 +60,7 @@ impl<P: Provider> Session<P> {
     pub fn turn(
         &mut self,
         prompt: String,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
         stats: &mut TurnStats,
         mut on_event: impl FnMut(SessionEvent<'_>),
     ) -> Result<String> {
@@ -70,7 +76,7 @@ impl<P: Provider> Session<P> {
 
     fn steps(
         &mut self,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
         stats: &mut TurnStats,
         committed: &mut usize,
         on_event: &mut impl FnMut(SessionEvent<'_>),
@@ -137,7 +143,7 @@ impl<P: Provider> Session<P> {
             if let Ok(args) = serde_json::from_str::<RunArgs>(&call.function.arguments) {
                 on_event(SessionEvent::RunStart(&args.code));
             }
-            let result = execute(call);
+            let result = execute(call, cancel.clone());
             on_event(SessionEvent::RunEnd(&result));
             let message = Message::Tool {
                 tool_call_id: call.id.clone(),
@@ -152,7 +158,7 @@ impl<P: Provider> Session<P> {
     }
 }
 
-fn execute(call: &ToolCall) -> sandbox::RunResult {
+fn execute(call: &ToolCall, cancel: Arc<AtomicBool>) -> sandbox::RunResult {
     let args = if call.kind == "function" && call.function.name == "run" {
         serde_json::from_str::<RunArgs>(&call.function.arguments)
             .map_err(|_| "invalid Run arguments")
@@ -160,7 +166,7 @@ fn execute(call: &ToolCall) -> sandbox::RunResult {
         Err("unknown tool")
     };
     match args {
-        Ok(args) => sandbox::run(&args.code),
+        Ok(args) => sandbox::run(&args.code, cancel).preview(),
         Err(error) => sandbox::RunResult {
             ok: false,
             logs: String::new(),
@@ -230,7 +236,7 @@ mod tests {
     ) -> Result<String> {
         session.turn(
             prompt.into(),
-            &AtomicBool::new(false),
+            &Arc::new(AtomicBool::new(false)),
             &mut TurnStats::default(),
             |event| {
                 if let SessionEvent::RunEnd(result) = event {

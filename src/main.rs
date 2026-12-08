@@ -34,11 +34,20 @@ fn entry() -> Result<()> {
             println!("nib-rust {}", env!("CARGO_PKG_VERSION"))
         }
         Some("--help" | "-h") if args.len() == 1 => println!(
-            "nib-rust\n\nUsage: nib [ask [--json] [--effort <level>] <prompt> | js <code> | --version]\n\nProvider: NIB_BASE_URL, NIB_MODEL, NIB_API_KEY"
+            "nib-rust\n\nUsage: nib [ask [--json] [--effort <level>] <prompt> | js [--record] <code> | --version]\n\nProvider: NIB_BASE_URL, NIB_MODEL, NIB_API_KEY"
         ),
         Some("js") if args.len() >= 2 => {
-            let result = sandbox::run(&args[1..].join(" "));
-            println!("{}", serde_json::to_string(&result)?);
+            let record_mode = args[1] == "--record" && args.len() >= 3;
+            let record = sandbox::run(
+                &args[if record_mode { 2 } else { 1 }..].join(" "),
+                cancellation()?,
+            );
+            let result = record.preview();
+            if record_mode {
+                println!("{}", serde_json::to_string(&record)?);
+            } else {
+                println!("{}", serde_json::to_string(&result)?);
+            }
             if !result.ok {
                 bail!("Run failed");
             }
