@@ -3,8 +3,8 @@
 Based on pinned tests/test_providers.py, test_codex.py and
 test_codex_websocket.py. All keys, opaque continuations and server IDs are
 synthetic; Run fixtures evaluate pure arithmetic only.
-Config/login discovery, persistence, child inheritance, images and TUI
-assertions are not covered by this gate (see provider-protocols-review.md).
+Includes durable multi-protocol resume with synthetic stored credentials.
+Real login/refresh, child inheritance, images and TUI remain outside this gate.
 """
 import base64
 import hashlib
@@ -341,6 +341,168 @@ class Protocols(unittest.TestCase):
         result = [m for m in history if m["role"]=="user"][-1]["content"][-1]
         self.assertEqual(result["tool_use_id"],"call_1")
         self.assertEqual(result["cache_control"],{"type":"ephemeral"})
+
+    def test_durable_resume_resolves_persisted_service_and_model(self):
+        for provider, custom in (("openai", True), ("anthropic", False), ("codex", True)):
+            with self.subTest(provider=provider):
+                mock, cwd, env = self.setup_mock(provider, "normal", custom, "sse", None)
+                home = Path(cwd)
+                env["CODEX_HOME"] = str(home / "codex-home")
+                original_model = env["NIB_MODEL"]
+                # Both initial and resumed requests resolve to the mock. The
+                # selected service's endpoint must NOT be inherited on resume.
+                (home / "config.toml").write_text(
+                    f'[{provider}]\nbase_url = "{env["NIB_BASE_URL"]}"\n')
+                if provider != "codex":
+                    (home / "auth.json").write_text(json.dumps({"keys": {provider: KEY}}))
+                    env.pop("OPENAI_API_KEY")
+                    env.pop("ANTHROPIC_API_KEY")
+
+                def ask(*args):
+                    result = subprocess.run([str(BIN), "ask", "--json", *args], env=env,
+                                            cwd=cwd, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    for secret in (KEY, "opaque-response", "opaque-signature", "opaque-redacted"):
+                        self.assertNotIn(secret, result.stdout + result.stderr)
+                    return [json.loads(line) for line in result.stdout.splitlines()]
+
+                first = ask("--effort", "high", "first")
+                self.assert_round_trip(first)
+                sid = first[0]["start"]["session_id"]
+                log = home / "sessions" / f"{sid}.jsonl"
+                before = log.read_bytes()
+                records = [json.loads(line) for line in before.splitlines()]
+                assistants = [m for r in records for m in r["messages"] if m["role"] == "assistant"]
+                self.assertEqual(len(assistants), 2)
+                for assistant in assistants:
+                    c = assistant["continuation"]
+                    self.assertEqual((c["provider"], c["model"], c["effort"]),
+                                     (provider, original_model, "high"))
+                    self.assertTrue(c["items"])
+                    self.assertTrue(c["includes_output"])
+                if provider == "anthropic":
+                    self.assertEqual(assistants[0]["continuation"]["items"][0]["signature"], "opaque-signature")
+                else:
+                    self.assertEqual(assistants[0]["continuation"]["items"][0]["encrypted_content"], "opaque-response")
+                    self.assertEqual(assistants[-1]["continuation"]["response_id"], "r2")
+
+                env.update(NIB_PROVIDER="chat_completions", NIB_MODEL="other",
+                           NIB_BASE_URL="http://127.0.0.1:1", NIB_CONTEXT_WINDOW="1")
+                second = ask("--resume", sid, "--effort", "low", "second")
+                self.assertEqual(second[0]["start"]["session_id"], sid)
+                self.assertEqual(second[-1]["end"]["steps"], 1)
+                self.assertTrue(log.read_bytes().startswith(before))
+                self.assertEqual(len(mock.posts), 3)
+                path, headers, body = mock.posts[-1]
+                self.assertEqual(body["model"], original_model)
+                headers = {k.lower(): v for k, v in headers.items()}
+                if provider == "anthropic":
+                    self.assertEqual(headers["x-api-key"], KEY)
+                    self.assertEqual(path, "/v1/messages")
+                    assistant = next(m for m in body["messages"] if m["role"] == "assistant")
+                    self.assertEqual(assistant["content"], assistants[0]["continuation"]["items"])
+                    self.assertEqual(body["messages"][1]["output_config"], {"effort": "high"})
+                    self.assertEqual(body["messages"][-1]["output_config"], {"effort": "low"})
+                else:
+                    self.assertEqual(headers["authorization"], f"Bearer {KEY}")
+                    self.assertEqual(path, "/codex/responses" if provider == "codex" else "/responses")
+                    self.assertEqual(headers.get("chatgpt-account-id"), ACCOUNT if provider == "codex" else None)
+                    history = body["input"]
+                    self.assertEqual([m["encrypted_content"] for m in history if m.get("type") == "reasoning"],
+                                     ["opaque-response", "opaque-response"])
+                    self.assertEqual([m["phase"] for m in history if m.get("role") == "assistant"],
+                                     ["commentary", "final_answer"])
+                    self.assertEqual(history[-1], {"role":"user","content":"second"})
+                    self.assertEqual(next(m for m in history if m.get("type") == "custom_tool_call_output")["call_id"],
+                                     "call_1")
+                def select_model(model):
+                    rows = [json.loads(line) for line in log.read_bytes().splitlines()]
+                    length = rows[-1]["from"] + len(rows[-1]["messages"])
+                    with log.open("a") as fp:
+                        fp.write(json.dumps({"from": length, "model": model, "messages": []}) + "\n")
+
+                changed_model = "claude-haiku-5-5" if provider == "anthropic" else "gpt-6.2-astra"
+                select_model(changed_model)
+                ask("--resume", sid, "different model")
+                body = mock.posts[-1][2]
+                self.assertEqual(body["model"], changed_model)
+                if provider == "anthropic":
+                    assistant_blocks = [b for m in body["messages"] if m["role"] == "assistant" for b in m["content"]]
+                    self.assertEqual([b["type"] for b in assistant_blocks], ["tool_use", "text", "text"])
+                    self.assertEqual(assistant_blocks[0]["id"], "call_1")
+                else:
+                    history = body["input"]
+                    self.assertFalse(any(m.get("type") == "reasoning" for m in history))
+                    self.assertTrue(any(m.get("content") == "working" for m in history))
+                    call = next(m for m in history if m.get("type") == "custom_tool_call")
+                    result = next(m for m in history if m.get("type") == "custom_tool_call_output")
+                    self.assertEqual((call["call_id"], call["input"]), ("call_1", CODE))
+                    self.assertEqual(result["call_id"], "call_1")
+                    self.assertIn("42", result["output"])
+
+                select_model(original_model)
+                ask("--resume", sid, "original model again")
+                body = mock.posts[-1][2]
+                self.assertEqual(body["model"], original_model)
+                if provider == "anthropic":
+                    assistant = next(m for m in body["messages"] if m["role"] == "assistant")
+                    self.assertEqual(assistant["content"], assistants[0]["continuation"]["items"])
+                else:
+                    self.assertEqual(len([m for m in body["input"] if m.get("type") == "reasoning"]), 3)
+                self.assertFalse(mock.errors)
+                # Missing credentials for the persisted service must fail
+                # before any request; do not silently use the startup key.
+                (home / "auth.json").unlink()
+                before_requests = len(mock.posts)
+                result = subprocess.run([str(BIN),"ask","--json","--resume",sid,"signed out"],
+                                        env=env,cwd=cwd,capture_output=True,text=True,timeout=20)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("login", result.stdout + result.stderr)
+                self.assertNotIn(KEY, result.stdout + result.stderr)
+                self.assertEqual(len(mock.posts), before_requests)
+
+    def test_legacy_opaque_reasoning_and_unknown_model(self):
+        for provider in ("codex", "openai", "anthropic"):
+            with self.subTest(provider=provider):
+                mock, cwd, env = self.setup_mock(provider, "normal", False, "sse", None)
+                home = Path(cwd)
+                env["CODEX_HOME"] = str(home / "codex-home")
+                model = env["NIB_MODEL"]
+                opaque = "synthetic-" + "x" * 100001
+                if provider == "anthropic":
+                    item = {"type":"thinking","thinking":"thought","signature":opaque,"opaque":{"tag":["preserve",17]}}
+                else:
+                    item = {"type":"reasoning","encrypted_content":opaque,"summary":[]}
+                directory = home / "sessions"
+                directory.mkdir()
+                sid = "c" * 32
+                log = directory / f"{sid}.jsonl"
+                # A legacy reasoning-only record must not swallow portable
+                # text/calls. A record missing the origin model is not replayable.
+                def assistant(text, reasoning):
+                    return {"role":"assistant","content":text,"reasoning":reasoning}
+                reasoning = {"provider":provider,"data":json.dumps([item])}
+                rows = [
+                    {"provider":provider,"model":model,"cwd":cwd,"messages":[{"role":"system","content":"base"}]},
+                    {"from":1,"model":model,"effort":"high","messages":[
+                        {"role":"user","content":"one"}, assistant("known", reasoning)]},
+                    {"from":3,"messages":[{"role":"user","content":"two"}, assistant("unknown", reasoning)]},
+                ]
+                log.write_text("".join(json.dumps(row)+"\n" for row in rows))
+                result = subprocess.run([str(BIN),"ask","--json","--resume",sid,"third"], env=env,
+                                        cwd=cwd, capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(opaque, result.stdout + result.stderr)
+                body = mock.posts[0][2]
+                if provider == "anthropic":
+                    assistants = [m["content"] for m in body["messages"] if m["role"] == "assistant"]
+                    self.assertEqual(assistants, [[item, {"type":"text","text":"known"}],
+                                                  [{"type":"text","text":"unknown"}]])
+                else:
+                    history = body["input"]
+                    self.assertEqual([m for m in history if m.get("type") == "reasoning"], [item])
+                    self.assertEqual([m["content"] for m in history if m.get("role") == "assistant"],
+                                     ["known","unknown"])
 
     def test_gpt_62_minimum_reasoning(self):
         for model in ("gpt-6.2-sol","gpt-6.2-astra"):

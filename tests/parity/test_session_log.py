@@ -124,6 +124,32 @@ class SessionLogTest(unittest.TestCase):
         self.assertNotIn("run_ok", request["messages"][3])
         self.assertEqual(self.records(path)[0], rows[0])
 
+    def test_chat_reasoning_provenance_survives_resume_and_model_change(self):
+        reply = answer("first")
+        reply["choices"][0]["message"]["reasoning_content"] = "synthetic-chat-reason"
+        self.replies.append(reply)
+        path = self.path(self.ask("one"))
+        recorded = self.records(path)[1]["messages"][-1]
+        self.assertEqual(recorded["reasoning"]["data"], "synthetic-chat-reason")
+        self.assertEqual(recorded["continuation"]["provider"], "chat_completions")
+        self.assertEqual(recorded["continuation"]["model"], "mock")
+        self.replies.append(answer("second"))
+        self.ask("--resume", path.stem, "two")
+        self.assertEqual(self.requests[-1][2]["messages"][2]["reasoning_content"], "synthetic-chat-reason")
+
+        # A reference-style later Step changes the active model. The old
+        # reasoning must not be relabeled or sent to that other model.
+        history_len = len(self.requests[-1][2]["messages"]) + 1
+        with path.open("a") as fp:
+            fp.write(json.dumps({"from":history_len, "model":"other",
+                "messages":[{"role":"assistant","content":"changed"}]})+"\n")
+        self.replies.append(answer("third"))
+        events = self.ask("--resume", path.stem, "three")
+        request = self.requests[-1][2]
+        self.assertEqual(request["model"], "other")
+        self.assertEqual(request["messages"][2], {"role":"assistant","content":"first"})
+        self.assertNotIn("synthetic-chat-reason", json.dumps(events))
+
     def test_stats_read_actual_records(self):
         reply = run_call("throw new Error('synthetic')")
         reply["usage"] = {"prompt_tokens":100,"completion_tokens":5}
