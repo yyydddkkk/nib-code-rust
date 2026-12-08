@@ -273,7 +273,16 @@ fn unsafe_entries_fail_closed_and_cleanup_is_explicit() {
     let locked = File::open(&log).unwrap();
     locked.lock().unwrap();
     assert!(clear_session(temp.path(), id).is_err());
+    // A cloned descriptor retains the same open file description. Release
+    // the lock explicitly instead of relying on the final descriptor close.
+    let retained = locked.try_clone().unwrap();
+    drop(ScopedLock(&locked));
     drop(locked);
+    let independent = File::open(&log).unwrap();
+    independent.try_lock().unwrap();
+    independent.unlock().unwrap();
+    drop(independent);
+    drop(retained);
     assert!(clear_session(temp.path(), "../outside").is_err());
     let other_log = temp.path().join("other.jsonl");
     fs::rename(&log, &other_log).unwrap();

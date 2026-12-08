@@ -299,6 +299,18 @@ fn read_entry(dir: &File, name: &std::ffi::OsStr) -> Result<Vec<u8>> {
     read_file(file)
 }
 
+// Explicitly release scoped locks, even if another descriptor temporarily
+// retains the open file description (for example during process creation).
+#[cfg(unix)]
+struct ScopedLock<'a>(&'a File);
+
+#[cfg(unix)]
+impl Drop for ScopedLock<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[cfg(unix)]
 pub fn store(dir: &Path, name: &str, data: &[u8]) -> Result<Image> {
     use nix::errno::Errno;
@@ -310,6 +322,7 @@ pub fn store(dir: &Path, name: &str, data: &[u8]) -> Result<Image> {
     // Serialize accounting and creation across cooperating processes. The
     // directory itself is the lock, so no marker consumes quota or can be replaced.
     directory.lock()?;
+    let _directory_lock = ScopedLock(&directory);
     let entry = std::ffi::OsStr::new(&filename);
     match read_entry(&directory, entry) {
         Ok(existing) => ensure!(existing == data, "stored image is invalid"),
@@ -394,6 +407,7 @@ pub fn clear_session(sessions: &Path, id: &str) -> Result<usize> {
     );
     log.try_lock()
         .with_context(|| format!("Session {id} is locked"))?;
+    let _log_lock = ScopedLock(&log);
     let directory: File = match openat(
         &parent,
         format!("{id}.images").as_str(),
@@ -405,6 +419,7 @@ pub fn clear_session(sessions: &Path, id: &str) -> Result<usize> {
         Err(error) => return Err(error.into()),
     };
     directory.lock()?;
+    let _directory_lock = ScopedLock(&directory);
     let entries = entries(&directory)?;
     // Preflight before deleting anything. Unknown files and unsafe entries
     // require manual inspection, not recursive or best-effort removal.
