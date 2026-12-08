@@ -1,5 +1,5 @@
 //! Protocol-specific serialization of portable history.
-use super::{ChatCompletions, Message, Protocol};
+use super::{ChatCompletions, Message, Protocol, RequestMode};
 use anyhow::{Result, ensure};
 use nib::image::{Image, MAX_PER_RUN, Part, Wire};
 use serde_json::{Value, json};
@@ -34,10 +34,15 @@ impl ImageBudget {
     }
 }
 
-pub(super) fn body(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<Value> {
+pub(super) fn body(
+    p: &ChatCompletions,
+    messages: &[Message],
+    tool: &Value,
+    mode: RequestMode,
+) -> Result<Value> {
     match p.wire.protocol {
-        Protocol::Responses => responses(p, messages, tool),
-        Protocol::AnthropicMessages => anthropic(p, messages, tool),
+        Protocol::Responses => responses(p, messages, tool, mode),
+        Protocol::AnthropicMessages => anthropic(p, messages, tool, mode),
         Protocol::ChatCompletions => unreachable!(),
     }
 }
@@ -67,7 +72,13 @@ fn developer_system(p: &ChatCompletions) -> bool {
     major > 6 || major == 6 && minor >= 2
 }
 
-fn responses(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<Value> {
+fn responses(
+    p: &ChatCompletions,
+    messages: &[Message],
+    tool: &Value,
+    mode: RequestMode,
+) -> Result<Value> {
+    let summary_tokens = mode.summary_tokens();
     let mut input = Vec::new();
     let mut budget = ImageBudget::new(messages, p.wire.vision);
     let developer = developer_system(p);
@@ -82,10 +93,18 @@ fn responses(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<
                 }
             }
             Message::User { content, images } => {
+                // Responses (including Codex) uses a length instruction rather
+                // than max_output_tokens, which is not accepted by all services.
+                let content = match summary_tokens {
+                    Some(n) if i + 1 == messages.len() => {
+                        format!("{content}\nKeep the summary within {n} tokens.")
+                    }
+                    _ => content.clone(),
+                };
                 let content = if images.is_empty() {
                     json!(content)
                 } else {
-                    json!(budget.parts(content, images, Wire::Responses))
+                    json!(budget.parts(&content, images, Wire::Responses))
                 };
                 input.push(json!({"role":"user","content":content}));
             }
@@ -141,11 +160,19 @@ fn responses(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<
         json!({"type":"function","name":tool["name"],"description":tool["description"],"parameters":tool["parameters"],"strict":false})
     };
     let mut body = json!({"model":p.model,"store":false,"stream":true,"instructions":instructions,
-        "input":input,"include":["reasoning.encrypted_content"],"tools":[tool]});
+        "input":input,"include":["reasoning.encrypted_content"]});
+    if summary_tokens.is_none() {
+        body["tools"] = json!([tool]);
+    }
     if !p.wire.cache_key.is_empty() {
         body["prompt_cache_key"] = json!(p.wire.cache_key);
     }
-    let effort = match p.effort.as_str() {
+    let requested_effort = if summary_tokens.is_some() {
+        "off"
+    } else {
+        p.effort.as_str()
+    };
+    let effort = match requested_effort {
         "default" => None,
         "off" | "none" | "minimal" if p.wire.provider == "xai" => None,
         "off"
@@ -180,7 +207,13 @@ fn family(model: &str, name: &str) -> bool {
         })
 }
 
-fn anthropic(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<Value> {
+fn anthropic(
+    p: &ChatCompletions,
+    messages: &[Message],
+    tool: &Value,
+    mode: RequestMode,
+) -> Result<Value> {
+    let summary_tokens = mode.summary_tokens();
     let is = |names: &[&str]| names.iter().any(|n| family(&p.model, n));
     let managed_family = is(&[
         "claude-opus-5",
@@ -207,7 +240,12 @@ fn anthropic(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<
         "claude-mythos-5",
         "claude-mythos-5-1",
     ]);
-    let effort = match p.effort.as_str() {
+    let requested_effort = if summary_tokens.is_some() {
+        "off"
+    } else {
+        p.effort.as_str()
+    };
+    let effort = match requested_effort {
         "default" => None,
         "off" | "none" => Some(if cannot_disable { "low" } else { "off" }),
         "minimal" if adaptive => Some("low"),
@@ -299,8 +337,11 @@ fn anthropic(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<
             _ => 16384,
         }
     };
-    let mut body = json!({"model":p.model,"max_tokens":p.wire.max_output.unwrap_or(128000).max(budget + 1024).min(128000),
-        "stream":true,"system":system,"messages":history,"tools":[{"name":tool["name"],"description":tool["description"],"input_schema":tool["parameters"],"cache_control":ephemeral}]});
+    let mut body = json!({"model":p.model,"max_tokens":summary_tokens.or(p.wire.max_output).unwrap_or(128000).max(budget + 1024).min(128000),
+        "stream":true,"system":system,"messages":history});
+    if summary_tokens.is_none() {
+        body["tools"] = json!([{"name":tool["name"],"description":tool["description"],"input_schema":tool["parameters"],"cache_control":ephemeral}]);
+    }
     if let Some(level) = effort {
         if level == "off" {
             body["thinking"] = json!({"type":"disabled"});
