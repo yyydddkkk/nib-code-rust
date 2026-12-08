@@ -1,0 +1,786 @@
+//! Configuration resolution without provider transport or process-global state.
+pub mod catalog;
+mod persist;
+#[cfg(test)]
+mod tests;
+use crate::auth::{Credential, Lookup, Store};
+use anyhow::{Context, Result, bail, ensure};
+pub use catalog::Protocol;
+pub use persist::{add_endpoint, save_effort, save_model};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+pub type Env = BTreeMap<String, String>;
+const FILE_CAP: u64 = 1024 * 1024;
+
+pub fn home(env: &Env) -> Result<PathBuf> {
+    if let Some(path) = env.get("NIB_HOME") {
+        return Ok(path.into());
+    }
+    Ok(user_home(env)?.join(".nib"))
+}
+fn user_home(env: &Env) -> Result<PathBuf> {
+    let value = if cfg!(windows) {
+        env.get("USERPROFILE").or_else(|| env.get("HOME"))
+    } else {
+        env.get("HOME")
+    };
+    Ok(value.context("Missing home")?.into())
+}
+pub fn codex_home(env: &Env) -> Result<PathBuf> {
+    if let Some(path) = env.get("CODEX_HOME") {
+        return Ok(path.into());
+    }
+    Ok(user_home(env)?.join(".codex"))
+}
+pub fn record_tools(env: &Env) -> bool {
+    env.get("NIB_RECORD").is_some_and(|v| v != "off")
+}
+
+pub(crate) fn read_optional(path: &Path) -> Result<Option<String>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut data = Vec::new();
+    file.take(FILE_CAP + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= FILE_CAP, "File exceeds 1 MiB");
+    Ok(Some(
+        String::from_utf8(data).map_err(|_| anyhow::anyhow!("Invalid UTF-8 file"))?,
+    ))
+}
+pub(crate) fn atomic_write(path: &Path, data: &[u8], secret: bool) -> Result<()> {
+    ensure!(data.len() as u64 <= FILE_CAP, "File exceeds 1 MiB");
+    // Preserve a configuration symlink: replace its resolved target, not the link.
+    // A dangling link is an error, rather than silently changing its meaning.
+    let target = if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        fs::canonicalize(path)?
+    } else {
+        path.to_owned()
+    };
+    let path = target.as_path();
+    let dir = path.parent().context("Missing parent directory")?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if secret {
+            0o600
+        } else {
+            fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o600)
+        };
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = secret;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Default,
+    Off,
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+impl Effort {
+    pub fn parse(value: &str) -> Result<Self> {
+        serde_json::from_value(serde_json::Value::String(value.into())).map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid effort; expected default|off|none|minimal|low|medium|high|xhigh|max"
+            )
+        })
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Off => "off",
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Reasoning {
+    pub thinking: Option<bool>,
+    pub effort: Option<Effort>,
+}
+impl Reasoning {
+    pub fn set(&mut self, effort: Effort) {
+        *self = match effort {
+            Effort::Default => Self::default(),
+            Effort::Off => Self {
+                thinking: Some(false),
+                effort: None,
+            },
+            other => Self {
+                thinking: Some(true),
+                effort: Some(other),
+            },
+        };
+    }
+    pub fn chat_effort(&self) -> &'static str {
+        if self.thinking == Some(false) {
+            "off"
+        } else {
+            self.effort.unwrap_or(Effort::Default).as_str()
+        }
+    }
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub llm_concurrency: u64,
+    pub llm_calls_per_run: u64,
+    pub llm_input_kib: u64,
+    pub agent_concurrency: u64,
+    pub max_steps: Option<u64>,
+    pub stream_idle_timeout_s: u64,
+    pub stream_content_timeout_s: u64,
+    pub request_timeout_s: u64,
+    pub run_background_after_ms: u64,
+    pub run_output_bytes: u64,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            llm_concurrency: 4,
+            llm_calls_per_run: 100,
+            llm_input_kib: 256,
+            agent_concurrency: 4,
+            max_steps: None,
+            stream_idle_timeout_s: 300,
+            stream_content_timeout_s: 120,
+            request_timeout_s: 300,
+            run_background_after_ms: 10000,
+            run_output_bytes: 32768,
+        }
+    }
+}
+impl Limits {
+    fn validate(&self) -> Result<()> {
+        for (name, value, min, max) in [
+            ("llm_concurrency", self.llm_concurrency, 1, 64),
+            ("llm_calls_per_run", self.llm_calls_per_run, 1, 10000),
+            ("llm_input_kib", self.llm_input_kib, 1, 65536),
+            ("agent_concurrency", self.agent_concurrency, 1, 64),
+            ("max_steps", self.max_steps.unwrap_or(1), 1, 100000),
+            ("stream_idle_timeout_s", self.stream_idle_timeout_s, 1, 3600),
+            (
+                "stream_content_timeout_s",
+                self.stream_content_timeout_s,
+                1,
+                3600,
+            ),
+            ("request_timeout_s", self.request_timeout_s, 1, 3600),
+            (
+                "run_background_after_ms",
+                self.run_background_after_ms,
+                1,
+                3600000,
+            ),
+            ("run_output_bytes", self.run_output_bytes, 16384, 16777216),
+        ] {
+            ensure!(
+                (min..=max).contains(&value),
+                "{name} must be between {min} and {max}"
+            );
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexTransport {
+    #[default]
+    Websocket,
+    Sse,
+}
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunTool {
+    #[default]
+    Custom,
+    Function,
+}
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Summary {
+    #[default]
+    Off,
+    Auto,
+}
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub context_window: Option<u64>,
+    pub protocol: Option<Protocol>,
+    pub api_key_env: Option<String>,
+    pub vision: Option<bool>,
+    pub max_output: Option<u32>,
+    pub transport: Option<CodexTransport>,
+    pub run_tool: Option<RunTool>,
+    pub reasoning_summary: Option<Summary>,
+    pub fast: Option<bool>,
+}
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hooks {
+    pub after_edit: Vec<String>,
+    pub turn_end: Vec<String>,
+}
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    #[default]
+    Off,
+    Workspace,
+}
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sandbox {
+    pub mode: SandboxMode,
+    pub writable: Vec<String>,
+}
+#[derive(Clone, Default)]
+pub struct FileConfig {
+    pub provider: Option<String>,
+    pub effort: Option<Effort>,
+    pub simple: bool,
+    pub open: Option<String>,
+    pub limits: Limits,
+    pub providers: Vec<(String, Settings)>,
+    pub skills: BTreeMap<String, bool>,
+    pub plugins: BTreeMap<String, bool>,
+    pub hooks: Hooks,
+    pub sandbox: Sandbox,
+    // The extensions slice owns MCP semantic validation.
+    pub mcp: Option<toml::Value>,
+}
+fn decode<T: serde::de::DeserializeOwned>(value: toml::Value, label: &str) -> Result<T> {
+    value
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid {label} configuration"))
+}
+pub fn endpoint_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
+        "Use letters, digits, _ and - only"
+    );
+    ensure!(
+        id != "custom" && catalog::definition(id).is_none(),
+        "Name is taken by a built-in service"
+    );
+    Ok(())
+}
+fn env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, c)| c.is_ascii_alphabetic() || c == b'_' || (i > 0 && c.is_ascii_digit()))
+}
+fn settings(value: toml::Value, id: &str, custom: bool) -> Result<Settings> {
+    let table = value.as_table().context("Expected provider table")?;
+    let mut allowed = vec!["model", "base_url", "context_window"];
+    if custom {
+        allowed.extend(["protocol", "api_key_env", "vision", "max_output"]);
+    }
+    if id == "codex" {
+        allowed.extend(["transport", "run_tool", "reasoning_summary", "fast"]);
+    }
+    ensure!(
+        table.keys().all(|key| allowed.contains(&key.as_str())),
+        "Unknown provider key (secrets are not allowed)"
+    );
+    let s: Settings = decode(value, "provider")?;
+    ensure!(
+        s.context_window != Some(0) && s.max_output != Some(0),
+        "Context window and max_output must be positive"
+    );
+    if custom {
+        ensure!(
+            s.protocol.is_some()
+                && s.base_url.as_ref().is_some_and(|s| !s.is_empty())
+                && s.model.as_ref().is_some_and(|s| !s.is_empty())
+                && s.context_window.is_some(),
+            "Custom provider requires protocol, base_url, model and context_window"
+        );
+        ensure!(
+            s.api_key_env.as_deref().is_none_or(env_name),
+            "Invalid api_key_env name"
+        );
+    }
+    Ok(s)
+}
+impl FileConfig {
+    pub fn parse(text: &str) -> Result<Self> {
+        ensure!(text.len() as u64 <= FILE_CAP, "Configuration exceeds 1 MiB");
+        // TOML errors can contain the input line; never propagate it to diagnostics.
+        let table: toml::Table = toml::from_str(text).map_err(|err| {
+            let line = err
+                .span()
+                .map(|span| {
+                    text.as_bytes()
+                        .iter()
+                        .take(span.start)
+                        .filter(|&&byte| byte == b'\n')
+                        .count()
+                        + 1
+                })
+                .unwrap_or(1);
+            anyhow::anyhow!("Invalid TOML configuration at line {line}")
+        })?;
+        let mut out = Self::default();
+        for (key, value) in table {
+            match key.as_str() {
+                "provider" => out.provider = Some(decode(value, "provider")?),
+                "effort" => out.effort = Some(Effort::parse(&decode::<String>(value, "effort")?)?),
+                "ui" => {
+                    out.simple = match value.as_str() {
+                        Some("simple") => true,
+                        Some("normal" | "pages") => false,
+                        _ => bail!("ui must be normal or simple"),
+                    }
+                }
+                "open" => {
+                    let cmd: String = decode(value, "open")?;
+                    ensure!(!cmd.trim().is_empty(), "open must not be empty");
+                    out.open = Some(cmd);
+                }
+                "limits" => out.limits = decode(value, "limits")?,
+                "skills" => out.skills = decode(value, "skills")?,
+                "plugins" => out.plugins = decode(value, "plugins")?,
+                "hooks" => out.hooks = decode(value, "hooks")?,
+                "sandbox" => out.sandbox = decode(value, "sandbox")?,
+                "mcp" => {
+                    ensure!(value.is_table(), "Invalid MCP configuration");
+                    out.mcp = Some(value);
+                }
+                "providers" => {
+                    for (id, value) in value.as_table().context("Expected providers table")? {
+                        endpoint_id(id)?;
+                        out.providers
+                            .push((id.clone(), settings(value.clone(), id, true)?));
+                    }
+                }
+                id if catalog::definition(id).is_some() => out
+                    .providers
+                    .push((key.clone(), settings(value, id, false)?)),
+                _ => bail!("Unknown configuration key or section (secrets are not allowed)"),
+            }
+        }
+        out.limits.validate()?;
+        if let Some(id) = &out.provider {
+            ensure!(
+                catalog::definition(id).is_some() || out.settings(id).is_some(),
+                "Unknown configured provider"
+            );
+        }
+        ensure!(
+            out.sandbox
+                .writable
+                .iter()
+                .all(|p| Path::new(p).is_absolute() || p == "~" || p.starts_with("~/")),
+            "Writable paths must be absolute or start with ~/"
+        );
+        Ok(out)
+    }
+    pub fn load(home: &Path) -> Result<Self> {
+        let path = home.join("config.toml");
+        let text = read_optional(&path)
+            .with_context(|| format!("Cannot read {}", path.display()))?
+            .unwrap_or_default();
+        Self::parse(&text).with_context(|| format!("Invalid configuration in {}", path.display()))
+    }
+    pub fn settings(&self, id: &str) -> Option<&Settings> {
+        self.providers
+            .iter()
+            .find(|(name, _)| name == id)
+            .map(|(_, s)| s)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Resolved {
+    pub provider: String,
+    pub protocol: Protocol,
+    pub model: String,
+    pub base_url: String,
+    pub context_window: u64,
+    pub vision: bool,
+    pub max_output: Option<u32>,
+    pub custom_run: bool,
+    pub can_disable_reasoning: bool,
+    pub small_model: Option<&'static str>,
+    pub reasoning: Reasoning,
+    pub limits: Limits,
+    pub codex_transport: CodexTransport,
+    pub codex_fast: bool,
+    pub codex_run_tool: RunTool,
+    pub reasoning_summary: Summary,
+    pub simple: bool,
+    pub open: Option<String>,
+    pub hooks: Hooks,
+    pub sandbox: Sandbox,
+    pub enabled_skills: Vec<String>,
+    pub enabled_plugins: Vec<String>,
+    pub api_key_env: Option<String>,
+    pub record_tools: bool,
+    #[serde(skip_serializing)]
+    pub credential: Credential,
+}
+impl Resolved {
+    /// Safe 401 guidance; never contains a credential value.
+    pub fn key_hint(&self) -> &str {
+        if self.credential.source == crate::auth::Source::Stored {
+            "the key stored by nib (run nib login)"
+        } else {
+            self.api_key_env.as_deref().unwrap_or("API key")
+        }
+    }
+
+    pub fn same_service(&self, other: &Self) -> bool {
+        self.provider == other.provider
+    }
+
+    pub fn same_model(&self, other: &Self) -> bool {
+        self.same_service(other) && self.model == other.model
+    }
+
+    pub fn codex_service_tier(&self) -> Option<&'static str> {
+        (self.provider == "codex"
+            && self.codex_fast
+            && (self.model == "gpt-5.5"
+                || catalog::definition("codex")
+                    .is_some_and(|d| d.models.iter().any(|m| m.id == self.model))))
+        .then_some("priority")
+    }
+}
+fn override_enum<T: serde::de::DeserializeOwned>(env: &Env, name: &str, fallback: T) -> Result<T> {
+    match env.get(name) {
+        Some(s) => serde_json::from_value(serde_json::Value::String(s.clone()))
+            .map_err(|_| anyhow::anyhow!("Invalid {name}")),
+        None => Ok(fallback),
+    }
+}
+fn positive_env(env: &Env, name: &str, fallback: u64) -> Result<u64> {
+    let Some(s) = env.get(name) else {
+        return Ok(fallback);
+    };
+    let n = s
+        .parse::<u64>()
+        .map_err(|_| anyhow::anyhow!("{name}: expected a positive integer"))?;
+    ensure!(n > 0, "{name}: must be greater than zero");
+    Ok(n)
+}
+fn enabled(map: &BTreeMap<String, bool>) -> Vec<String> {
+    map.iter()
+        .filter(|(_, v)| **v)
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+impl FileConfig {
+    pub fn resolve(
+        &self,
+        env: &Env,
+        lookup: &Lookup<'_>,
+        cli_effort: Option<Effort>,
+    ) -> Result<Resolved> {
+        let id = env
+            .get("NIB_PROVIDER")
+            .or(self.provider.as_ref())
+            .map(String::as_str)
+            .unwrap_or("codex");
+        let def = catalog::definition(id);
+        let empty = Settings::default();
+        let s = self.settings(id).unwrap_or(&empty);
+        ensure!(
+            def.is_some() || s.protocol.is_some(),
+            "NIB_PROVIDER: unknown provider"
+        );
+        let protocol = def.map(|d| d.protocol).or(s.protocol).unwrap();
+        let model = env
+            .get("NIB_MODEL")
+            .cloned()
+            .or_else(|| s.model.clone())
+            .or_else(|| def.map(|d| d.default_model.into()))
+            .unwrap();
+        let base_url = env
+            .get("NIB_BASE_URL")
+            .cloned()
+            .or_else(|| s.base_url.clone())
+            .or_else(|| def.map(|d| d.base_url.into()))
+            .unwrap();
+        ensure!(
+            !model.trim().is_empty() && !base_url.trim().is_empty(),
+            "Provider model and base_url must not be empty"
+        );
+        let uri =
+            url::Url::parse(&base_url).map_err(|_| anyhow::anyhow!("Invalid provider base URL"))?;
+        ensure!(
+            matches!(uri.scheme(), "http" | "https")
+                && uri.host().is_some()
+                && uri.username().is_empty()
+                && uri.password().is_none()
+                && uri.fragment().is_none()
+                && uri.query().is_none(),
+            "Provider base URL must use HTTP(S) without credentials, query or fragment"
+        );
+        let info = def.and_then(|d| d.models.iter().find(|m| m.id == model));
+        let window = s
+            .context_window
+            .or(info.map(|m| m.context_window))
+            .or((id == "chat_completions").then_some(1000000))
+            .unwrap_or(0);
+        let context_window = positive_env(env, "NIB_CONTEXT_WINDOW", window)?;
+        ensure!(
+            context_window > 0,
+            "Unknown model context window; set context_window or NIB_CONTEXT_WINDOW"
+        );
+        let mut reasoning = Reasoning::default();
+        if !env.contains_key("NIB_THINKING")
+            && !env.contains_key("NIB_REASONING_EFFORT")
+            && let Some(e) = self.effort
+        {
+            reasoning.set(e);
+        }
+        if let Some(t) = env.get("NIB_THINKING") {
+            reasoning.thinking = Some(match t.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => bail!("NIB_THINKING: expected on or off"),
+            });
+        }
+        if let Some(e) = env.get("NIB_REASONING_EFFORT") {
+            match Effort::parse(e)? {
+                Effort::Default => {}
+                Effort::Off => reasoning.thinking = Some(false),
+                other => reasoning.effort = Some(other),
+            }
+        }
+        if let Some(e) = cli_effort {
+            reasoning.set(e);
+        }
+        let mut limits = self.limits.clone();
+        limits.run_output_bytes =
+            positive_env(env, "NIB_RUN_OUTPUT_BYTES", limits.run_output_bytes)?;
+        limits.stream_idle_timeout_s = positive_env(
+            env,
+            "NIB_STREAM_IDLE_TIMEOUT_S",
+            limits.stream_idle_timeout_s,
+        )?;
+        limits.stream_content_timeout_s = positive_env(
+            env,
+            "NIB_STREAM_CONTENT_TIMEOUT_S",
+            limits.stream_content_timeout_s,
+        )?;
+        limits.request_timeout_s =
+            positive_env(env, "NIB_REQUEST_TIMEOUT_S", limits.request_timeout_s)?;
+        limits.validate()?;
+        let codex = self.settings("codex").unwrap_or(&empty);
+        let codex_run_tool = override_enum(
+            env,
+            "NIB_CODEX_RUN_TOOL",
+            codex.run_tool.unwrap_or_default(),
+        )?;
+        let mut sandbox = self.sandbox.clone();
+        sandbox.mode = override_enum(env, "NIB_SANDBOX", sandbox.mode)?;
+        for root in &mut sandbox.writable {
+            if root == "~" || root.starts_with("~/") {
+                *root = user_home(env)?
+                    .join(root.trim_start_matches('~').trim_start_matches('/'))
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
+        let credential = lookup.select(id, s.api_key_env.as_deref());
+        let api_key_env = match &credential.source {
+            crate::auth::Source::Environment(name) => Some(name.clone()),
+            _ => def
+                .and_then(|d| d.api_key_env.first().map(|s| s.to_string()))
+                .or_else(|| s.api_key_env.clone()),
+        };
+        Ok(Resolved {
+            provider: id.into(),
+            model,
+            base_url,
+            protocol,
+            context_window,
+            vision: s
+                .vision
+                .or(def.map(|d| d.vision))
+                .unwrap_or(protocol != Protocol::ChatCompletions),
+            max_output: if protocol == Protocol::Responses {
+                None
+            } else {
+                s.max_output
+            },
+            custom_run: if id == "codex" {
+                matches!(codex_run_tool, RunTool::Custom)
+            } else {
+                def.is_some_and(|d| d.custom_run)
+            },
+            can_disable_reasoning: info.is_none_or(|m| m.can_disable_reasoning),
+            small_model: def.and_then(|d| d.small_model),
+            reasoning,
+            limits,
+            codex_run_tool,
+            codex_transport: override_enum(
+                env,
+                "NIB_CODEX_TRANSPORT",
+                codex.transport.unwrap_or_default(),
+            )?,
+            codex_fast: id == "codex" && codex.fast.unwrap_or(false),
+            reasoning_summary: override_enum(
+                env,
+                "NIB_REASONING_SUMMARY",
+                codex.reasoning_summary.unwrap_or_default(),
+            )?,
+            simple: self.simple,
+            open: self.open.clone(),
+            hooks: self.hooks.clone(),
+            sandbox,
+            enabled_skills: enabled(&self.skills),
+            enabled_plugins: enabled(&self.plugins),
+            credential,
+            api_key_env,
+            record_tools: record_tools(env),
+        })
+    }
+    pub fn startup(
+        &self,
+        env: &Env,
+        lookup: &Lookup<'_>,
+        cli_effort: Option<Effort>,
+    ) -> Result<Resolved> {
+        let resolved = self.resolve(env, lookup, cli_effort)?;
+        if env.contains_key("NIB_PROVIDER") || resolved.credential.source.available() {
+            return Ok(resolved);
+        }
+        let mut selected = env.clone();
+        for key in ["NIB_MODEL", "NIB_BASE_URL", "NIB_CONTEXT_WINDOW"] {
+            selected.remove(key);
+        }
+        for id in catalog::STARTUP_ORDER.iter().copied().chain(
+            self.providers
+                .iter()
+                .filter(|(id, _)| catalog::definition(id).is_none())
+                .map(|(id, _)| id.as_str()),
+        ) {
+            selected.insert("NIB_PROVIDER".into(), id.into());
+            if let Ok(candidate) = self.resolve(&selected, lookup, cli_effort)
+                && candidate.credential.source.available()
+            {
+                return Ok(candidate);
+            }
+        }
+        Ok(resolved)
+    }
+    pub fn resume(
+        &self,
+        env: &Env,
+        lookup: &Lookup<'_>,
+        current: &Resolved,
+        provider: &str,
+        model: Option<&str>,
+        effort: Option<Effort>,
+    ) -> Result<Resolved> {
+        let mut selected = env.clone();
+        if env
+            .get("NIB_PROVIDER")
+            .map(String::as_str)
+            .unwrap_or(&current.provider)
+            != provider
+        {
+            selected.remove("NIB_BASE_URL");
+            selected.remove("NIB_CONTEXT_WINDOW");
+        }
+        selected.insert("NIB_PROVIDER".into(), provider.into());
+        selected.remove("NIB_MODEL");
+        if let Some(model) = model {
+            selected.insert("NIB_MODEL".into(), model.into());
+        }
+        self.resolve(&selected, lookup, effort)
+    }
+    pub fn model_entries(&self, lookup: &Lookup<'_>, active: &Resolved) -> Vec<(String, String)> {
+        let mut entries = Vec::new();
+        let mut push = |id: &str, model: &str| {
+            let entry = (id.to_owned(), model.to_owned());
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        };
+        for d in catalog::DEFINITIONS {
+            if self.settings(d.id).is_none()
+                && self.provider.as_deref() != Some(d.id)
+                && active.provider != d.id
+                && (d.id == "chat_completions" || !lookup.select(d.id, None).source.available())
+            {
+                continue;
+            }
+            if d.models.is_empty() {
+                push(d.id, d.default_model);
+            }
+            for model in d.models {
+                push(d.id, model.id);
+            }
+        }
+        for (id, s) in &self.providers {
+            if let Some(model) = &s.model {
+                push(id, model);
+            }
+        }
+        push(&active.provider, &active.model);
+        entries.sort_by_key(|(id, _)| id != &active.provider);
+        entries
+    }
+}
+
+/// Explicit home; no ambient credential/config reads.
+pub fn load(env: &Env, home: &Path, cli_effort: Option<Effort>) -> Result<Resolved> {
+    let file = FileConfig::load(home)?;
+    let nib = Store::load(&home.join("auth.json")).unwrap_or_default();
+    let codex = codex_home(env)
+        .ok()
+        .and_then(|p| Store::load(&p.join("auth.json")).ok())
+        .unwrap_or_default();
+    file.startup(
+        env,
+        &Lookup {
+            env,
+            nib: &nib,
+            codex: &codex,
+        },
+        cli_effort,
+    )
+}

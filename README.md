@@ -7,7 +7,7 @@ cargo build --locked
 ./target/debug/nib js 'console.log("hello"); 6 * 7'
 ```
 
-For a Chat Completions endpoint, explicitly select the base URL and model, and supply `NIB_API_KEY` in the environment if required. The URL must use HTTPS (HTTP is accepted for localhost only). This prototype does not load the Zig version's configuration or credentials.
+For a Chat Completions endpoint, explicitly select the base URL and model, and supply `NIB_API_KEY` in the environment if required. The URL must use HTTPS (HTTP is accepted for localhost only). Endpoint-only invocations remain independent of the Zig configuration. For configuration testing, set both `NIB_HOME` and `CODEX_HOME` to separate temporary directories; the config/auth slice can read compatible files there. See [config/auth handoff](migration/config-auth-handoff.md) for the current integration boundary.
 
 ```sh
 export NIB_BASE_URL=https://api.example.com/v1
@@ -24,9 +24,10 @@ The line interface keeps conversation history in memory. `/new` clears it, `/qui
 - `provider.rs` and `provider/`: typed Chat Completions requests, incremental SSE decoding, bounded responses, a reusable Hyper HTTP/1 client (rustls, Hickory DNS) on a current-thread Tokio runtime, deadline monitoring and retry/cancellation.
 - `session.rs`: Session owns its history; a Turn repeats model Steps until a final answer or a 16-Step limit. One Run per Step; its result goes back to the model with the original call ID.
 - `sandbox.rs`: fresh QuickJS runtime per Run (rquickjs), with console output and expression results. No filesystem, process, or network host bindings. JS execution is limited to one second, 32 MiB of engine allocations, and a bounded output preview. Promise results are supported; top-level await is not implemented yet.
-- `main.rs`: line interface, `ask`, and standalone `js`.
+- `config.rs`, `config/`, `auth.rs`, and `auth/`: provider catalogs, resolved settings, credential stores and loopback-only mock OAuth.
+- `main.rs`: line interface, `ask`, standalone `js`, and the minimal config/auth CLI adapter.
 
-The Session and QuickJS execution loop remains synchronous; Tokio is scoped to the HTTP transport. It does not change or access the existing Zig nib's files, logs, auth store, or binary. The current loop has no persistence, file tools, shell integration, background tasks, or TUI. These are not feature parity claims or production sandbox guarantees.
+The Session and QuickJS execution loop remains synchronous; Tokio is scoped to HTTP transport and mock sign-in I/O. During migration, use isolated configuration and credential homes; do not point this binary at the installed Zig nib's files or credentials. The current loop has no persistence, file tools, shell integration, background tasks, or TUI. These are not feature parity claims or production sandbox guarantees.
 
 ## Full migration
 
