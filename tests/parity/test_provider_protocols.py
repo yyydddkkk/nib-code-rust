@@ -15,6 +15,7 @@ from pathlib import Path
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -118,6 +119,10 @@ class Mock(http.server.ThreadingHTTPServer):
         self.thread.start()
 
     def handle_error(self, *_):
+        # The client intentionally tears down failed HTTP connections. The
+        # HTTP/1.1 handler may already be waiting for its next request.
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            return
         self.errors.append(traceback.format_exc())
 
     def close(self):
