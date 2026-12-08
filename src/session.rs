@@ -339,6 +339,7 @@ impl<P: Provider> Session<P> {
             }
         };
         let after = context::estimate(&replacement);
+        ensure!(!cancel.load(Ordering::Acquire), "Canceled");
         if let Some(log) = &mut self.log {
             log.append(json!({"from":1, "messages":log::messages_to_log(&replacement[1..], log.header["model"].as_str().unwrap_or(""))?,
                 "context_tokens":after,"deliveries":[]}))?;

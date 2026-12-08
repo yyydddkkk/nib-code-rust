@@ -385,16 +385,28 @@ impl Log {
                 damaged = true;
                 break;
             }
-            let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            if line == b"\n" {
+                continue;
+            }
+            let Ok(record @ Value::Object(_)) = serde_json::from_slice::<Value>(&line) else {
                 damaged = true;
                 continue;
             };
+            // Source and hook rows do not establish a history boundary.
+            if !record["source"].is_null() || !record["hook"].is_null() {
+                continue;
+            }
             if record["repair"] == true {
                 damaged = false;
                 continue;
             }
+            // A torn suffix is recoverable, but a committed record after an
+            // unacknowledged break is ambiguous. Never silently drop a Step.
+            ensure!(
+                !damaged,
+                "Invalid Session log: unrepaired interior corruption"
+            );
             if [
-                "source",
                 "diagnostic",
                 "agent_session",
                 "bash",
@@ -402,7 +414,6 @@ impl Log {
                 "background",
                 "sandbox_unavailable",
                 "transport_fallback",
-                "hook",
             ]
             .iter()
             .any(|key| !record[key].is_null())
@@ -410,26 +421,25 @@ impl Log {
             {
                 continue;
             }
-            let Some(from) = record["from"]
+            let from = record["from"]
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
-            else {
-                continue;
-            };
-            if from == 0 || from > history.len() {
-                damaged = true;
-                continue;
-            }
-            let Ok(replacement) = decode_messages(&record["messages"], &record, &model) else {
-                damaged = true;
-                continue;
-            };
+                .context("Invalid Session log: missing or invalid from")?;
+            ensure!(
+                from > 0 && from <= history.len(),
+                "Invalid Session log: invalid from"
+            );
+            // The Zig schema defaults absent messages to an empty slice.
+            // This also permits a model-only checkpoint at the end of history.
+            let empty = json!([]);
+            let replacement =
+                decode_messages(record.get("messages").unwrap_or(&empty), &record, &model)?;
             let mut next = history[..from].to_vec();
             next.extend(replacement);
-            if !valid_history(&next) {
-                damaged = true;
-                continue;
-            }
+            ensure!(
+                valid_history(&next),
+                "Invalid Session log: invalid message history"
+            );
             if from == history.len() {
                 ordinal += next[from..]
                     .iter()
