@@ -79,16 +79,30 @@ class Terminal:
         finally:
             resumed.close()
 
+    def wait_exit(self):
+        # A real terminal consumes the final frame continuously. A PTY fixture
+        # must do the same or the renderer can block on a full output buffer.
+        deadline = time.monotonic() + 5
+        while self.child.poll() is None and time.monotonic() < deadline:
+            self.read()
+            time.sleep(.01)
+        self.child.wait(timeout=max(0, deadline - time.monotonic()))
+
     def quit(self):
         if self.child.poll() is None:
             self.send("/quit\r")
-            self.child.wait(timeout=5)
+            self.wait_exit()
 
     def close(self):
         try:
             if self.child.poll() is None:
                 self.child.terminate()
-            self.child.wait(timeout=5)
+            try:
+                self.wait_exit()
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+                self.child.wait(timeout=5)
+                raise
         finally:
             os.close(self.master)
             os.close(self.slave)
@@ -163,7 +177,7 @@ def mouse(button, col, row, release=False):
 @unittest.skipUnless(os.name == "posix", "PTY fixtures require POSIX; Windows native runner pending")
 class TuiTest(unittest.TestCase):
     def assert_restored_terminal(self, t):
-        t.child.wait(timeout=5)
+        t.wait_exit()
         self.assertEqual(t.child.returncode, 0)
         self.assertEqual(termios.tcgetattr(t.slave), t.before)
         for marker in (b"\x1b[?1049l", b"\x1b[?2004l", b"\x1b[?1000l", b"\x1b[?25h"):
@@ -242,6 +256,7 @@ class TuiTest(unittest.TestCase):
                 self.assertEqual(len(requests), 1)
                 release.set()
                 t.expect("Original turn completed")
+                t.wait(lambda: not t.shown("Generating response") and not t.shown("Waiting for model"), "Turn ended")
                 t.send("\x04")
                 self.assert_restored_terminal(t)
                 self.assertEqual(len(requests), 1)
