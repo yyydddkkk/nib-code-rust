@@ -1,0 +1,8 @@
+{
+  "baseline": "87d4578afce2723267de4599b8df178185e200c8",
+  "foundation": {
+    "status": "prototype",
+    "evidence": "Initial Rust Session/Provider/Run loop: 8 unit tests and 3 offline black-box tests passed on macOS arm64; not full parity."
+  },
+  "accepted": {}
+}

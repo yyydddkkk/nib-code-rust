@@ -1,0 +1,279 @@
+{
+  "baseline": {
+    "version": "0.34.0",
+    "commit": "87d4578afce2723267de4599b8df178185e200c8",
+    "repository": "../nib-code"
+  },
+  "tasks": [
+    {
+      "id": "provider-streaming",
+      "title": "Streaming Chat Completions",
+      "source": [
+        "src/provider.zig",
+        "src/provider/openai.zig",
+        "src/provider/sse.zig",
+        "src/provider/body.zig",
+        "src/provider/cancel.zig",
+        "src/provider/idle.zig",
+        "src/provider/retry.zig",
+        "src/provider/timing.zig"
+      ],
+      "reference_tests": [
+        "test_stream_idle.py",
+        "test_effort.py"
+      ],
+      "scope": "Port SSE text, reasoning and tool-argument assembly, explicit completion, transport errors, timeout and cancellation. Keep the existing mock loop working. Establish the shared stream event contract.",
+      "gate": "tests/parity/test_provider_streaming.py"
+    },
+    {
+      "id": "provider-protocols",
+      "title": "Responses, Anthropic and Codex transport",
+      "source": [
+        "src/provider/responses.zig",
+        "src/provider/anthropic.zig",
+        "src/provider/codex_*.zig",
+        "src/provider/websocket.zig"
+      ],
+      "reference_tests": [
+        "test_providers.py",
+        "test_codex.py",
+        "test_codex_websocket.py"
+      ],
+      "scope": "Preserve protocol-specific request/response and continuation semantics. Use mature transport libraries where suitable; validate exact request fixtures and fallback.",
+      "gate": "tests/parity/test_provider_protocols.py"
+    },
+    {
+      "id": "config-auth",
+      "title": "Configuration and provider credentials",
+      "source": [
+        "src/config.zig",
+        "src/config/*",
+        "src/auth.zig",
+        "src/auth/*"
+      ],
+      "reference_tests": [
+        "test_model.py",
+        "test_provider_login.py"
+      ],
+      "scope": "Port configuration precedence, provider/model selection and auth formats. Test only with isolated homes and mock identities. Do not access live credentials.",
+      "gate": "tests/parity/test_config_auth.py"
+    },
+    {
+      "id": "session-context",
+      "title": "Session, instructions and context",
+      "source": [
+        "src/session.zig",
+        "src/session/compact.zig",
+        "src/session/history.zig",
+        "src/session/instructions.zig",
+        "src/session/profile.zig",
+        "src/session/prompt.zig",
+        "src/session/prompt_footprint.zig",
+        "src/session/tuning.zig",
+        "src/session/skills.zig"
+      ],
+      "reference_tests": [
+        "test_session.py",
+        "test_limits.py"
+      ],
+      "scope": "Restore the Step/Turn model, context and prompt behavior, profiles, limits, and compaction. Keep current CLI loop tests.",
+      "gate": "tests/parity/test_session_context.py"
+    },
+    {
+      "id": "session-log",
+      "title": "Log compatibility and resume",
+      "source": [
+        "src/session/log.zig",
+        "src/session/log/*",
+        "src/session/events.zig",
+        "src/session/output.zig",
+        "src/session/tool_summary.zig"
+      ],
+      "reference_tests": [
+        "test_stats.py",
+        "test_stats_db.py"
+      ],
+      "scope": "Read pinned Zig Session fixtures, preserve completed Step boundaries, logging and resume semantics, and validate the same data through existing stats readers.",
+      "gate": "tests/parity/test_session_log.py"
+    },
+    {
+      "id": "sandbox-run",
+      "title": "Run runtime and records",
+      "source": [
+        "src/sandbox.zig",
+        "src/sandbox/*",
+        "src/session/run.zig",
+        "src/session/run_job.zig",
+        "src/tools.zig"
+      ],
+      "reference_tests": [
+        "test_sandbox.py",
+        "test_bench_scheduler.py"
+      ],
+      "scope": "Bring the Run runtime, settlement, resource limits and records to the documented contract, with isolated mock capabilities and tests. Do not conflate output preview and tool data.",
+      "gate": "tests/parity/test_sandbox_run.py"
+    },
+    {
+      "id": "files",
+      "title": "File workflows",
+      "source": [
+        "src/tools/atomic_file.zig",
+        "src/tools/changes.zig",
+        "src/tools/diff.zig",
+        "src/tools/file_state.zig",
+        "src/tools/files.zig",
+        "src/tools/grep.zig",
+        "src/tools/read_coverage.zig",
+        "src/tools/regex.zig",
+        "src/tools/search.zig",
+        "src/tools/undo.zig",
+        "src/tools/walk.zig",
+        "src/tools/working_dir.zig"
+      ],
+      "reference_tests": [
+        "test_files.py",
+        "test_undo.py"
+      ],
+      "scope": "Port file reading, reviewable edits, conflict detection, undo and search behavior using isolated temporary workspaces.",
+      "gate": "tests/parity/test_files.py"
+    },
+    {
+      "id": "platform-process",
+      "title": "Platform and process boundaries",
+      "source": [
+        "src/tools/bash.zig",
+        "src/tools/bash/*",
+        "src/tools/executable.zig",
+        "src/tools/policy.zig",
+        "src/tools/process.zig",
+        "src/tools/windows_job.zig",
+        "src/tools/secrets.zig",
+        "src/session/hooks.zig"
+      ],
+      "reference_tests": [
+        "test_hooks.py"
+      ],
+      "scope": "Review platform process ownership, permission boundaries, cleanup, and compatibility requirements. Preserve explicit user control and test with harmless isolated fixtures.",
+      "gate": "tests/parity/test_platform_process.py"
+    },
+    {
+      "id": "background",
+      "title": "Background tasks and delegation",
+      "source": [
+        "src/tools/agent.zig",
+        "src/tools/agent/*",
+        "src/tools/background.zig",
+        "src/tools/llm.zig",
+        "src/tools/llm_test.zig",
+        "src/tools/progress.zig",
+        "src/tools/stop.zig",
+        "src/tools/wait.zig",
+        "src/session/delivery.zig",
+        "src/session/inbox.zig"
+      ],
+      "reference_tests": [
+        "test_agent.py",
+        "test_agent_fork.py",
+        "test_agent_reuse.py",
+        "test_background_agent.py",
+        "test_background_bash.py",
+        "test_background_run.py",
+        "test_interjections.py",
+        "test_llm.py"
+      ],
+      "scope": "Review lifecycle, event delivery, bounded concurrency and cancellation contracts. Use deterministic mock jobs; distinguish completion from cancellation.",
+      "gate": "tests/parity/test_background.py"
+    },
+    {
+      "id": "extensions",
+      "title": "Skills, plugins, MCP and web",
+      "source": [
+        "src/mcp.zig",
+        "src/mcp/*",
+        "src/plugin.zig",
+        "src/plugin/*",
+        "src/tools/mcp.zig",
+        "src/tools/html.zig",
+        "src/tools/web.zig",
+        "src/tools/web_search.zig"
+      ],
+      "reference_tests": [
+        "test_mcp.py",
+        "test_plugins.py",
+        "test_skill_mentions.py",
+        "test_skills.py",
+        "test_web_search.py"
+      ],
+      "scope": "Port extension discovery, opt-in configuration and integration contracts; use fixtures and local mock transports.",
+      "gate": "tests/parity/test_extensions.py"
+    },
+    {
+      "id": "replay-images",
+      "title": "Replay and images",
+      "source": [
+        "src/replay.zig",
+        "src/image.zig",
+        "src/tools/view.zig"
+      ],
+      "reference_tests": [
+        "test_replay.py",
+        "test_images.py"
+      ],
+      "scope": "Preserve offline replay compatibility and image-reference formats with synthetic fixtures.",
+      "gate": "tests/parity/test_replay_images.py"
+    },
+    {
+      "id": "tui",
+      "title": "Terminal UX",
+      "source": [
+        "src/tui.zig",
+        "src/tui/*",
+        "third_party/vaxis/*"
+      ],
+      "reference_tests": [
+        "test_at_files.py",
+        "test_prediction.py",
+        "test_tui_mouse.py",
+        "test_tui_stream.py"
+      ],
+      "scope": "Port transcript, editor, streaming, layout and menus. Evaluate Ratatui/Crossterm with Unicode, images and PTY behavior; do not replace product UX with framework defaults.",
+      "gate": "tests/parity/test_tui.py"
+    },
+    {
+      "id": "cli-release",
+      "title": "CLI, Lite, updates and distribution",
+      "source": [
+        "src/main.zig",
+        "src/cli/*",
+        "src/update.zig",
+        "src/update/*",
+        "build.zig",
+        "build.zig.zon",
+        "scripts/*",
+        ".github/*"
+      ],
+      "reference_tests": [
+        "test_cli.py",
+        "test_lite.py",
+        "test_update.py",
+        "test_install.py",
+        "test_ci.py",
+        "test_dev_install.py",
+        "test_release_metadata.py",
+        "test_windows_cli.py",
+        "test_windows_install_update.py",
+        "test_windows_tui.py"
+      ],
+      "scope": "Finish CLI compatibility, release, install and platform tests. Verify Linux musl, macOS and Windows preview using platform-appropriate native runners.",
+      "gate": "tests/parity/test_cli_release.py"
+    },
+    {
+      "id": "final-parity",
+      "title": "Full parity and measured cutover",
+      "source": [],
+      "reference_tests": [],
+      "scope": "Audit all baseline tests and source inventory; retain equivalent assertions. Compare matched workloads on the same platform, run complete Linux/macOS and Windows preview validation, and obtain explicit maintainer approval before switching the released binary.",
+      "gate": "tests/parity/test_final_parity.py"
+    }
+  ]
+}
