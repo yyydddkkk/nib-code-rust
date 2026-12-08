@@ -18,6 +18,7 @@ Usage:
   nib extensions                       Inspect local extension metadata
   nib replay                           Inspect recorded Runs offline
   nib images clear <id>                Delete stored images for an inactive Session
+  nib session fork <id>                Copy committed history into a new inactive Session
 
 Options:
   -h, --help            Show help
@@ -63,6 +64,7 @@ pub enum Command {
     Extensions(Vec<String>),
     Replay(Vec<String>),
     ClearImages(String),
+    ForkSession(String),
     Js {
         code: String,
         record: bool,
@@ -156,6 +158,10 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, Error> {
             return Ok(Command::ClearImages(args[2].clone()));
         }
         Some("images") => return Err(Error::invalid()),
+        Some("session") if args.len() == 3 && args[1] == "fork" => {
+            return Ok(Command::ForkSession(args[2].clone()));
+        }
+        Some("session") => return Err(Error::invalid()),
         Some("update" | "plugin" | "--lite") => {
             return Err(Error::new("Command unavailable in this implementation"));
         }

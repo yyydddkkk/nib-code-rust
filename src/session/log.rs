@@ -464,6 +464,41 @@ impl Log {
     }
 
     pub fn resume(directory: &Path, id: &str) -> Result<(Self, Vec<Message>)> {
+        Self::open_history(directory, id, true)
+    }
+
+    /// Explicit offline branching of committed history. No child execution,
+    /// task inheritance or attachment file access.
+    pub fn fork(directory: &Path, id: &str) -> Result<String> {
+        let (parent, mut history) = Self::open_history(directory, id, false)?;
+        let mut header = parent.header.clone();
+        context::restore_extensions(&header)?;
+        header["parent_session_id"] = json!(id);
+        header["forked_from"] =
+            json!({"session": id, "message_count": history.len().saturating_sub(1)});
+        header["cache_key"] = json!(parent.cache_key());
+        for key in [
+            "task_ids",
+            "agent_session",
+            "background",
+            "bash",
+            "task_stop",
+        ] {
+            header.as_object_mut().unwrap().remove(key);
+        }
+        for message in &mut history {
+            if let Message::User { content, images } = message {
+                for image in images.drain(..) {
+                    content.push('\n');
+                    content.push_str(&image.omitted_text());
+                }
+            }
+        }
+        let child = Self::create(directory, header, &history)?;
+        Ok(child.id)
+    }
+
+    fn open_history(directory: &Path, id: &str, repair: bool) -> Result<(Self, Vec<Message>)> {
         ensure!(valid_id(id), "invalid Session ID");
         let file = OpenOptions::new()
             .read(true)
@@ -587,6 +622,10 @@ impl Log {
                 header["selected_effort"] = effort.clone();
             }
         }
+        ensure!(
+            repair || !damaged,
+            "Session needs recovery before branching"
+        );
         // Effective model is the latest committed model, not necessarily the header's.
         if !model.is_empty() {
             header["model"] = json!(model);

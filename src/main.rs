@@ -45,6 +45,10 @@ fn entry() -> Result<()> {
         }
         cli::Command::Extensions(args) => nib::extensions::cli(&args)?,
         cli::Command::Replay(args) => nib::replay::cli(&args, &config::home(&runtime_env()?)?)?,
+        cli::Command::ForkSession(id) => {
+            let sessions = config::home(&runtime_env()?)?.join("sessions");
+            println!("{}", session::log::Log::fork(&sessions, &id)?);
+        }
         cli::Command::ClearImages(id) => {
             let sessions = config::home(&runtime_env()?)?.join("sessions");
             let count = nib::image::clear_session(&sessions, &id)?;

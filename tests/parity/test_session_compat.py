@@ -111,6 +111,37 @@ class SessionCompatTest(unittest.TestCase):
                          expected + [message("assistant", "one"), message("user", "again")])
         self.assertEqual(sum(r.get("repair", False) for r in self.rows(path)), 1)
 
+    def test_explicit_offline_fork_preserves_parent(self):
+        inherited = [message('user', 'old prompt'), message('assistant', 'old reply')]
+        path, header = self.fixture({'from': 1, 'messages': inherited})
+        before = path.read_bytes()
+        result = self.invoke('session', 'fork', path.stem)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        child = path.parent / (result.stdout.strip() + '.jsonl')
+        self.assertNotEqual(child, path)
+        fork = self.rows(child)[0]
+        self.assertEqual(fork['parent_session_id'], path.stem)
+        self.assertEqual(fork['cache_key'], path.stem)
+        self.assertEqual(fork['messages'], header['messages'] + inherited)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.requests, [])
+        self.replies.append(answer('child answer'))
+        self.ask(child, 'child prompt')
+        self.assertEqual(self.requests[-1][2]['messages'], header['messages'] + inherited + [message('user', 'child prompt')])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_offline_fork_rejects_torn_parent_without_repair(self):
+        path, _ = self.fixture()
+        with path.open('ab') as stream:
+            stream.write(b'{torn')
+        before = path.read_bytes()
+        result = self.invoke('session', 'fork', path.stem)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('needs recovery before branching', result.stderr)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(path.parent.glob('*.jsonl')), [path])
+        self.assertEqual(self.requests, [])
+
     def test_oversized_record_rejected_without_repair(self):
         import hashlib
         path, _ = self.fixture()
