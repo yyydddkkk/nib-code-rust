@@ -101,14 +101,94 @@ class ConfigAuth(unittest.TestCase):
         self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join()))
         self.url = f"http://127.0.0.1:{server.server_port}"
 
-    def run_nib(self, *args, input=None, ok=True, **env):
+    def run_nib(self, *args, input=None, ok=True, cwd=None, **env):
         result = subprocess.run([str(BIN), *args], env={**self.env, **env},
-                                cwd=self.home, input=input, capture_output=True, text=True, timeout=20)
+                                cwd=cwd or self.home, input=input, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode == 0, ok, result)
         return result
 
     def resolved(self, **env):
         return json.loads(self.run_nib("config", "show", **env).stdout)
+
+    def test_development_home_isolation(self):
+        del self.env["NIB_HOME"]
+        del self.env["CODEX_HOME"]
+        workspace = self.home / "workspace"
+        workspace.mkdir()
+        zig = self.home / ".nib"
+        zig_sessions = zig / "sessions"
+        zig_sessions.mkdir(parents=True)
+        cli = self.home / ".codex"
+        cli.mkdir()
+        dev = self.home / ".nib-rust"
+        (zig / "config.toml").write_text('provider = "openai"\n')
+        (zig / "auth.json").write_text(json.dumps({"keys": {"openai": "dummy-zig"}}))
+        (zig / "AGENTS.md").write_text("Dummy Zig instructions must not appear in Rust requests.")
+        (cli / "auth.json").write_text(json.dumps({"tokens": {
+            "access_token": "dummy-codex", "account_id": "dummy-account"}}))
+        # A valid replay record in the old home must not be discoverable by default.
+        old_id = "0123456789abcdef" * 2
+        (zig_sessions / (old_id + ".jsonl")).write_text(json.dumps({
+            "cwd": str(workspace.resolve()), "model": "fixture", "provider": "chat_completions",
+            "messages": [{"role": "system", "content": "dummy old history"}]}) + "\n")
+        (zig_sessions / (old_id + ".calls.jsonl")).write_text("")
+        def old_files():
+            return {p: p.read_bytes() for root in (zig, cli)
+                    for p in root.rglob("*") if p.is_file()}
+        before = old_files()
+
+        # Default configuration cannot see either of the two existing stores.
+        cfg = self.resolved()
+        self.assertEqual((cfg["provider"], cfg["credential"]), ("codex", "no key"))
+        self.assertEqual(self.resolved(NIB_PROVIDER="openai")["credential"], "no key")
+        self.assertFalse(dev.exists())
+        self.assertEqual(self.run_nib("logout", "openai").stdout,
+                         "OpenAI · nothing stored by nib\n")
+        self.assertEqual(self.run_nib("logout", "codex").stdout,
+                         "Codex · nothing stored by nib\n")
+        self.assertFalse(dev.exists())
+
+        # Explicit synthetic credential sources still work, independently.
+        self.assertEqual(self.resolved(NIB_HOME=str(zig))["credential"], "key stored by nib")
+        self.assertEqual(self.resolved(CODEX_HOME=str(cli))["credential"],
+                         "ChatGPT login from the Codex CLI")
+        self.assertEqual(self.resolved(OPENAI_API_KEY="dummy-env")["credential"],
+                         "key from OPENAI_API_KEY")
+        self.assertEqual(self.resolved(NIB_HOME=str(self.nib))["credential"], "no key")
+
+        endpoint = dict(NIB_BASE_URL=self.url, NIB_MODEL="dev-model", NIB_API_KEY="dummy-endpoint")
+        self.run_nib("ask", "--resume", old_id, "old", cwd=workspace, ok=False, **endpoint)
+        self.run_nib("ask", "-c", "old", cwd=workspace, ok=False, **endpoint)
+        self.run_nib("replay", old_id, "--all", "--json", ok=False)
+        explicit = self.run_nib("replay", old_id, "--all", "--json", NIB_HOME=str(zig))
+        self.assertEqual(json.loads(explicit.stdout)["total"], 0)
+        self.assertFalse(self.posts)
+
+        # Endpoint-only compatibility uses the same isolated session home.
+        result = self.run_nib("ask", "--json", "new", cwd=workspace, **endpoint)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        sid = events[0]["start"]["session_id"]
+        self.assertEqual(events[-1]["end"]["text"], "mock answer")
+        log = dev / "sessions" / (sid + ".jsonl")
+        self.assertTrue(log.is_file())
+        self.assertNotIn("Dummy Zig instructions", log.read_text())
+        self.assertEqual(self.posts[-1][1], "Bearer dummy-endpoint")
+        self.assertEqual(self.posts[-1][2]["model"], "dev-model")
+        self.run_nib("ask", "-c", "again", cwd=workspace, **endpoint)
+        self.assertEqual(list((dev / "sessions").glob("*.jsonl")), [log])
+        self.assertIn("again", log.read_text())
+
+        # Default resolved configuration and auth operations use the dev store.
+        (dev / "config.toml").write_text('provider = "openai"\n')
+        # API-key entry here is local synthetic storage, not an actual sign-in.
+        self.assertIn("OpenAI · key stored", self.run_nib("login", "openai", input="dummy-rust\n").stdout)
+        self.assertEqual(json.loads((dev / "auth.json").read_text())["keys"], {"openai": "dummy-rust"})
+        self.assertEqual(self.resolved()["credential"], "key stored by nib")
+        self.assertEqual(self.run_nib("logout", "openai").stdout, "OpenAI · signed out\n")
+        self.assertEqual(self.resolved()["credential"], "no key")
+        (dev / "sessions" / (sid + ".calls.jsonl")).write_text("")
+        self.assertEqual(json.loads(self.run_nib("replay", sid, "--all", "--json").stdout)["total"], 0)
+        self.assertEqual(old_files(), before)
 
     def test_catalogs_and_credentialed_startup(self):
         cfg = self.resolved()

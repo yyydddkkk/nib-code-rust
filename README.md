@@ -17,7 +17,7 @@ export NIB_MODEL=your-model
 ./target/debug/nib
 ```
 
-Sessions append completed Steps to JSONL under `$NIB_HOME/sessions` (default `$HOME/.nib/sessions`). Set `NIB_HOME` to a separate development directory when testing this implementation alongside Zig nib. Use `ask -c <prompt>` to continue the current directory's latest root Session or `ask --resume <id> <prompt>` to select one explicitly. `/new` starts a new log; `/quit` or EOF exits. Chat Completions requests use SSE, with non-streaming JSON response compatibility. A failed Step does not discard earlier completed Steps. `ask --json` emits incremental text and reasoning events, retry notices, usage and Turn timing. Session compatibility is still partial.
+Sessions append completed Steps to JSONL under `$NIB_HOME/sessions`. During migration, the Rust CLI deliberately differs from Zig: `NIB_HOME` defaults to `$HOME/.nib-rust`, and `CODEX_HOME` defaults to `$NIB_HOME/codex`. This keeps the existing Zig and Codex installations out of default runtime discovery. Explicit `NIB_HOME` and `CODEX_HOME` values still take precedence; use temporary directories for tests. The config library's reference-compatible home lookup is unchanged unless callers opt into the development defaults. Use `ask -c <prompt>` to continue the current directory's latest root Session or `ask --resume <id> <prompt>` to select one explicitly. `/new` starts a new log; `/quit` or EOF exits. Chat Completions requests use SSE, with non-streaming JSON response compatibility. A failed Step does not discard earlier completed Steps. `ask --json` emits incremental text and reasoning events, retry notices, usage and Turn timing. Session compatibility is still partial.
 
 ## Architecture
 

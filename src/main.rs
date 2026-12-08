@@ -5,6 +5,7 @@ mod session;
 mod tui;
 
 use anyhow::{Result, bail, ensure};
+use nib::config::{self, Env};
 use provider::{ChatCompletions, Limits, Protocol, StreamEvent, WireConfig};
 use serde_json::{Value, json};
 use session::{Session, SessionEvent, TurnStats};
@@ -40,13 +41,13 @@ fn entry() -> Result<()> {
         cli::Command::Version => println!("nib {}", cli::VERSION),
         cli::Command::Help => print!("{}", cli::HELP),
         cli::Command::Login(args) => {
-            nib::auth::cli::login(&env::vars().collect(), &args, cancellation()?.as_ref())?
+            nib::auth::cli::login(&runtime_env()?, &args, cancellation()?.as_ref())?
         }
         cli::Command::Extensions(args) => nib::extensions::cli(&args)?,
-        cli::Command::Replay(args) => nib::replay::cli(&args)?,
-        cli::Command::Logout(args) => nib::auth::cli::logout(&env::vars().collect(), &args)?,
+        cli::Command::Replay(args) => nib::replay::cli(&args, &config::home(&runtime_env()?)?)?,
+        cli::Command::Logout(args) => nib::auth::cli::logout(&runtime_env()?, &args)?,
         cli::Command::ConfigShow => {
-            let cfg = effective_config(None, None)?;
+            let cfg = effective_config(&runtime_env()?, None, None)?;
             println!(
                 "{}",
                 json!({"provider":cfg.provider,"protocol":cfg.protocol,"model":cfg.model,
@@ -82,7 +83,8 @@ fn entry() -> Result<()> {
                 Err(error) => cli_failure(error, json),
             };
             let cancel = cancellation()?;
-            let connected = connect(options.effort.as_deref(), options.resume.as_ref());
+            let connected = runtime_env()
+                .and_then(|env| connect(&env, options.effort.as_deref(), options.resume.as_ref()));
             let (mut session, effort) = match connected {
                 Ok(value) => value,
                 Err(error) if json => {
@@ -145,15 +147,21 @@ fn cancellation() -> Result<Arc<AtomicBool>> {
     Ok(cancel)
 }
 
+// Resolve the development defaults only for commands that need a runtime home.
+// No process-global environment changes, and help/version/js remain independent.
+fn runtime_env() -> Result<Env> {
+    config::development_env(env::vars().collect())
+}
+
 fn effective_config(
+    env: &Env,
     effort: Option<&str>,
     session: Option<(&str, Option<&str>)>,
 ) -> Result<nib::config::Resolved> {
     use nib::{
         auth::{Lookup, Store},
-        config::{self, Effort, Env, FileConfig},
+        config::{Effort, FileConfig},
     };
-    let mut env: Env = env::vars().collect();
     let effort = effort.map(Effort::parse).transpose()?;
     // Keep the original prototype's explicit endpoint-only invocation isolated
     // from ambient credential files until the full CLI is integrated.
@@ -165,6 +173,7 @@ fn effective_config(
             .get("NIB_HOME")
             .is_none_or(|h| !std::path::Path::new(h).join("config.toml").exists())
     {
+        let mut env = env.clone();
         env.insert("NIB_PROVIDER".into(), "chat_completions".into());
         let store = Store::default();
         let file = FileConfig::default();
@@ -182,14 +191,15 @@ fn effective_config(
             Ok(current)
         };
     }
-    config::load_session(&env, &config::home(&env)?, effort, session)
+    config::load_session(env, &config::home(env)?, effort, session)
 }
 
 fn connect(
+    env: &Env,
     effort: Option<&str>,
     resume: Option<&Resume>,
 ) -> Result<(Session<ChatCompletions>, String)> {
-    let home = nib::config::home(&env::vars().collect())?;
+    let home = config::home(env)?;
     let cwd = env::current_dir()?;
     let directory = home.join("sessions");
     let mut resumed = match resume {
@@ -207,7 +217,7 @@ fn connect(
             .unwrap_or("chat_completions");
         (provider, log.header["model"].as_str())
     });
-    let cfg = effective_config(effort, persisted)?;
+    let cfg = effective_config(env, effort, persisted)?;
     if let Some((log, _)) = &mut resumed {
         // Session settings and future commits must label the resolved identity.
         log.header["provider"] = json!(cfg.provider);
@@ -286,10 +296,11 @@ fn connect(
 }
 
 fn start_interactive(effort: Option<&str>, resume: Option<&Resume>) -> Result<()> {
-    let (session, effort) = connect(effort, resume)?;
+    let env = runtime_env()?;
+    let (session, effort) = connect(&env, effort, resume)?;
     let cancel = cancellation()?;
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        interactive_tui(session, effort, cancel)
+        interactive_tui(session, effort, cancel, &config::home(&env)?)
     } else {
         interactive(session, cancel)
     }
@@ -301,6 +312,7 @@ fn interactive_tui(
     mut session: Session<ChatCompletions>,
     effort: String,
     cancel: Arc<AtomicBool>,
+    home: &std::path::Path,
 ) -> Result<()> {
     use std::sync::mpsc;
     let (commands, work) = mpsc::channel();
@@ -308,7 +320,7 @@ fn interactive_tui(
     let root = env::current_dir()?;
     let label = format!("{} · {}", session.model(), effort);
     let history = tui::History::load(
-        &nib::config::home(&env::vars().collect())?
+        &home
             .join("sessions")
             .join(format!("{}.jsonl", session.id())),
     )?;
