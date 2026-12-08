@@ -29,6 +29,28 @@ impl Entry {
         }
     }
 
+    fn view(&self) -> EntryView<'_> {
+        EntryView {
+            first: self.first,
+            last: self.last,
+            bytes: self.bytes,
+            head: &self.head,
+            tail: &self.tail,
+        }
+    }
+}
+
+// Borrow captured data for rendering. Completion text is already owned by the
+// Run record and must not go through the console's per-entry capture limit.
+struct EntryView<'a> {
+    first: usize,
+    last: usize,
+    bytes: usize,
+    head: &'a str,
+    tail: &'a str,
+}
+
+impl EntryView<'_> {
     fn heading(&self, total: usize, kind: &str) -> String {
         if self.first == self.last {
             format!("[entry {} of {total} ({kind})]\n", self.first)
@@ -42,14 +64,13 @@ impl Entry {
 
     fn body(&self, keep: usize) -> String {
         if self.bytes == self.head.len() && self.bytes <= keep {
-            return self.head.clone();
+            return self.head.into();
         }
         let (head, tail) = if self.bytes == self.head.len() {
-            split(&self.head, keep)
+            split(self.head, keep)
         } else {
-            let head = self
-                .head
-                .floor_char_boundary(self.head.len().min(keep.div_ceil(2)));
+            let head_keep = self.head.len().min(keep - self.tail.len().min(keep / 2));
+            let head = self.head.floor_char_boundary(head_keep);
             let tail = self
                 .tail
                 .ceil_char_boundary(self.tail.len().saturating_sub(keep - head));
@@ -57,7 +78,7 @@ impl Entry {
         };
         let omitted = self.bytes - head.len() - tail.len();
         let lines = if self.bytes == self.head.len() {
-            omitted_lines(&self.head, head.len(), self.bytes - tail.len())
+            omitted_lines(self.head, head.len(), self.bytes - tail.len())
         } else {
             String::new()
         };
@@ -145,14 +166,18 @@ impl Capture {
         }
     }
 
+    /// Render an immutable record for the caller's resolved byte budget.
+    /// The budget covers text and the result prefix, not JSON serialization
+    /// or Step metadata. Capture bounds are independent of presentation.
     pub fn preview(
         &self,
         completion: Option<(&str, &str)>,
         budget: usize,
     ) -> (String, Option<String>, bool) {
-        let extra = completion.map_or(0, |(kind, text)| {
-            text.len() + if kind == "result" { 8 } else { 0 }
-        });
+        let result_prefix = completion
+            .filter(|(kind, _)| *kind == "result")
+            .map_or(0, |_| "result: ".len());
+        let extra = completion.map_or(0, |(_, text)| text.len().saturating_add(result_prefix));
         if self.bytes == self.full.len() && self.bytes.saturating_add(extra) <= budget {
             return (
                 self.full.clone(),
@@ -160,18 +185,23 @@ impl Capture {
                 false,
             );
         }
-        let final_entry = completion.map(|(_, text)| Entry::new(self.count + 1, text));
-        let total = self.count + usize::from(final_entry.is_some());
+        let total = self.count + usize::from(completion.is_some());
         let entries: Vec<_> = self
             .entries
             .iter()
-            .map(|e| (e, "console"))
-            .chain(
-                final_entry
-                    .as_ref()
-                    .zip(completion)
-                    .map(|(e, (kind, _))| (e, kind)),
-            )
+            .map(|e| (e.view(), "console"))
+            .chain(completion.map(|(kind, text)| {
+                (
+                    EntryView {
+                        first: total,
+                        last: total,
+                        bytes: text.len(),
+                        head: text,
+                        tail: "",
+                    },
+                    kind,
+                )
+            }))
             .collect();
         // Reserve headings, omission markers (including line ranges), separators, and
         // the result prefix used by the current Session renderer.
@@ -179,7 +209,7 @@ impl Capture {
             .iter()
             .map(|(e, kind)| e.heading(total, kind).len() + 100)
             .sum::<usize>()
-            + 8;
+            + result_prefix;
         if overhead > budget {
             let marker = format!(
                 "[Run output omitted: {} bytes]",
@@ -229,7 +259,11 @@ impl Capture {
                 value = Some(entry);
             }
         }
-        debug_assert!(logs.len() + value.as_ref().map_or(0, String::len) + 8 <= budget);
+        debug_assert!(logs.len() + value.as_ref().map_or(0, String::len) + result_prefix <= budget);
         (logs, value, true)
     }
 }
+
+#[cfg(test)]
+#[path = "output_tests.rs"]
+mod tests;
