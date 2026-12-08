@@ -1,8 +1,9 @@
-"""Offline metadata contracts, exercised through the worktree's explicit diagnostic CLI."""
+"""Offline metadata and Session contracts with isolated local fixtures."""
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -184,6 +185,158 @@ class Extensions(unittest.TestCase):
         self.assertEqual(self.snapshot()["enabled_plugins"], [])
         self.settings("[plugins]\nexample = true\n")
         self.assertIn("InvalidPluginPath", self.snapshot(ok=False))
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import test_loop
+
+
+class SessionExtensions(unittest.TestCase):
+    tearDown = test_loop.LoopTest.tearDown
+    invoke = test_loop.LoopTest.invoke
+    write = Extensions.write
+    settings = Extensions.settings
+    package = Extensions.package
+
+    def setUp(self):
+        test_loop.LoopTest.setUp(self)
+        self.data = Path(self.env["NIB_HOME"])
+        self.env.update(NIB_PROVIDER="chat_completions", CODEX_HOME=str(self.tmp / "codex"),
+                        FIXTURE_TOKEN="synthetic-not-for-log")
+        self.data.mkdir()
+        self.project = self.cwd
+        (self.project / ".git").mkdir()
+
+    def ask(self, prompt, *options):
+        self.replies.append(test_loop.answer("done"))
+        before = len(self.requests)
+        result = self.invoke("ask", "--json", *options, prompt)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.requests), before + 1)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        session = events[0]["start"]["session_id"]
+        records = [json.loads(line) for line in self.path(session).read_text().splitlines()]
+        request = self.requests[-1][2]
+        self.assertEqual([t["function"]["name"] for t in request["tools"]], ["run"])
+        return request["messages"], records, session
+
+    def path(self, session):
+        return self.data / "sessions" / (session + ".jsonl")
+
+    def test_selected_index_and_frozen_resume(self):
+        self.write(self.project / "AGENTS.md", "PROJECT-INSTRUCTIONS")
+        bare, _, _ = self.ask("plain")
+        skill = self.write(self.project / ".nib/skills/example/SKILL.md",
+                           "---\ndescription: Example <task>\n---\nFULL-BODY")
+        self.write(self.project / ".nib/skills/manual/SKILL.md",
+                   "---\ndescription: Manual description\ndisable-model-invocation: true\n---\nMANUAL-BODY")
+        self.write(self.project / ".nib/skills/invalid/SKILL.md", "---\nname: invalid\n---")
+        self.assertEqual(self.ask("plain")[0], bare)
+        self.settings("[skills]\nexample = false\n")
+        self.assertEqual(self.ask("plain")[0], bare)
+        self.settings("[skills]\nexample = true\nmissing = true\nmanual = true\n")
+        messages, records, session = self.ask("plain")
+        system = messages[0]["content"]
+        self.assertLess(system.index("PROJECT-INSTRUCTIONS"), system.index("<available_skills>"))
+        self.assertIn("Example &lt;task&gt;", system)
+        self.assertIn(str(skill), system)
+        for marker in ("FULL-BODY", "Manual description", "MANUAL-BODY", "tools.read"):
+            self.assertNotIn(marker, system)
+        header = records[0]
+        summary = header["skills"]
+        self.assertEqual((summary["count"], summary["found"], summary["missing"]), (1, 2, 1))
+        self.assertEqual({d["reason"] for d in summary["skipped"]},
+                         {"MissingDescription", "disable-model-invocation"})
+        self.assertNotIn("FULL-BODY", json.dumps(header))
+        self.assertEqual(header["extensions"]["indexed"], ["example"])
+        skill.unlink()
+        self.settings("[skills]\nexample = false\n")
+        self.write(self.project / ".nib/skills/new/SKILL.md",
+                   "---\ndescription: New\n---\nNEW-BODY")
+        resumed, resumed_records, _ = self.ask("$new $example", "--resume", session)
+        self.assertEqual(resumed[0], messages[0])
+        self.assertEqual(resumed[-1]["content"], "$new $example")
+        self.assertEqual(resumed_records[0], header)
+        self.assertEqual(self.ask("plain")[0], bare)
+
+    def test_explicit_mentions_commit_body_and_replay_without_read(self):
+        skill = self.write(self.project / ".nib/skills/release/SKILL.md",
+                           "---\r\nname: release\r\ndescription: Ship it\r\n"
+                           "disable-model-invocation: true\r\n---\r\nRELEASE-BODY")
+        plain, _, _ = self.ask("prepare $FOO $HOME x$release $release-other")
+        self.assertEqual(plain[-1]["content"], "prepare $FOO $HOME x$release $release-other")
+        messages, records, session = self.ask("prepare with $release, $release")
+        content = messages[-1]["content"]
+        self.assertTrue(content.startswith("prepare with $release, $release\n\n"))
+        self.assertEqual(content.count('<skill name="release"'), 1)
+        self.assertIn(f'location="{skill}"', content)
+        self.assertIn("RELEASE-BODY", content)
+        self.assertNotIn("description: Ship it", content)
+        self.assertNotIn("Ship it", messages[0]["content"])
+        self.assertEqual(records[1]["messages"][0]["content"], content)
+        self.assertFalse((self.data / "config.toml").exists())
+        skill.unlink()
+        resumed, _, _ = self.ask("again", "--resume", session)
+        self.assertEqual(resumed[1]["content"], content)
+        self.assertEqual(resumed[-1]["content"], "again")
+
+    def test_package_selection_and_snapshot_after_reinstall(self):
+        package = self.package()
+        marker = self.tmp / "must-not-exist"
+        self.write(package / "commands/check.md",
+                   f"Check $ARGUMENTS in ${{CLAUDE_PLUGIN_ROOT}}. !`touch {marker}`")
+        self.write(package / ".mcp.json", json.dumps({
+            "local": {"command": "fixture-not-executed", "env": {"TOKEN": "${FIXTURE_TOKEN}"}}}))
+        bare, _, _ = self.ask("$example:review")
+        self.assertEqual(bare[-1]["content"], "$example:review")
+        self.settings("[plugins]\nexample = true\n")
+        messages, records, session = self.ask("/example:check one two")
+        system = messages[0]["content"]
+        self.assertIn("example:review", system)
+        self.assertNotIn("example:check", system)
+        self.assertNotIn("Review fixture body", system)
+        self.assertIn(f"Check one two in {package}", messages[-1]["content"])
+        self.assertNotIn("$ARGUMENTS", messages[-1]["content"])
+        self.assertFalse(marker.exists())
+        header = records[0]
+        self.assertEqual(len(header["plugin_skills"]), 2)
+        self.assertEqual(header["mcp_servers"][0]["env_bindings"], {"TOKEN": "${FIXTURE_TOKEN}"})
+        self.assertNotIn(self.env["FIXTURE_TOKEN"], json.dumps(records))
+        self.assertNotIn("fixture-not-executed", json.dumps(messages))
+        self.assertFalse((self.data / "mcp").exists())
+        self.assertIn("Check $ARGUMENTS", self.ask("$example:check")[0][-1]["content"])
+        (self.data / "plugins/installed/example").unlink()
+        replacement = self.data / "plugins/store" / ("b" * 32)
+        self.write(replacement / ".claude-plugin/plugin.json", '{"name":"example"}')
+        self.write(replacement / "skills/review/SKILL.md",
+                   "---\ndescription: Changed\n---\nNEW-BODY")
+        self.write(self.data / "plugins/installed/example", str(replacement))
+        self.settings("[plugins]\nexample = false\n")
+        resumed, resumed_records, _ = self.ask("$example:review", "--resume", session)
+        self.assertEqual(resumed[0], messages[0])
+        self.assertIn("Review fixture body", resumed[-1]["content"])
+        self.assertNotIn("NEW-BODY", resumed[-1]["content"])
+        self.assertEqual(resumed_records[0], header)
+        fresh, _, _ = self.ask("$example:review")
+        self.assertEqual(fresh, bare)
+        self.replies.extend([test_loop.answer("old"), test_loop.answer("new")])
+        result = self.invoke("--resume", session, text="$example:review\n/new\n$example:review\n/quit\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        old, new = [r[2]["messages"] for r in self.requests[-2:]]
+        self.assertIn("Review fixture body", old[-1]["content"])
+        self.assertEqual(new, bare)
+        self.assertFalse(marker.exists())
+
+    def test_legacy_header_does_not_discover_extensions_on_resume(self):
+        messages, records, session = self.ask("plain")
+        del records[0]["extensions"]
+        self.path(session).write_text("".join(json.dumps(r) + "\n" for r in records))
+        self.write(self.project / ".nib/skills/new/SKILL.md",
+                   "---\ndescription: New\n---\nNEW-BODY")
+        self.settings("[skills]\nnew = true\n")
+        resumed, _, _ = self.ask("$new", "--resume", session)
+        self.assertEqual(resumed[0], messages[0])
+        self.assertEqual(resumed[-1]["content"], "$new")
 
 
 if __name__ == "__main__":

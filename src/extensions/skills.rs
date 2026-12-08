@@ -121,6 +121,25 @@ pub(super) fn parse(text: &str, fallback: &str, path: &Path) -> Result<Skill> {
     Ok(skill)
 }
 
+/// Strip optional frontmatter without rewriting body bytes.
+pub(super) fn body(text: &str) -> &str {
+    let mut lines = text.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return text;
+    };
+    if first.trim_end_matches(['\r', '\n']) != "---" {
+        return text;
+    }
+    let mut offset = first.len();
+    for line in lines {
+        offset += line.len();
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            return text[offset..].trim_matches(['\r', '\n']);
+        }
+    }
+    ""
+}
+
 pub(super) fn discover(roots: &[PathBuf]) -> Result<(BTreeMap<String, Skill>, Vec<Diagnostic>)> {
     let mut skills = BTreeMap::new();
     let mut skipped = Vec::new();

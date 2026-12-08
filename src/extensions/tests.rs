@@ -110,6 +110,17 @@ fn frozen_index_selection_and_explicit_mentions() {
 }
 
 #[test]
+fn config_strings_do_not_enable_extensions() {
+    let settings = Settings::parse(
+        "open = \"\"\"\n[skills]\nexample = true\n[plugins]\nexample = true\n#\"\"\"\n",
+    )
+    .unwrap();
+    assert!(settings.skills.is_empty() && settings.plugins.is_empty());
+    let settings = Settings::parse("skills = { example = true }").unwrap();
+    assert!(settings.skills.contains("example"));
+}
+
+#[test]
 fn config_reference_valid_and_invalid_cases() {
     let parsed = Settings::parse("[mcp]\ngithub = true\n[mcp.github]\ncommand = \"server\"\nargs = [\"stdio\"]\nenv = [\"GITHUB_TOKEN\"]\n[mcp.docs]\nurl = \"https://example.invalid/mcp\"\nheader_env = \"DOCS_MCP_TOKEN\"\n").unwrap();
     assert_eq!(parsed.servers.len(), 2);

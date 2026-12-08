@@ -42,6 +42,8 @@ pub struct Session<P> {
     context_tokens: u64,
     effort: String,
     tuning: context::Tuning,
+    extensions: nib::extensions::Snapshot,
+    context_source: Option<(PathBuf, PathBuf)>,
 }
 
 #[derive(Default)]
@@ -115,6 +117,8 @@ impl<P: Provider> Session<P> {
             context_tokens: 0,
             effort: "default".into(),
             tuning: context::Tuning::resolve(context::Family::Unknown, "").unwrap(),
+            extensions: Default::default(),
+            context_source: None,
         }
     }
 
@@ -123,20 +127,22 @@ impl<P: Provider> Session<P> {
         settings: Settings,
         resumed: Option<(log::Log, Vec<Message>)>,
     ) -> Result<Self> {
-        let (log, messages, tuning) = if let Some((log, messages)) = resumed {
+        let (log, messages, tuning, extensions) = if let Some((log, messages)) = resumed {
             let tuning = context::Tuning::from_log(&log.header["tuning"]);
-            (log, messages, tuning)
+            let extensions = context::restore_extensions(&log.header)?;
+            (log, messages, tuning, extensions)
         } else {
             let family = context::Family::for_model(&settings.model);
             let tuning = context::Tuning::resolve(family, &settings.tune)?;
-            let (system, system_sha) =
+            let (system, system_sha, extensions) =
                 context::system(&settings.home, &settings.cwd, settings.max_steps)?;
             let messages = vec![Message::System { content: system }];
-            let header = json!({"cwd":settings.cwd,"provider":settings.provider,"model":settings.model,
+            let mut header = json!({"cwd":settings.cwd,"provider":settings.provider,"model":settings.model,
                 "family":family,"profile":family.profile(),"tuning":tuning,"system_sha":system_sha,
                 "nib_version":env!("CARGO_PKG_VERSION")});
+            context::record_extensions(&mut header, &extensions)?;
             let log = log::Log::create(&settings.home.join("sessions"), header, &messages)?;
-            (log, messages, tuning)
+            (log, messages, tuning, extensions)
         };
         let context_tokens = log.context_tokens;
         Ok(Self {
@@ -149,6 +155,8 @@ impl<P: Provider> Session<P> {
             context_tokens,
             effort: settings.effort,
             tuning,
+            extensions,
+            context_source: Some((settings.home, settings.cwd)),
         })
     }
 
@@ -167,11 +175,17 @@ impl<P: Provider> Session<P> {
         if let Some(log) = &self.log {
             let mut header = log.header.clone();
             header["tuning"] = serde_json::to_value(&self.tuning)?;
-            self.log = Some(log::Log::create(
-                &log.directory,
-                header,
-                &self.messages[..1],
-            )?);
+            if let Some((home, cwd)) = &self.context_source {
+                let (system, sha, extensions) =
+                    context::system(home, cwd, self.explicit_cap.then_some(self.max_steps))?;
+                header["cwd"] = json!(cwd);
+                header["system_sha"] = json!(sha);
+                context::record_extensions(&mut header, &extensions)?;
+                let messages = vec![Message::System { content: system }];
+                self.log = Some(log::Log::create(&log.directory, header, &messages)?);
+                self.messages = messages;
+                self.extensions = extensions;
+            }
         }
         self.messages.truncate(1);
         self.context_tokens = context::estimate(&self.messages);
@@ -202,7 +216,9 @@ impl<P: Provider> Session<P> {
         on_event(SessionEvent::Usage(&stats.usage));
         let start = Instant::now();
         let mut committed = self.messages.len();
-        self.messages.push(Message::User { content: prompt });
+        self.messages.push(Message::User {
+            content: self.extensions.expand(&prompt),
+        });
         let result = self.steps(cancel, stats, &mut committed, &mut on_event);
         if result.is_err() {
             self.messages.truncate(committed);
