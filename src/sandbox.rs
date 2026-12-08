@@ -146,7 +146,7 @@ impl RunRecord {
         self.preview_with_budget(OUTPUT_BYTES)
     }
 
-    fn preview_with_budget(&self, budget: usize) -> RunResult {
+    pub fn preview_with_budget(&self, budget: usize) -> RunResult {
         let ok = self.end == End::Ok;
         let completion = self
             .value

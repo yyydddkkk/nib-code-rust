@@ -117,7 +117,7 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
         let (record, time, random) = crate::sandbox::replay(script.unwrap_or(&run.code), rec.start);
         report.uses_time = time;
         report.uses_random = random;
-        let preview = record.preview();
+        let preview = record.preview_with_budget(rec.budget);
         report.output = engine::mask(&preview.display());
         let mut content = serde_json::to_string(&preview).expect("serialize Run preview");
         if let Some(left) = run.remaining_steps.filter(|n| *n <= 3) {

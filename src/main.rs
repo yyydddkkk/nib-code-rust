@@ -289,6 +289,7 @@ fn connect(
             max_steps: cfg.limits.max_steps.map(usize::try_from).transpose()?,
             tune: env::var("NIB_TUNE").unwrap_or_default(),
             record_tools: cfg.record_tools,
+            run_output_bytes: usize::try_from(cfg.limits.run_output_bytes)?,
         },
         resumed,
     )?;

@@ -313,6 +313,21 @@ class Replay(unittest.TestCase):
         self.assertIn("ReplayMetadataNotFound", self.native_replay("--run", "7:0", ok=False))
         self.assertEqual(self.native_replay("--all")["matched"], 1)
 
+    def test_recording_preserves_configured_preview_budget(self):
+        mock = self.mock()
+        events, messages = self.ask(
+            mock, ['console.log("前".repeat(12000)); "尾"'], "on",
+            NIB_RUN_OUTPUT_BYTES="16384")
+        preview = next(e["run_end"]["output"] for e in events if "run_end" in e)
+        self.assertLessEqual(len(preview.encode()), 16384)
+        self.assertTrue(json.loads(messages[-1]["content"])["truncated"])
+        row = json.loads(self.calls.read_text())
+        self.assertEqual(row["meta"]["run_output_bytes"], 16384)
+        self.assertGreater(row["meta"]["rust_pure"]["result"]["console_bytes"], 16384)
+        report = self.native_replay("--run", "1:0")
+        self.assertTrue(report["match"], report)
+        self.assertEqual(report["output"], preview)
+
     def test_recording_failure_is_nonfatal(self):
         mock = self.mock()
         self.ask(mock, ["10+1"], "off")

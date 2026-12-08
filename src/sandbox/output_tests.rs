@@ -1,7 +1,7 @@
 //! Explicit-budget tests at the existing preview boundary, with no host bindings.
 use super::*;
+use crate::config::{FileConfig, Limits};
 use crate::sandbox::{End, RunRecord, RunResult, run};
-use nib::config::{FileConfig, Limits};
 use std::sync::{Arc, atomic::AtomicBool};
 
 fn record(code: &str) -> RunRecord {

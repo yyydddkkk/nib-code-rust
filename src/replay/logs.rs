@@ -300,9 +300,7 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
             }
             if let Some(pure) = meta.get("rust_pure") {
                 ensure!(
-                    r.entries.is_empty()
-                        && r.budget == crate::sandbox::OUTPUT_BYTES
-                        && r.policy == 0,
+                    r.entries.is_empty() && r.policy == 0,
                     "InvalidReplayLog: invalid pure recording"
                 );
                 let pure: PureRecording = serde_json::from_value(pure.clone())?;

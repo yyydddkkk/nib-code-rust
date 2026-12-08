@@ -31,6 +31,7 @@ pub struct Settings {
     pub max_steps: Option<usize>,
     pub tune: String,
     pub record_tools: bool,
+    pub run_output_bytes: usize,
 }
 
 pub struct Session<P> {
@@ -40,6 +41,7 @@ pub struct Session<P> {
     max_steps: usize,
     explicit_cap: bool,
     record_tools: bool,
+    run_output_bytes: usize,
     context_window: u64,
     context_tokens: u64,
     effort: String,
@@ -116,6 +118,7 @@ impl<P: Provider> Session<P> {
             max_steps: MAX_STEPS,
             explicit_cap: false,
             record_tools: false,
+            run_output_bytes: sandbox::OUTPUT_BYTES,
             context_window: 128000,
             context_tokens: 0,
             effort: "default".into(),
@@ -155,6 +158,7 @@ impl<P: Provider> Session<P> {
             max_steps: settings.max_steps.unwrap_or(MAX_STEPS),
             explicit_cap: settings.max_steps.is_some(),
             record_tools: settings.record_tools,
+            run_output_bytes: settings.run_output_bytes,
             context_window: settings.context_window,
             context_tokens,
             effort: settings.effort,
@@ -427,7 +431,7 @@ impl<P: Provider> Session<P> {
                 }
                 let run_start = Instant::now();
                 let start_ms = recording_id.as_ref().map(|_| log::now_ms());
-                let (result, owned) = execute(call, cancel.clone());
+                let (result, owned) = execute(call, cancel.clone(), self.run_output_bytes);
                 let mut content = serde_json::to_string(&result)?;
                 let remaining = self.max_steps - n;
                 // Preserve the prototype's JSON result; explicit limits add the reference hint.
@@ -446,7 +450,15 @@ impl<P: Provider> Session<P> {
                     record["remaining_steps"] = json!(remaining);
                 }
                 if let (Some(id), Some(start_ms), Some(owned)) = (&recording_id, start_ms, owned) {
-                    match log::encode_pure_run(&mut recorded, step, index, id, start_ms, owned) {
+                    match log::encode_pure_run(
+                        &mut recorded,
+                        step,
+                        index,
+                        id,
+                        start_ms,
+                        self.run_output_bytes,
+                        owned,
+                    ) {
                         Ok(true) => record["rust_recording_id"] = json!(id),
                         Ok(false) => {}
                         Err(_) => {
@@ -515,6 +527,7 @@ impl<P: Provider> Session<P> {
 fn execute(
     call: &ToolCall,
     cancel: Arc<AtomicBool>,
+    budget: usize,
 ) -> (sandbox::RunResult, Option<sandbox::RunRecord>) {
     let args = if matches!(call.kind.as_str(), "function" | "custom") && call.function.name == "run"
     {
@@ -526,7 +539,7 @@ fn execute(
     match args {
         Ok(args) => {
             let record = sandbox::run(&args.code, cancel);
-            (record.preview(), Some(record))
+            (record.preview_with_budget(budget), Some(record))
         }
         Err(error) => (
             sandbox::RunResult {
@@ -660,6 +673,7 @@ mod tests {
             max_steps: None,
             tune: String::new(),
             record_tools: true,
+            run_output_bytes: sandbox::OUTPUT_BYTES,
         };
         let mut reply = call("first");
         if let Message::Assistant { tool_calls, .. } = &mut reply.message {

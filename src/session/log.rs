@@ -23,6 +23,7 @@ pub fn encode_pure_run(
     run: usize,
     id: &str,
     start_ms_epoch: u64,
+    run_output_bytes: usize,
     record: sandbox::RunRecord,
 ) -> Result<bool> {
     #[derive(Serialize)]
@@ -59,7 +60,7 @@ pub fn encode_pure_run(
             start_ms_epoch,
             end,
             elapsed_ms,
-            run_output_bytes: sandbox::OUTPUT_BYTES,
+            run_output_bytes,
             output_policy: 0,
             incomplete,
             rust_pure: Pure { id, result },
