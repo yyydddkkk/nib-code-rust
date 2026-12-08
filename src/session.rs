@@ -1,10 +1,13 @@
 use crate::{
-    provider::{Message, Provider, ToolCall},
+    provider::{Message, Provider, StreamEvent, ToolCall, Usage},
     sandbox,
 };
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 const MAX_STEPS: usize = 16;
 const SYSTEM: &str = "You are nib, a focused coding assistant. Help the user understand and improve code. You can use run for pure JavaScript computations; it has no access to the host. Do not claim to have read, changed or tested workspace files. Answer directly when no Run is needed.";
@@ -12,6 +15,20 @@ const SYSTEM: &str = "You are nib, a focused coding assistant. Help the user und
 pub struct Session<P> {
     provider: P,
     messages: Vec<Message>,
+}
+
+#[derive(Default)]
+pub struct TurnStats {
+    pub usage: Usage,
+    pub steps: usize,
+}
+
+pub enum SessionEvent<'a> {
+    Step(usize),
+    Stream(StreamEvent),
+    RunStart(&'a str),
+    RunEnd(&'a sandbox::RunResult),
+    Usage(&'a Usage),
 }
 
 #[derive(Deserialize)]
@@ -37,21 +54,53 @@ impl<P: Provider> Session<P> {
     pub fn turn(
         &mut self,
         prompt: String,
-        mut on_run: impl FnMut(&sandbox::RunResult),
+        cancel: &AtomicBool,
+        stats: &mut TurnStats,
+        mut on_event: impl FnMut(SessionEvent<'_>),
     ) -> Result<String> {
-        let start = self.messages.len();
+        *stats = TurnStats::default();
+        let mut committed = self.messages.len();
         self.messages.push(Message::User { content: prompt });
-        let result = self.steps(&mut on_run);
+        let result = self.steps(cancel, stats, &mut committed, &mut on_event);
         if result.is_err() {
-            self.messages.truncate(start);
+            self.messages.truncate(committed);
         }
         result
     }
 
-    fn steps(&mut self, on_run: &mut impl FnMut(&sandbox::RunResult)) -> Result<String> {
+    fn steps(
+        &mut self,
+        cancel: &AtomicBool,
+        stats: &mut TurnStats,
+        committed: &mut usize,
+        on_event: &mut impl FnMut(SessionEvent<'_>),
+    ) -> Result<String> {
         let mut seen = HashSet::new();
-        for _ in 0..MAX_STEPS {
-            let reply = self.provider.complete(&self.messages)?;
+        for n in 1..=MAX_STEPS {
+            ensure!(!cancel.load(Ordering::Acquire), "Canceled");
+            on_event(SessionEvent::Step(n));
+            let reply = self.provider.complete(
+                &self.messages,
+                &mut |event| on_event(SessionEvent::Stream(event)),
+                cancel,
+            )?;
+            stats.usage.prompt_tokens = stats
+                .usage
+                .prompt_tokens
+                .saturating_add(reply.usage.prompt_tokens);
+            stats.usage.completion_tokens = stats
+                .usage
+                .completion_tokens
+                .saturating_add(reply.usage.completion_tokens);
+            stats.usage.prompt_cache_hit_tokens = stats
+                .usage
+                .prompt_cache_hit_tokens
+                .saturating_add(reply.usage.prompt_cache_hit_tokens);
+            stats.usage.prompt_cache_write_tokens = stats
+                .usage
+                .prompt_cache_write_tokens
+                .saturating_add(reply.usage.prompt_cache_write_tokens);
+            on_event(SessionEvent::Usage(&stats.usage));
             let Message::Assistant {
                 content,
                 tool_calls,
@@ -70,6 +119,8 @@ impl<P: Provider> Session<P> {
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("missing assistant content"))?;
                 self.messages.push(reply.message);
+                *committed = self.messages.len();
+                stats.steps += 1;
                 return Ok(answer);
             }
             ensure!(
@@ -82,14 +133,20 @@ impl<P: Provider> Session<P> {
                 !call.id.is_empty() && seen.insert(call.id.clone()),
                 "missing or duplicate tool call ID"
             );
+            ensure!(!cancel.load(Ordering::Acquire), "Canceled");
+            if let Ok(args) = serde_json::from_str::<RunArgs>(&call.function.arguments) {
+                on_event(SessionEvent::RunStart(&args.code));
+            }
             let result = execute(call);
-            on_run(&result);
+            on_event(SessionEvent::RunEnd(&result));
             let message = Message::Tool {
                 tool_call_id: call.id.clone(),
                 content: serde_json::to_string(&result)?,
             };
             self.messages.push(reply.message);
             self.messages.push(message);
+            *committed = self.messages.len();
+            stats.steps += 1;
         }
         bail!("Turn reached the {MAX_STEPS}-Step limit")
     }
@@ -127,6 +184,7 @@ mod tests {
                 reasoning_content: None,
             },
             finish_reason: "stop".into(),
+            usage: Usage::default(),
         }
     }
 
@@ -145,6 +203,7 @@ mod tests {
                 reasoning_content: None,
             },
             finish_reason: "tool_calls".into(),
+            usage: Usage::default(),
         }
     }
 
@@ -152,11 +211,33 @@ mod tests {
         replies: std::collections::VecDeque<Reply>,
     }
     impl Provider for Mock {
-        fn complete(&mut self, _: &[Message]) -> Result<Reply> {
+        fn complete(
+            &mut self,
+            _: &[Message],
+            _: &mut dyn FnMut(StreamEvent),
+            _: &AtomicBool,
+        ) -> Result<Reply> {
             self.replies
                 .pop_front()
                 .ok_or_else(|| anyhow::anyhow!("offline"))
         }
+    }
+
+    fn turn(
+        session: &mut Session<Mock>,
+        prompt: &str,
+        mut on_run: impl FnMut(&sandbox::RunResult),
+    ) -> Result<String> {
+        session.turn(
+            prompt.into(),
+            &AtomicBool::new(false),
+            &mut TurnStats::default(),
+            |event| {
+                if let SessionEvent::RunEnd(result) = event {
+                    on_run(result);
+                }
+            },
+        )
     }
 
     #[test]
@@ -164,29 +245,34 @@ mod tests {
         let mut session = Session::new(Mock {
             replies: [call("r1"), answer("42"), answer("still 42")].into(),
         });
-        let answer = session
-            .turn("calculate".into(), |r| {
-                assert_eq!(r.value.as_deref(), Some("42"))
-            })
-            .unwrap();
+        let answer = turn(&mut session, "calculate", |r| {
+            assert_eq!(r.value.as_deref(), Some("42"))
+        })
+        .unwrap();
         assert_eq!(answer, "42");
         assert!(
             matches!(&session.messages[3], Message::Tool { tool_call_id, content } if tool_call_id == "r1" && content.contains("42"))
         );
-        session.turn("again".into(), |_| unreachable!()).unwrap();
+        turn(&mut session, "again", |_| unreachable!()).unwrap();
         assert_eq!(session.messages.len(), 7);
         session.reset();
         assert_eq!(session.messages.len(), 1);
     }
 
     #[test]
-    fn failed_turn_rolls_back() {
+    fn failed_turn_retains_completed_steps() {
         let mut session = Session::new(Mock {
             replies: [answer("first"), call("r1")].into(),
         });
-        session.turn("one".into(), |_| unreachable!()).unwrap();
-        assert!(session.turn("two".into(), |_| {}).is_err());
-        assert_eq!(session.messages.len(), 3);
+        turn(&mut session, "one", |_| unreachable!()).unwrap();
+        assert!(turn(&mut session, "two", |_| {}).is_err());
+        assert_eq!(session.messages.len(), 6);
+        assert!(matches!(
+            session.messages.last(),
+            Some(Message::Tool { .. })
+        ));
+        assert!(turn(&mut session, "three", |_| {}).is_err());
+        assert_eq!(session.messages.len(), 6);
     }
 
     #[test]
@@ -195,12 +281,11 @@ mod tests {
             replies: (0..MAX_STEPS).map(|i| call(&format!("r{i}"))).collect(),
         });
         assert!(
-            session
-                .turn("loop".into(), |_| {})
+            turn(&mut session, "loop", |_| {})
                 .unwrap_err()
                 .to_string()
                 .contains("Step limit")
         );
-        assert_eq!(session.messages.len(), 1);
+        assert_eq!(session.messages.len(), 2 + 2 * MAX_STEPS);
     }
 }

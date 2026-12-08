@@ -331,6 +331,10 @@
         {
           "path": "tests/parity/test_provider_streaming.py",
           "symbol": "test_chat_preserves_http_rejection_during_upload"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "rejects_large_upload_before_body_and_does_not_retry"
         }
       ]
     },
@@ -343,6 +347,10 @@
         {
           "path": "tests/parity/test_provider_streaming.py",
           "symbol": "test_sse_multiline"
+        },
+        {
+          "path": "src/provider/decode.rs",
+          "symbol": "sse_joins_data_lines_and_ignores_comments"
         }
       ]
     },
@@ -355,6 +363,10 @@
         {
           "path": "tests/parity/test_provider_streaming.py",
           "symbol": "test_fragmented_tool_arguments_and_usage"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "request_effort_and_sse_round_trip"
         }
       ]
     },
@@ -396,8 +408,8 @@
       "due": "provider-streaming",
       "tests": [
         {
-          "path": "tests/parity/test_provider_streaming.py",
-          "symbol": "test_fragmented_tool_arguments_and_usage"
+          "path": "src/provider/tests.rs",
+          "symbol": "request_effort_and_sse_round_trip"
         }
       ]
     },
@@ -467,6 +479,10 @@
         {
           "path": "tests/parity/test_provider_streaming.py",
           "symbol": "test_cancel_stream"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "cancellation_interrupts_an_idle_socket_and_closes_it"
         }
       ]
     },
@@ -491,6 +507,14 @@
         {
           "path": "tests/parity/test_provider_streaming.py",
           "symbol": "test_cancel_stream"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "pre_canceled_request_never_connects"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "cancellation_interrupts_an_idle_socket_and_closes_it"
         }
       ]
     },
@@ -501,8 +525,8 @@
       "due": "provider-streaming",
       "tests": [
         {
-          "path": "tests/parity/test_provider_streaming.py",
-          "symbol": "test_cancel_stream"
+          "path": "src/provider/tests.rs",
+          "symbol": "completed_stream_joins_watchdog_without_waiting_for_deadline"
         }
       ]
     },
@@ -513,8 +537,8 @@
       "due": "provider-streaming",
       "tests": [
         {
-          "path": "tests/parity/test_provider_streaming.py",
-          "symbol": "test_main_retries_idle_attempt"
+          "path": "src/provider/tests.rs",
+          "symbol": "retries_unseen_failure_then_completes_with_fresh_usage"
         }
       ]
     },
@@ -534,6 +558,10 @@
         {
           "path": "tests/parity/test_provider_streaming.py",
           "symbol": "test_exhausted_retries_fail_clearly"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "retry_notice_cancellation_and_sanitized_http_errors"
         }
       ]
     },
@@ -553,6 +581,10 @@
         {
           "path": "tests/parity/test_provider_streaming.py",
           "symbol": "test_cancel_retry"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "retry_notice_cancellation_and_sanitized_http_errors"
         }
       ]
     },
@@ -582,8 +614,8 @@
       "due": "provider-streaming",
       "tests": [
         {
-          "path": "tests/parity/test_provider_streaming.py",
-          "symbol": "test_fragmented_tool_arguments_and_usage"
+          "path": "src/provider/metrics.rs",
+          "symbol": "argument_arrival_samples_cap_at_1024_and_finish_at_32_with_actual_endpoints"
         }
       ]
     },
@@ -594,8 +626,8 @@
       "due": "provider-streaming",
       "tests": [
         {
-          "path": "tests/parity/test_provider_streaming.py",
-          "symbol": "test_main_retries_idle_attempt"
+          "path": "src/provider/metrics.rs",
+          "symbol": "attempt_reset_drops_argument_slots_and_preserves_step_clock"
         }
       ]
     },
@@ -606,8 +638,8 @@
       "due": "provider-streaming",
       "tests": [
         {
-          "path": "tests/parity/test_provider_streaming.py",
-          "symbol": "test_fragmented_tool_arguments_and_usage"
+          "path": "src/provider/metrics.rs",
+          "symbol": "sparse_indices_final_only_fallback_and_run_filtering"
         }
       ]
     },
@@ -618,8 +650,8 @@
       "due": "provider-streaming",
       "tests": [
         {
-          "path": "tests/parity/test_provider_streaming.py",
-          "symbol": "test_fragmented_tool_arguments_and_usage"
+          "path": "src/provider/metrics.rs",
+          "symbol": "fixed_slots_cover_all_accepted_chat_indices_and_ignore_excess_safely"
         }
       ]
     },
@@ -630,8 +662,8 @@
       "due": "provider-streaming",
       "tests": [
         {
-          "path": "tests/parity/test_provider_streaming.py",
-          "symbol": "test_fragmented_tool_arguments_and_usage"
+          "path": "src/provider/metrics.rs",
+          "symbol": "progress_storage_is_lazy_and_failed_growth_preserves_samples"
         }
       ]
     },
@@ -642,8 +674,8 @@
       "due": "provider-streaming",
       "tests": [
         {
-          "path": "tests/parity/test_provider_streaming.py",
-          "symbol": "test_first_body_wait_is_not_a_gap"
+          "path": "src/provider/metrics.rs",
+          "symbol": "byte_gaps_exclude_first_wait_and_reset_between_attempts"
         }
       ]
     },
@@ -674,6 +706,136 @@
       "owner": "provider-streaming",
       "due": "replay-images",
       "tests": []
+    },
+    {
+      "id": "transport.cancel-dns-connect",
+      "reference": "src/provider/cancel.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [],
+      "note": "Actual Hickory loopback DNS cancellation releases its UDP socket; owned pending connector future destruction and pending TLS socket closure pass. Native continuously pending kernel TCP establishment is still unverified: 18 loopback backlog attempts on macOS completed or reset, none remained pending. Do not treat the owned-future test as kernel TCP proof."
+    },
+    {
+      "id": "transport.rejection-after-upload-start",
+      "reference": "src/provider/openai.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "rejection_after_partial_upload_stops_producer_with_client_alive"
+        }
+      ]
+    },
+    {
+      "id": "transport.connection-reuse",
+      "reference": "src/provider/openai.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "consecutive_sse_requests_reuse_the_same_tcp_connection"
+        }
+      ]
+    },
+    {
+      "id": "transport.partial-header-progress",
+      "reference": "src/provider/idle.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "fragmented_headers_renew_idle_on_new_and_reused_connection_without_counting_headers"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "stall_after_partial_header_times_out_from_last_read"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "header_progress_does_not_extend_content_or_request_deadlines"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "body_chunk_framing_does_not_renew_idle_or_count_as_received_data"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "verified_tls_over_connect_reuses_socket_and_stops_raw_progress_after_headers"
+        }
+      ]
+    },
+    {
+      "id": "transport.cancel-dns-and-owned-connector",
+      "reference": "src/provider/cancel.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "canceled_hickory_dns_releases_loopback_udp_socket"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "pending_owned_tcp_connector_future_is_dropped_on_cancel"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "canceled_pending_tls_connector_closes_socket"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "failed_run_drops_detached_async_work_but_success_keeps_runtime"
+        }
+      ]
+    },
+    {
+      "id": "transport.upload-timing-boundary",
+      "reference": "src/provider/idle.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "delayed_resolution_defers_idle_and_content_checks_but_not_total_deadline"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "slow_upload_gets_full_header_idle_budget_after_flush"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "early_partial_response_activates_idle_during_incomplete_upload"
+        }
+      ],
+      "note": "Concurrent response reads can activate monitoring before upload completes, unlike sequential Zig transport; local flush is the normal boundary."
+    },
+    {
+      "id": "transport.proxy-forward-connect",
+      "reference": "src/main.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "http_forwarding_uses_absolute_uri_and_proxy_auth_on_reused_socket"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "verified_tls_over_connect_reuses_socket_and_stops_raw_progress_after_headers"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "no_proxy_rule_takes_direct_path"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "unsupported_proxy_is_rejected_instead_of_bypassed"
+        }
+      ],
+      "note": "Plain HTTP forwarding/CONNECT verified; exact proxy selection precedence and other schemes need compatibility review."
     }
   ]
 }

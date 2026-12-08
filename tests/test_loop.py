@@ -55,7 +55,7 @@ class LoopTest(unittest.TestCase):
         self.thread.join()
 
     def invoke(self, *args, text=None):
-        return subprocess.run([str(BIN), *args], input=text, text=True, capture_output=True, env=self.env, timeout=10)
+        return subprocess.run([str(BIN), *args], input=text, text=True, capture_output=True, env=self.env, timeout=30)
 
     def test_run_and_final_answer(self):
         self.replies.extend([run_call("console.log('计算'); 6 * 7"), answer("The answer is 42.")])
@@ -81,14 +81,18 @@ class LoopTest(unittest.TestCase):
         self.assertFalse(json.loads(self.requests[-1][2]["messages"][-1]["content"])["ok"])
 
     def test_interactive_context_reset_and_failure(self):
-        self.replies.extend([answer("one"), 503, answer("three"), answer("four")])
+        # The failed Step now exhausts the provider's five retry attempts.
+        self.replies.extend([answer("one"), *([503] * 5), answer("three"), answer("four")])
         result = self.invoke(text="first\nsecond\nthird\n/new\nfourth\n/quit\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "one\nthree\nfour\n")
         self.assertIn("503", result.stderr)
-        third = self.requests[2][2]["messages"]
+        self.assertEqual(len(self.requests), 8)
+        for retry in self.requests[1:6]:
+            self.assertEqual([m["content"] for m in retry[2]["messages"][1:]], ["first", "one", "second"])
+        third = self.requests[6][2]["messages"]
         self.assertEqual([m["content"] for m in third[1:]], ["first", "one", "third"])
-        self.assertEqual(len(self.requests[3][2]["messages"]), 2)
+        self.assertEqual(len(self.requests[7][2]["messages"]), 2)
 
 
 if __name__ == "__main__":

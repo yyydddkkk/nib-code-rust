@@ -1,0 +1,828 @@
+//! Reusable HTTP/1 client. Only the current-thread runtime drives network I/O.
+//! Plain HTTP proxies support forwarding and HTTPS CONNECT. Other matched
+//! proxy schemes are rejected; loopback and NO_PROXY remain direct.
+use super::{
+    AttemptResult, Failure, Reply, StreamEvent, decode,
+    timing::{Clock, HeaderClock},
+};
+use bytes::Bytes;
+use hickory_resolver::{TokioResolver, config::LookupIpStrategy};
+use http::{Extensions, Request, Response, Uri, header};
+use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
+use hyper::body::{Frame, Incoming};
+use hyper_rustls::HttpsConnector;
+use hyper_util::{
+    client::{
+        legacy::{
+            Client,
+            connect::{
+                CaptureConnection, Connected, Connection as ConnectedIo, HttpConnector,
+                capture_connection, dns::Name, proxy::Tunnel,
+            },
+        },
+        proxy::matcher::{Intercept, Matcher},
+    },
+    rt::{TokioExecutor, TokioIo},
+};
+use std::{
+    cell::RefCell,
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    runtime::Runtime,
+    sync::{OnceCell, watch},
+};
+use tower_service::Service;
+
+type Body = UnsyncBoxBody<Bytes, io::Error>;
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+type ResolveFuture = BoxFuture<Result<std::vec::IntoIter<SocketAddr>, BoxError>>;
+
+#[derive(Clone)]
+struct Dns(Arc<dyn Fn(Name) -> ResolveFuture + Send + Sync>);
+
+impl Dns {
+    fn system() -> Self {
+        let resolver = Arc::new(OnceCell::new());
+        Self(Arc::new(move |name| {
+            let resolver = resolver.clone();
+            Box::pin(async move {
+                let resolver: &TokioResolver = resolver
+                    .get_or_try_init(|| async {
+                        let mut builder = TokioResolver::builder_tokio()?;
+                        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+                        Ok::<_, hickory_resolver::ResolveError>(builder.build())
+                    })
+                    .await?;
+                let lookup = resolver.lookup_ip(name.as_str()).await?;
+                Ok(lookup
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, 0))
+                    .collect::<Vec<_>>()
+                    .into_iter())
+            })
+        }))
+    }
+}
+
+impl Service<Name> for Dns {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = BoxError;
+    type Future = ResolveFuture;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        (self.0)(name)
+    }
+}
+
+#[derive(Clone)]
+struct SocketId(Arc<()>);
+
+// Capture metadata is populated by the pooled client before it sends the
+// request, for both new and checked-out HTTP/1 connections. Only that socket
+// can report progress for this attempt.
+#[derive(Clone, Default)]
+struct HeaderObserver(Arc<Mutex<Option<ActiveHeaders>>>);
+
+struct ActiveHeaders {
+    capture: CaptureConnection,
+    attempt: SocketId,
+    clock: HeaderClock,
+    phase: HeaderPhase,
+    upload: watch::Sender<Upload>,
+    outgoing: RequestWrites,
+}
+
+// The request uses HTTP/1 with a known Content-Length. Count successful
+// plaintext writes, excluding the request head, then observe the first
+// successful flush after the final body byte. This is the local I/O flush,
+// not proof that the peer has received or consumed the request.
+struct RequestWrites {
+    remaining: usize,
+    delimiter: u32,
+    head_done: bool,
+}
+
+impl RequestWrites {
+    fn new(len: usize) -> Self {
+        Self {
+            remaining: len,
+            delimiter: 0,
+            head_done: false,
+        }
+    }
+
+    fn written(&mut self, mut bytes: &[u8]) {
+        if !self.head_done {
+            while let Some((&byte, rest)) = bytes.split_first() {
+                self.delimiter = (self.delimiter << 8) | u32::from(byte);
+                bytes = rest;
+                if self.delimiter == u32::from_be_bytes(*b"\r\n\r\n") {
+                    self.head_done = true;
+                    break;
+                }
+            }
+        }
+        if self.head_done {
+            self.remaining = self.remaining.saturating_sub(bytes.len());
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.head_done && self.remaining == 0
+    }
+}
+
+// Detect the end of the final head even if Hyper reads ahead into the body
+// before its response future is polled. Hyper owns HTTP parsing/validation;
+// this tracks only line boundaries and the informational status prefix.
+// The default HTTP/1 parser accepts CRLF or LF, and single status delimiters.
+#[derive(Default)]
+struct HeaderPhase {
+    prefix: [u8; 12],
+    len: usize,
+    status_seen: bool,
+    informational: bool,
+    rejected: bool,
+    done: bool,
+}
+
+impl HeaderPhase {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if byte == b'\n' {
+                if self.len == 0 {
+                    if self.status_seen {
+                        if !self.informational {
+                            self.done = true;
+                            return;
+                        }
+                        self.status_seen = false;
+                    }
+                } else if !self.status_seen {
+                    self.informational = self.prefix[9] == b'1' && &self.prefix[9..12] != b"101";
+                    self.rejected = matches!(self.prefix[9], b'3' | b'4' | b'5');
+                    self.status_seen = true;
+                }
+                self.len = 0;
+            } else if byte != b'\r' && self.len < self.prefix.len() {
+                self.prefix[self.len] = byte;
+                self.len += 1;
+            }
+        }
+    }
+}
+
+impl HeaderObserver {
+    fn begin(
+        &self,
+        capture: CaptureConnection,
+        clock: HeaderClock,
+        upload: watch::Sender<Upload>,
+        len: usize,
+    ) -> HeaderGuard {
+        *self.0.lock().unwrap() = Some(ActiveHeaders {
+            capture,
+            attempt: SocketId(Arc::new(())),
+            clock,
+            phase: HeaderPhase::default(),
+            upload,
+            outgoing: RequestWrites::new(len),
+        });
+        HeaderGuard(self.clone())
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().take();
+    }
+
+    fn attempt(&self) -> Option<SocketId> {
+        self.0.lock().unwrap().as_ref().map(|a| a.attempt.clone())
+    }
+
+    // Only the selected HTTP connection can advance request upload state.
+    fn with_selected(&self, id: &SocketId, f: impl FnOnce(&mut ActiveHeaders)) {
+        let mut active = self.0.lock().unwrap();
+        let Some(active) = active.as_mut() else {
+            return;
+        };
+        let mut extras = Extensions::new();
+        if let Some(metadata) = active.capture.connection_metadata().as_ref() {
+            metadata.get_extras(&mut extras);
+        }
+        if extras
+            .get::<SocketId>()
+            .is_some_and(|socket| Arc::ptr_eq(&socket.0, &id.0))
+        {
+            f(active);
+        }
+    }
+
+    fn written(&self, id: &SocketId, bytes: &[u8]) {
+        self.with_selected(id, |active| active.outgoing.written(bytes));
+    }
+
+    fn flushed(&self, id: &SocketId) {
+        self.with_selected(id, |active| {
+            if active.outgoing.complete() {
+                active.clock.activate();
+            }
+        });
+    }
+
+    // Hyper may flush buffered upload bytes after publishing response headers
+    // but before the request future runs. A write error terminates its
+    // dispatcher and drops the response body. Stop writes at the rejection
+    // status line instead. Reads remain live; the guard lasts through the
+    // bounded detail read and failure teardown drops the pending writes.
+    fn pause_writes(&self, id: &SocketId) -> bool {
+        let active = self.0.lock().unwrap();
+        let Some(active) = active.as_ref().filter(|a| a.phase.rejected) else {
+            return false;
+        };
+        let mut extras = Extensions::new();
+        if let Some(metadata) = active.capture.connection_metadata().as_ref() {
+            metadata.get_extras(&mut extras);
+        }
+        extras
+            .get::<SocketId>()
+            .is_some_and(|socket| Arc::ptr_eq(&socket.0, &id.0))
+    }
+
+    fn received(&self, id: &SocketId, attempt: Option<&SocketId>, bytes: &[u8], plaintext: bool) {
+        let mut active = self.0.lock().unwrap();
+        let Some(active) = active.as_mut().filter(|a| !a.phase.done) else {
+            return;
+        };
+        let mut extras = Extensions::new();
+        let selected = active.capture.connection_metadata();
+        let matches = if let Some(metadata) = selected.as_ref() {
+            metadata.get_extras(&mut extras);
+            extras
+                .get::<SocketId>()
+                .is_some_and(|socket| Arc::ptr_eq(&socket.0, &id.0))
+        } else {
+            // While connecting, only reads from this attempt's connector
+            // count (CONNECT response and TLS handshake). A losing pool
+            // race from an earlier attempt cannot renew this deadline.
+            attempt.is_some_and(|attempt| Arc::ptr_eq(&active.attempt.0, &attempt.0))
+        };
+        if matches {
+            if plaintext {
+                // A response can arrive before upload/flush completion.
+                // Start monitoring at the first decrypted response byte
+                // rather than waiting for an upload that may never finish.
+                active.clock.activate();
+                active.phase.feed(bytes);
+                if active.phase.rejected {
+                    active.upload.send_replace(Upload::Pause);
+                }
+            } else {
+                active.clock.received();
+            }
+        }
+    }
+}
+
+struct HeaderGuard(HeaderObserver);
+impl Drop for HeaderGuard {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+// At TCP level, incoming bytes renew idle during connection/header setup.
+// Above TLS, decrypted HTTP bytes only track the final header boundary.
+// Both layers share the socket identity; no payload is retained or logged.
+struct ObservedIo<T> {
+    inner: TokioIo<T>,
+    id: SocketId,
+    observer: HeaderObserver,
+    attempt: Option<SocketId>,
+    plaintext: bool,
+    forwarded: bool,
+}
+
+impl<T: ConnectedIo> ConnectedIo for ObservedIo<T> {
+    fn connected(&self) -> Connected {
+        if self.plaintext {
+            self.inner.inner().connected()
+        } else {
+            self.inner
+                .inner()
+                .connected()
+                .proxy(self.forwarded)
+                .extra(self.id.clone())
+        }
+    }
+}
+
+impl<T: hyper::rt::Read + Unpin> AsyncRead for ObservedIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let start = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > start {
+            self.observer.received(
+                &self.id,
+                self.attempt.as_ref(),
+                &buf.filled()[start..],
+                self.plaintext,
+            );
+        }
+        result
+    }
+}
+
+impl<T: hyper::rt::Write + Unpin> AsyncWrite for ObservedIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.plaintext && self.observer.pause_writes(&self.id) {
+            return Poll::Pending;
+        }
+        let result = Pin::new(&mut self.inner).poll_write(cx, bytes);
+        if self.plaintext
+            && let Poll::Ready(Ok(n)) = result
+        {
+            self.observer.written(&self.id, &bytes[..n]);
+        }
+        result
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.plaintext && self.observer.pause_writes(&self.id) {
+            return Poll::Pending;
+        }
+        let result = Pin::new(&mut self.inner).poll_flush(cx);
+        if self.plaintext && matches!(result, Poll::Ready(Ok(()))) {
+            self.observer.flushed(&self.id);
+        }
+        result
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if self.plaintext && self.observer.pause_writes(&self.id) {
+            return Poll::Pending;
+        }
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if self.plaintext
+            && let Poll::Ready(Ok(mut n)) = result
+        {
+            for buf in bufs {
+                let count = n.min(buf.len());
+                self.observer.written(&self.id, &buf[..count]);
+                n -= count;
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        result
+    }
+}
+
+type RawIo = TokioIo<ObservedIo<TokioIo<tokio::net::TcpStream>>>;
+type SecureIo = hyper_rustls::MaybeHttpsStream<RawIo>;
+
+#[derive(Clone)]
+struct TcpConnector<C = HttpConnector<Dns>> {
+    inner: C,
+    observer: HeaderObserver,
+}
+
+impl<C> Service<Uri> for TcpConnector<C>
+where
+    C: Service<Uri, Response = TokioIo<tokio::net::TcpStream>>,
+    C::Error: Into<BoxError>,
+    C::Future: Send + 'static,
+{
+    type Response = RawIo;
+    type Error = BoxError;
+    type Future = BoxFuture<Result<RawIo, BoxError>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let future = self.inner.call(uri);
+        let observer = self.observer.clone();
+        let attempt = observer.attempt();
+        Box::pin(async move {
+            Ok(TokioIo::new(ObservedIo {
+                inner: TokioIo::new(future.await.map_err(Into::into)?),
+                id: SocketId(Arc::new(())),
+                observer,
+                attempt,
+                plaintext: false,
+                forwarded: false,
+            }))
+        })
+    }
+}
+
+#[derive(Clone)]
+struct ProxyConnector {
+    tcp: TcpConnector,
+    matcher: Option<Arc<Matcher>>,
+}
+
+impl Service<Uri> for ProxyConnector {
+    type Response = RawIo;
+    type Error = BoxError;
+    type Future = BoxFuture<Result<RawIo, BoxError>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.tcp.poll_ready(cx)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let proxy = self
+            .matcher
+            .as_ref()
+            .and_then(|matcher| matcher.intercept(&uri));
+        let Some(proxy) = proxy else {
+            return self.tcp.call(uri);
+        };
+        if proxy.uri().scheme_str() != Some("http") {
+            return Box::pin(async {
+                Err(io::Error::other("unsupported provider proxy scheme").into())
+            });
+        }
+        if uri.scheme_str() == Some("https") {
+            let mut tunnel = Tunnel::new(proxy.uri().clone(), self.tcp.clone());
+            if let Some(auth) = proxy.basic_auth() {
+                tunnel = tunnel.with_auth(auth.clone());
+            }
+            let future = tunnel.call(uri);
+            Box::pin(async move { Ok(future.await?) })
+        } else {
+            let future = self.tcp.call(proxy.uri().clone());
+            Box::pin(async move {
+                let mut socket = future.await?;
+                socket.inner_mut().forwarded = true;
+                Ok(socket)
+            })
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ObservedConnector {
+    inner: HttpsConnector<ProxyConnector>,
+    observer: HeaderObserver,
+}
+
+impl Service<Uri> for ObservedConnector {
+    type Response = TokioIo<ObservedIo<SecureIo>>;
+    type Error = BoxError;
+    type Future = BoxFuture<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let future = self.inner.call(uri);
+        let observer = self.observer.clone();
+        Box::pin(async move {
+            let stream = future.await?;
+            let mut extras = Extensions::new();
+            stream.connected().get_extras(&mut extras);
+            let id = extras
+                .remove::<SocketId>()
+                .expect("TCP connector socket identity");
+            Ok(TokioIo::new(ObservedIo {
+                inner: TokioIo::new(stream),
+                id,
+                observer,
+                attempt: None,
+                plaintext: true,
+                forwarded: false,
+            }))
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod tests;
+
+pub(super) struct Transport {
+    loopback: bool,
+    connection: RefCell<Option<Connection>>,
+}
+
+// Keep the client (including its resolver and connection pool) bound to the
+// runtime that drives it. Neither may survive a failed attempt.
+struct Connection {
+    client: Client<ObservedConnector, Body>,
+    observer: HeaderObserver,
+    matcher: Option<Arc<Matcher>>,
+    runtime: Runtime,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Upload {
+    Send,
+    Pause,
+    Abort,
+}
+
+// Dropping a send future/response is not sufficient to abort a background
+// HTTP/1 upload after early response headers. Stop its producer explicitly.
+struct UploadGuard(watch::Sender<Upload>);
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        self.0.send_replace(Upload::Abort);
+    }
+}
+
+fn upload(bytes: Vec<u8>) -> (Body, UploadGuard) {
+    let (tx, rx) = watch::channel(Upload::Send);
+    let stream =
+        futures_util::stream::unfold((Bytes::from(bytes), rx), |(mut bytes, mut rx)| async move {
+            if bytes.is_empty() {
+                return None;
+            }
+            // Bound each write and give the connection task an opportunity
+            // to read a response even while the socket is writable.
+            tokio::task::yield_now().await;
+            let sending = match rx.wait_for(|state| *state != Upload::Pause).await {
+                Ok(state) => *state == Upload::Send,
+                Err(_) => false,
+            };
+            let chunk = if sending {
+                Ok(bytes.split_to(bytes.len().min(8192)))
+            } else {
+                bytes = Bytes::new();
+                Err(std::io::Error::other("upload aborted"))
+            };
+            Some((chunk, (bytes, rx)))
+        });
+    let frames = futures_util::StreamExt::map(stream, |chunk| chunk.map(Frame::data));
+    (StreamBody::new(frames).boxed_unsync(), UploadGuard(tx))
+}
+
+impl Connection {
+    #[cfg(test)]
+    fn new(dns: Dns) -> anyhow::Result<Self> {
+        Self::with_proxy(dns, None)
+    }
+
+    fn with_proxy(dns: Dns, matcher: Option<Arc<Matcher>>) -> anyhow::Result<Self> {
+        Self::with_tls(
+            dns,
+            matcher,
+            hyper_rustls::HttpsConnectorBuilder::new().with_webpki_roots(),
+        )
+    }
+
+    fn with_tls(
+        dns: Dns,
+        matcher: Option<Arc<Matcher>>,
+        tls: hyper_rustls::HttpsConnectorBuilder<hyper_rustls::builderstates::WantsSchemes>,
+    ) -> anyhow::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let observer = HeaderObserver::default();
+        let mut tcp = HttpConnector::new_with_resolver(dns);
+        tcp.enforce_http(false);
+        tcp.set_nodelay(true);
+        let inner = tls
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(ProxyConnector {
+                tcp: TcpConnector {
+                    inner: tcp,
+                    observer: observer.clone(),
+                },
+                matcher: matcher.clone(),
+            });
+        let client = Client::builder(TokioExecutor::new())
+            .retry_canceled_requests(false)
+            .build(ObservedConnector {
+                inner,
+                observer: observer.clone(),
+            });
+        Ok(Self {
+            client,
+            observer,
+            matcher,
+            runtime,
+        })
+    }
+
+    fn shutdown(self) {
+        drop(self.client);
+        // Current-thread runtime shutdown synchronously drops spawned async
+        // tasks and shuts down I/O drivers. Hickory DNS and HTTP/TLS I/O use
+        // async tasks, not blocking getaddrinfo. Do not wait indefinitely for
+        // blocking work (which this transport must not spawn).
+        self.runtime.shutdown_background();
+    }
+}
+
+impl Transport {
+    fn connection(loopback: bool) -> anyhow::Result<Connection> {
+        Connection::with_proxy(
+            Dns::system(),
+            (!loopback).then(|| Arc::new(Matcher::from_system())),
+        )
+    }
+
+    pub(super) fn new(loopback: bool) -> anyhow::Result<Self> {
+        Ok(Self {
+            loopback,
+            connection: RefCell::new(Some(Self::connection(loopback)?)),
+        })
+    }
+
+    pub(super) fn run<T>(
+        &self,
+        future: impl Future<Output = AttemptResult<T>>,
+    ) -> AttemptResult<T> {
+        // Rebuild lazily, so cancellation/failure does not pay for another
+        // client or mask the original error with an initialization failure.
+        if self.connection.borrow().is_none() {
+            *self.connection.borrow_mut() = Some(
+                Self::connection(self.loopback)
+                    .map_err(|_| Failure::terminal("cannot initialize provider HTTP client"))?,
+            );
+        }
+        let result = {
+            let connection = self.connection.borrow();
+            connection.as_ref().unwrap().runtime.block_on(async {
+                let result = future.await;
+                if result.is_ok() {
+                    // Let Hyper return a completed HTTP/1 connection to its
+                    // pool or process a dropped response before parking the
+                    // runtime. This is only a reuse opportunity on success.
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                result
+            })
+        };
+        if result.is_err() {
+            self.connection.borrow_mut().take().unwrap().shutdown();
+        }
+        result
+    }
+
+    pub(super) async fn request(
+        &self,
+        endpoint: &str,
+        key: Option<&str>,
+        bytes: Vec<u8>,
+        clock: &Clock<'_>,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> AttemptResult<Reply> {
+        let uri: Uri = endpoint
+            .parse()
+            .map_err(|_| Failure::terminal("invalid provider URL"))?;
+        let (client, observer, proxy) = {
+            let connection = self.connection.borrow();
+            let connection = connection
+                .as_ref()
+                .expect("request must run inside Transport::run");
+            let proxy = selected_proxy(connection.matcher.as_deref(), &uri)?;
+            (
+                connection.client.clone(),
+                connection.observer.clone(),
+                proxy,
+            )
+        };
+        let forwarded = uri.scheme_str() == Some("http") && proxy.is_some();
+        let len = bytes.len();
+        let (body, upload) = upload(bytes);
+        let mut req = Request::post(uri)
+            .header(header::ACCEPT, "text/event-stream")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, len);
+        if let Some(key) = key {
+            let mut authorization = header::HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| Failure::terminal("invalid provider request"))?;
+            authorization.set_sensitive(true);
+            req = req.header(header::AUTHORIZATION, authorization);
+        }
+        if forwarded && let Some(auth) = proxy.as_ref().and_then(Intercept::basic_auth) {
+            req = req.header(header::PROXY_AUTHORIZATION, auth.clone());
+        }
+        let mut req = req
+            .body(body)
+            .map_err(|_| Failure::terminal("invalid provider request"))?;
+        let capture = capture_connection(&mut req);
+        let headers = observer.begin(capture, clock.header_clock(), upload.0.clone(), len);
+        let result = clock.wait(client.request(req)).await;
+        let mut response = result?.map_err(|_| Failure::retry("provider request failed"))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            // Keep the observer guard active through the bounded detail
+            // read. Bytes already accepted by the OS may still be in flight.
+            upload.0.send_replace(Upload::Pause);
+            return Err(match status {
+                401 => Failure::terminal("provider HTTP 401; check NIB_API_KEY"),
+                // An HTTP forwarding proxy can echo its credentials in its
+                // own error body. Never expose untrusted proxy detail.
+                413 if forwarded => Failure::terminal("HTTP 413"),
+                413 => rejection_detail(&mut response, key, clock).await,
+                _ => Failure {
+                    reason: format!("provider HTTP {status}"),
+                    retry: status == 429 || status >= 500,
+                },
+            });
+        }
+        drop(headers);
+        let media_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match media_type.as_str() {
+            "text/event-stream" => decode::stream(&mut response, clock, emit).await,
+            "application/json" => decode::nonstream(&mut response, clock, emit).await,
+            _ => Err(Failure::retry("invalid provider response content type")),
+        }
+    }
+}
+
+fn selected_proxy(matcher: Option<&Matcher>, uri: &Uri) -> AttemptResult<Option<Intercept>> {
+    let proxy = matcher.and_then(|matcher| matcher.intercept(uri));
+    if proxy
+        .as_ref()
+        .is_some_and(|proxy| proxy.uri().scheme_str() != Some("http"))
+    {
+        Err(Failure::terminal(
+            "configured provider proxy scheme is unsupported by the HTTP transport",
+        ))
+    } else {
+        Ok(proxy)
+    }
+}
+
+async fn rejection_detail(
+    response: &mut Response<Incoming>,
+    key: Option<&str>,
+    clock: &Clock<'_>,
+) -> Failure {
+    const LIMIT: usize = 64 * 1024;
+    let mut bytes = Vec::new();
+    // Only retain a complete, bounded explanation, as before. Never include
+    // transport error text (which may include the URL).
+    loop {
+        match clock.wait(decode::chunk(response)).await {
+            Ok(Ok(Some(chunk))) if chunk.len() <= LIMIT - bytes.len() => {
+                // Error detail isn't model output or attempt data metrics.
+                if !chunk.is_empty() && clock.network_progress().is_err() {
+                    return Failure::terminal("HTTP 413");
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(Ok(None)) => break,
+            _ => return Failure::terminal("HTTP 413"),
+        }
+    }
+    let detail = String::from_utf8(bytes).unwrap_or_default();
+    let detail = match key.filter(|k| !k.is_empty()) {
+        Some(key) => detail.replace(key, "[redacted]"),
+        None => detail,
+    };
+    let detail: String = detail.chars().filter(|c| !c.is_control()).collect();
+    if detail.trim().is_empty() {
+        Failure::terminal("HTTP 413")
+    } else {
+        Failure::terminal(format!("HTTP 413: {}", detail.trim()))
+    }
+}

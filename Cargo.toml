@@ -6,10 +6,24 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+ctrlc = "3.5.4"
 rquickjs = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "3.6", default-features = false, features = ["json", "rustls"] }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio", "client-proxy", "client-proxy-system"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "webpki-tokio"] }
+hickory-resolver = "0.25"
+tower-service = "0.3"
+tokio = { version = "1", features = ["rt", "macros", "time", "net", "sync"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [profile.dev]
 debug = 1
