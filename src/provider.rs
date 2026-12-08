@@ -209,6 +209,22 @@ pub struct ChatCompletions {
     transport: transport::Transport,
 }
 
+/// A summary has a caller-planned output budget and no externally visible deltas.
+#[derive(Clone, Copy)]
+enum RequestMode {
+    Interactive,
+    Summary { max_tokens: u32 },
+}
+
+impl RequestMode {
+    fn summary_tokens(self) -> Option<u32> {
+        match self {
+            Self::Interactive => None,
+            Self::Summary { max_tokens } => Some(max_tokens),
+        }
+    }
+}
+
 impl ChatCompletions {
     #[cfg(test)]
     pub fn new(base_url: &str, model: String, key: Option<String>) -> Result<Self> {
@@ -319,6 +335,11 @@ impl ChatCompletions {
     }
 
     fn body(&self, messages: &[Message]) -> Result<Value> {
+        self.body_for(messages, RequestMode::Interactive)
+    }
+
+    fn body_for(&self, messages: &[Message], mode: RequestMode) -> Result<Value> {
+        let summary_tokens = mode.summary_tokens();
         let mut body = json!({
             "model": self.model,
             "messages": messages,
@@ -347,17 +368,23 @@ impl ChatCompletions {
             }
         }
         if self.wire.protocol != Protocol::ChatCompletions {
-            return wire::body(self, messages, &body["tools"][0]["function"]);
+            return wire::body(self, messages, &body["tools"][0]["function"], mode);
         }
-        if let Some(max) = self.wire.max_output {
+        let thinking = if summary_tokens.is_some() {
+            body.as_object_mut().unwrap().remove("tools");
+            Some(false)
+        } else {
+            self.thinking
+        };
+        if let Some(max) = summary_tokens.or(self.wire.max_output) {
             body["max_tokens"] = json!(max);
         }
         if self.deepseek
-            && let Some(on) = self.thinking
+            && let Some(on) = thinking
         {
             body["thinking"] = json!({"type": if on { "enabled" } else { "disabled" }});
         }
-        if self.thinking == Some(false) {
+        if thinking == Some(false) {
             if !self.deepseek {
                 body["reasoning_effort"] = json!("none");
             }
@@ -523,7 +550,12 @@ impl Provider for ChatCompletions {
         on_event: &mut dyn FnMut(StreamEvent),
         cancel: &AtomicBool,
     ) -> Result<Reply> {
-        self.complete_body(self.body(messages)?, on_event, cancel)
+        self.complete_body(
+            self.body(messages)?,
+            RequestMode::Interactive,
+            on_event,
+            cancel,
+        )
     }
 
     fn summarize(
@@ -532,23 +564,16 @@ impl Provider for ChatCompletions {
         max_tokens: u64,
         cancel: &AtomicBool,
     ) -> Result<Reply> {
-        let mut body = self.body(messages)?;
-        let object = body.as_object_mut().unwrap();
-        object.remove("tools");
-        object.remove("reasoning_effort");
-        match self.wire.protocol {
-            Protocol::ChatCompletions | Protocol::AnthropicMessages => {
-                if self.deepseek || self.wire.protocol == Protocol::AnthropicMessages {
-                    object.insert("thinking".into(), json!({"type":"disabled"}));
-                }
-                object.remove("output_config");
-                object.insert("max_tokens".into(), json!(max_tokens));
-            }
-            Protocol::Responses => {
-                object.remove("reasoning");
-            }
-        }
-        self.complete_body(body, &mut |_| {}, cancel)
+        // CompactPlan reserves at most 2048 tokens for the handoff. Protocols
+        // that cannot honor that exact cap encode their own minimum or length hint.
+        ensure!(
+            (1..=2048).contains(&max_tokens),
+            "invalid compaction summary budget"
+        );
+        let mode = RequestMode::Summary {
+            max_tokens: max_tokens as u32,
+        };
+        self.complete_body(self.body_for(messages, mode)?, mode, &mut |_| {}, cancel)
     }
 }
 
@@ -556,6 +581,7 @@ impl ChatCompletions {
     fn complete_body(
         &mut self,
         body: Value,
+        mode: RequestMode,
         on_event: &mut dyn FnMut(StreamEvent),
         cancel: &AtomicBool,
     ) -> Result<Reply> {
@@ -595,7 +621,9 @@ impl ChatCompletions {
                 }
                 Err(failure)
                     if !failure.retry
-                        || (visible && self.wire.provider != "codex")
+                        || (visible
+                            && matches!(mode, RequestMode::Interactive)
+                            && self.wire.provider != "codex")
                         || attempt == MAX_ATTEMPTS =>
                 {
                     bail!(failure.reason)
