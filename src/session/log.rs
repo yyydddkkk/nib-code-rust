@@ -328,6 +328,97 @@ impl Log {
         self.directory.join(format!("{}.images", self.id))
     }
 
+    pub fn output_directory(&self) -> Result<PathBuf> {
+        ensure!(valid_id(&self.id), "invalid Session ID");
+        let path = std::path::absolute(self.directory.join(format!("{}.outputs", self.id)))?;
+        ensure!(path.to_str().is_some(), "invalid output directory encoding");
+        Ok(path)
+    }
+
+    /// Publish exact recorded text before a replacement record can reference it.
+    #[cfg(unix)]
+    pub fn save_evidence(&self, text: &str) -> Result<()> {
+        use nix::{
+            errno::Errno,
+            fcntl::{OFlag, open, openat, renameat},
+            sys::stat::{Mode, mkdirat},
+            unistd::{UnlinkatFlags, unlinkat},
+        };
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            text.len() <= context::MAX_EVIDENCE_BYTES,
+            "recorded output exceeds limit"
+        );
+        let path = self.output_directory()?;
+        let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let parent = open(path.parent().unwrap(), flags, Mode::empty())?;
+        let name = path.file_name().unwrap();
+        match mkdirat(&parent, name, Mode::S_IRWXU) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let directory: File = openat(&parent, name, flags, Mode::empty())?.into();
+        let artifact = context::evidence_path(&path, text);
+        let name = artifact.file_name().unwrap();
+        match openat(
+            &directory,
+            name,
+            OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let file = File::from(fd);
+                let metadata = file.metadata()?;
+                ensure!(
+                    metadata.is_file()
+                        && metadata.nlink() == 1
+                        && metadata.len() == text.len() as u64,
+                    "invalid recorded output"
+                );
+                let mut existing = Vec::new();
+                (&file)
+                    .take(text.len() as u64 + 1)
+                    .read_to_end(&mut existing)?;
+                ensure!(existing == text.as_bytes(), "invalid recorded output");
+                file.sync_all()?;
+            }
+            Err(Errno::ENOENT) => {
+                let temporary = format!(".{}.tmp", id()?);
+                let temp = temporary.as_str();
+                let mut file: File = openat(
+                    &directory,
+                    temp,
+                    OFlag::O_WRONLY
+                        | OFlag::O_CREAT
+                        | OFlag::O_EXCL
+                        | OFlag::O_NOFOLLOW
+                        | OFlag::O_CLOEXEC,
+                    Mode::S_IRUSR | Mode::S_IWUSR,
+                )?
+                .into();
+                let result = (|| -> Result<()> {
+                    file.write_all(text.as_bytes())?;
+                    file.sync_all()?;
+                    renameat(&directory, temp, &directory, name)?;
+                    Ok(())
+                })();
+                if result.is_err() {
+                    let _ = unlinkat(&directory, temp, UnlinkatFlags::NoRemoveDir);
+                }
+                result?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        directory.sync_all()?;
+        File::from(parent).sync_all()?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub fn save_evidence(&self, _text: &str) -> Result<()> {
+        anyhow::bail!("recorded output storage is not supported on this platform yet")
+    }
+
     pub fn create(directory: &Path, mut header: Value, messages: &[Message]) -> Result<Self> {
         create_directory(directory)?;
         let id = id()?;

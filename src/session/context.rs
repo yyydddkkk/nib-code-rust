@@ -235,14 +235,73 @@ pub fn summary_request(history: &[Message], focus: &str) -> Vec<Message> {
     request
 }
 
+pub const MAX_EVIDENCE_BYTES: usize = 16 * 1024 * 1024;
+
+fn archivable(text: &str) -> bool {
+    (2048..=MAX_EVIDENCE_BYTES).contains(&text.len())
+}
+
+pub fn evidence_path(directory: &Path, text: &str) -> std::path::PathBuf {
+    let hash: String = digest(&SHA256, text.as_bytes()).as_ref()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    directory.join(format!("{hash}.txt"))
+}
+
+fn reference(directory: &Path, text: &str) -> String {
+    format!(
+        "[recorded output: {}]",
+        evidence_path(directory, text).display()
+    )
+}
+
+fn archive_preview(directory: &Path, text: &str) -> String {
+    let mut head = 256;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - 256;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "{}\n[{} bytes omitted by compaction; use tools.read to recover the recorded result]\n{}\n{}",
+        &text[..head],
+        tail - head,
+        &text[tail..],
+        reference(directory, text)
+    )
+}
+
+pub enum Plan {
+    Ready(CompactPlan),
+    TooFewSteps,
+    NoRoom,
+}
+
 pub struct CompactPlan {
     pub cut: usize,
+    end: usize,
     pub limit: u64,
     pub summary_tokens: u64,
-    pub pinned: Option<usize>,
+    pinned: Option<usize>,
+    // Only retained results have previews; originals stay in committed history.
+    previews: Vec<(usize, String)>,
 }
+
+pub struct Replacement {
+    pub messages: Vec<Message>,
+    pub evidence: Vec<usize>,
+}
+
 impl CompactPlan {
-    pub fn new(history: &[Message], pending: &[Message], window: u64) -> Option<Self> {
+    pub fn plan(
+        history: &[Message],
+        pending: &[Message],
+        window: u64,
+        directory: Option<&Path>,
+    ) -> Plan {
         let ends: Vec<_> = history
             .iter()
             .enumerate()
@@ -252,9 +311,9 @@ impl CompactPlan {
             })
             .collect();
         if ends.len() < 3 {
-            return None;
+            return Plan::TooFewSteps;
         }
-        let end = *ends.last()?;
+        let end = *ends.last().unwrap();
         let pinned = if pending
             .iter()
             .chain(&history[end..])
@@ -264,31 +323,32 @@ impl CompactPlan {
         } else {
             history[1..end].iter().rposition(|m| matches!(m, Message::User { content, .. } if !content.starts_with(SUMMARY_PREFIX))).map(|i| i + 1)
         };
-        let limit = (estimate(history).saturating_sub(1))
-            .min(window / 2)
-            .min((window - window / 4 - 1).saturating_sub(estimate(pending)));
+        let pending_tokens = estimate(pending);
+        let limit = estimate(history).saturating_sub(1).min(window / 2).min(
+            (window - window / 4)
+                .saturating_sub(1)
+                .saturating_sub(pending_tokens),
+        );
         let fixed = estimate(&history[..1])
             + estimate(&history[end..])
             + pinned.map_or(0, |i| estimate(&history[i..i + 1]))
             + 16;
-        let available = limit.checked_sub(fixed)?;
+        let available = limit.saturating_sub(fixed);
         let conversation = estimate(&history[1..end]);
         let summary_tokens = (window.min(conversation) / 8)
             .clamp(32, 2048)
             .min(available);
         if summary_tokens < 32 {
-            return None;
+            return Plan::NoRoom;
         }
         let mut cut = end;
         let goal = window / 10;
         let fixed = fixed
             .saturating_add(summary_tokens)
-            .saturating_add(estimate(pending));
+            .saturating_add(pending_tokens);
         let recent_target = if fixed < goal { goal - fixed } else { 2048 };
         let mut remaining = (available - summary_tokens).min(recent_target).min(16_384);
-        // Retain a contiguous suffix by message groups, not just Step ends.
-        // A user request can fit even when the preceding Step cannot. A Run's
-        // assistant and all its tool results must always travel together.
+        let mut previews = Vec::new();
         for start in (ends[0]..end).rev() {
             if matches!(history[start], Message::Tool { .. }) {
                 continue;
@@ -298,21 +358,46 @@ impl CompactPlan {
             } else {
                 0
             };
-            let cost = estimate(&history[start..cut]).saturating_sub(credit);
+            let mut cost = estimate(&history[start..cut]).saturating_sub(credit);
+            let prior = previews.len();
+            if cost > remaining
+                && let Some(directory) = directory
+            {
+                for (i, message) in history.iter().enumerate().take(cut).skip(start) {
+                    if let Message::Tool { content, .. } = message
+                        && archivable(content)
+                    {
+                        let preview = archive_preview(directory, content);
+                        if preview.len() < content.len() {
+                            cost -= (content.len() / 3 - preview.len() / 3) as u64;
+                            previews.push((i, preview));
+                        }
+                    }
+                }
+            }
             if cost > remaining {
+                previews.truncate(prior);
                 break;
             }
             remaining -= cost;
             cut = start;
         }
-        Some(Self {
+        Plan::Ready(Self {
             cut,
+            end,
             limit,
             summary_tokens,
             pinned,
+            previews,
         })
     }
-    pub fn replacement(&self, history: &[Message], summary: &str) -> Result<Vec<Message>> {
+
+    pub fn replacement(
+        self,
+        history: &[Message],
+        summary: &str,
+        directory: Option<&Path>,
+    ) -> Result<Replacement> {
         ensure!(!summary.trim().is_empty(), "empty compaction summary");
         let mut result = vec![
             history[0].clone(),
@@ -324,11 +409,125 @@ impl CompactPlan {
         if let Some(i) = self.pinned.filter(|&i| i < self.cut) {
             result.push(history[i].clone());
         }
-        result.extend_from_slice(&history[self.cut..]);
+        let mut evidence = Vec::new();
+        let mut previews = self.previews;
+        previews.sort_unstable_by_key(|(i, _)| *i);
+        let mut previews = previews.into_iter().peekable();
+        for (i, message) in history.iter().enumerate().skip(self.cut) {
+            if previews.peek().is_some_and(|(index, _)| *index == i) {
+                let (_, content) = previews.next().unwrap();
+                let Message::Tool { tool_call_id, .. } = message else {
+                    unreachable!()
+                };
+                result.push(Message::Tool {
+                    tool_call_id: tool_call_id.clone(),
+                    content,
+                });
+                evidence.push(i);
+            } else {
+                result.push(message.clone());
+            }
+        }
+        let tokens = estimate(&result);
         ensure!(
-            estimate(&result) <= self.limit,
+            tokens <= self.limit,
             "compaction summary exceeds context budget"
         );
-        Ok(result)
+        if self.cut == self.end
+            && let Some(directory) = directory
+        {
+            let recent: Vec<_> = (1..self.cut).rev().filter(|&i| {
+                matches!(&history[i], Message::Tool { content, .. } if archivable(content))
+            }).take(3).collect();
+            if !recent.is_empty() {
+                let Message::User { content, .. } = &mut result[1] else {
+                    unreachable!()
+                };
+                let mut handoff = content.clone();
+                handoff.push_str("\n\nRecent tool results (read as needed with tools.read):");
+                for &i in &recent {
+                    let Message::Tool { content, .. } = &history[i] else {
+                        unreachable!()
+                    };
+                    handoff.push('\n');
+                    handoff.push_str(&reference(directory, content));
+                }
+                let delta = (handoff.len() / 3 - content.len() / 3) as u64;
+                if delta <= self.limit - tokens {
+                    *content = handoff;
+                    evidence.extend(recent);
+                }
+            }
+        }
+        Ok(Replacement {
+            messages: result,
+            evidence,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_references_only_three_recent_results_and_only_if_they_fit() {
+        let directory = Path::new("/fixture/sessions/a.outputs");
+        let mut history = vec![Message::System {
+            content: "system".into(),
+        }];
+        for i in 0..5 {
+            history.push(Message::Tool {
+                tool_call_id: i.to_string(),
+                content: format!("{i}{}", "x".repeat(3072)),
+            });
+        }
+        let plan = |limit| CompactPlan {
+            cut: history.len(),
+            end: history.len(),
+            limit,
+            summary_tokens: 32,
+            pinned: None,
+            previews: vec![],
+        };
+        let with = plan(1024)
+            .replacement(&history, "summary", Some(directory))
+            .unwrap();
+        assert_eq!(with.evidence, vec![5, 4, 3]);
+        let Message::User { content, .. } = &with.messages[1] else {
+            unreachable!()
+        };
+        assert_eq!(content.matches("[recorded output: ").count(), 3);
+        assert!(content.contains("Recent tool results (read as needed with tools.read):"));
+        let without = plan(estimate(&with.messages) - 1)
+            .replacement(&history, "summary", Some(directory))
+            .unwrap();
+        assert!(without.evidence.is_empty());
+        assert!(
+            matches!(&without.messages[1], Message::User { content, .. } if content == "Earlier session summary:\nsummary")
+        );
+        assert!(
+            plan(estimate(&without.messages) - 1)
+                .replacement(&history, "summary", Some(directory))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn evidence_bounds_hash_and_utf8_preview() {
+        assert!(!archivable(&"x".repeat(2047)));
+        assert!(archivable(&"x".repeat(2048)));
+        assert!(archivable(&"x".repeat(MAX_EVIDENCE_BYTES)));
+        assert!(!archivable(&"x".repeat(MAX_EVIDENCE_BYTES + 1)));
+        let directory = Path::new("/fixture");
+        assert_eq!(
+            evidence_path(directory, "abc"),
+            directory.join("ba7816bf8f01cfea414140de5dae2223.txt")
+        );
+        let text = "界".repeat(1000);
+        let preview = archive_preview(directory, &text);
+        assert!(preview.starts_with(&"界".repeat(85)));
+        assert!(preview.contains("[2490 bytes omitted by compaction;"));
+        assert!(!preview.contains('\u{fffd}'));
     }
 }
