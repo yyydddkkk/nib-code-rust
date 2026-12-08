@@ -14,7 +14,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 fn main() -> ExitCode {
@@ -34,7 +34,7 @@ fn entry() -> Result<()> {
             println!("nib-rust {}", env!("CARGO_PKG_VERSION"))
         }
         Some("--help" | "-h") if args.len() == 1 => println!(
-            "nib-rust\n\nUsage: nib [ask [--json] [--effort <level>] <prompt> | js <code> | --version]\n\nnib login [service] [--device]\nnib logout <service>\nnib config show\n\nProvider: NIB_BASE_URL, NIB_MODEL, NIB_API_KEY"
+            "nib-rust\n\nUsage: nib [ask [--json] [--effort <level>] [-c | --resume <id>] <prompt> | -c | --resume <id> | js <code> | --version]\n\nnib login [service] [--device]\nnib logout <service>\nnib config show\n\nProvider: NIB_BASE_URL, NIB_MODEL, NIB_API_KEY"
         ),
         Some("login") => {
             nib::auth::cli::login(&env::vars().collect(), &args[1..], cancellation()?.as_ref())?
@@ -61,7 +61,7 @@ fn entry() -> Result<()> {
         Some("ask") => {
             let options = AskOptions::parse(&args[1..])?;
             let cancel = cancellation()?;
-            let connected = connect(options.effort.as_deref());
+            let connected = connect(options.effort.as_deref(), options.resume.as_ref());
             let (mut session, effort) = match connected {
                 Ok(value) => value,
                 Err(error) if options.json => {
@@ -73,54 +73,77 @@ fn entry() -> Result<()> {
                 Err(error) => return Err(error),
             };
             if options.json {
-                // Prototype identifier; persistence and resume are owned by session-log.
-                let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-                    ^ u128::from(std::process::id());
-                emit(json!({"start": {"session_id": format!("{id:032x}")}}));
+                emit(json!({"start": {"session_id": session.id()}}));
             }
             let mut stats = TurnStats::default();
             let answer = session.turn(options.prompt, &cancel, &mut stats, |event| {
                 if options.json {
                     json_event(event, &effort);
-                } else if let SessionEvent::RunEnd(result) = event {
-                    show_run(result);
+                } else {
+                    show_session_event(event);
                 }
             });
             match answer {
                 Ok(answer) if options.json => emit(
-                    json!({"end": {"text": answer, "usage": stats.usage, "steps": stats.steps}}),
+                    json!({"end": {"text": answer, "usage": stats.usage, "steps": stats.steps, "timing":stats.timing}}),
                 ),
                 Ok(answer) => println!("{}", terminal_text(&answer)),
                 Err(error) if options.json => {
                     emit(
-                        json!({"error": {"message": format!("{error:#}"), "usage": stats.usage, "steps": stats.steps}}),
+                        json!({"error": {"message": format!("{error:#}"), "usage": stats.usage, "steps": stats.steps, "timing":stats.timing}}),
                     );
                     std::process::exit(1);
                 }
                 Err(error) => return Err(error),
             }
         }
-        None => interactive(connect(None)?.0, cancellation()?)?,
+        None => interactive(connect(None, None)?.0, cancellation()?)?,
+        Some("-c" | "--continue") if args.len() == 1 => {
+            interactive(connect(None, Some(&Resume::Latest))?.0, cancellation()?)?
+        }
+        Some("--resume") if args.len() == 2 => interactive(
+            connect(None, Some(&Resume::Id(args[1].clone())))?.0,
+            cancellation()?,
+        )?,
         _ => bail!("invalid arguments; see --help"),
     }
     Ok(())
+}
+
+enum Resume {
+    Latest,
+    Id(String),
 }
 
 struct AskOptions {
     prompt: String,
     json: bool,
     effort: Option<String>,
+    resume: Option<Resume>,
 }
 
 impl AskOptions {
     fn parse(args: &[String]) -> Result<Self> {
         let mut json = false;
         let mut effort = None;
+        let mut resume = None;
         let mut prompt = Vec::new();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--json" => json = true,
+                "-c" | "--continue" => {
+                    ensure!(resume.is_none(), "duplicate resume option");
+                    resume = Some(Resume::Latest);
+                }
+                "--resume" => {
+                    ensure!(resume.is_none(), "duplicate resume option");
+                    resume = Some(Resume::Id(
+                        args.next()
+                            .context("--resume requires a Session ID")?
+                            .clone(),
+                    ));
+                }
                 "--effort" => {
                     effort = Some(args.next().context("--effort requires a value")?.clone())
                 }
@@ -150,6 +173,7 @@ impl AskOptions {
             prompt,
             json,
             effort,
+            resume,
         })
     }
 }
@@ -192,8 +216,21 @@ fn effective_config(effort: Option<&str>) -> Result<nib::config::Resolved> {
     config::load(&env, &config::home(&env)?, effort)
 }
 
-fn connect(effort: Option<&str>) -> Result<(Session<ChatCompletions>, String)> {
-    let cfg = effective_config(effort)?;
+fn connect(effort: Option<&str>, resume: Option<&Resume>) -> Result<(Session<ChatCompletions>, String)> {
+    let home = nib::config::home(&env::vars().collect())?;
+    let cwd = env::current_dir()?;
+    let directory = home.join("sessions");
+    let resumed = match resume {
+        Some(Resume::Latest) => Some(session::log::Log::resume(&directory, &session::log::Log::latest(&directory, &cwd)?)?),
+        Some(Resume::Id(id)) => Some(session::log::Log::resume(&directory, id)?),
+        None => None,
+    };
+    let mut cfg = effective_config(effort)?;
+    if let Some((log, _)) = &resumed {
+        ensure!(log.header["provider"] == cfg.provider, "resumed provider differs from selected provider");
+        cfg.model = log.header["model"].as_str().context("missing Session model")?.to_owned();
+    }
+    let model = cfg.model.clone();
     ensure!(
         cfg.credential.source.available() || cfg.provider == "chat_completions",
         "No provider · run nib login"
@@ -209,9 +246,9 @@ fn connect(effort: Option<&str>) -> Result<(Session<ChatCompletions>, String)> {
         provider: cfg.provider.clone(), protocol, custom_run: cfg.custom_run,
         account_id: cfg.credential.tokens.as_ref().map(|t| t.account_id.clone()),
         cache_key: format!("rust-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()),
-        reasoning_summary: cfg.reasoning_summary == nib::config::Summary::Auto,
+        reasoning_summary: matches!(cfg.reasoning_summary, nib::config::Summary::Auto),
         fast: cfg.codex_fast,
-        codex_websocket: cfg.codex_transport == nib::config::CodexTransport::Websocket,
+        codex_websocket: matches!(cfg.codex_transport, nib::config::CodexTransport::Websocket),
         max_output: cfg.max_output, key_hint: cfg.key_hint().to_owned(),
     };
     let mut provider = ChatCompletions::resolved(&cfg.base_url, cfg.model, key, wire)?;
@@ -231,7 +268,13 @@ fn connect(effort: Option<&str>) -> Result<(Session<ChatCompletions>, String)> {
         content: Duration::from_secs(cfg.limits.stream_content_timeout_s),
         request: Duration::from_secs(cfg.limits.request_timeout_s),
     })?;
-    Ok((Session::new(provider), effort))
+    let session = Session::open(provider, session::Settings {
+        home, cwd, model, provider: cfg.provider, effort: effort.clone(),
+        context_window: cfg.context_window,
+        max_steps: cfg.limits.max_steps.map(usize::try_from).transpose()?,
+        tune: env::var("NIB_TUNE").unwrap_or_default(),
+    }, resumed)?;
+    Ok((session, effort))
 }
 
 fn interactive(mut session: Session<ChatCompletions>, cancel: Arc<AtomicBool>) -> Result<()> {
@@ -251,10 +294,10 @@ fn interactive(mut session: Session<ChatCompletions>, cancel: Arc<AtomicBool>) -
         cancel.store(false, Ordering::Release);
         match line.trim_end_matches(['\r', '\n']) {
             "/quit" => break,
-            "/new" => session.reset(),
+            "/new" => session.reset()?,
             s if s.trim().is_empty() => {}
             s => match session.turn(s.into(), &cancel, &mut TurnStats::default(), |event| {
-                if let SessionEvent::RunEnd(result) = event {
+                if let SessionEvent::RunEnd { result, .. } = event {
                     show_run(result);
                 }
             }) {
@@ -295,20 +338,21 @@ fn json_event(event: SessionEvent<'_>, effort: &str) {
             debug_assert!(index <= 256 && bytes > 0);
         }
         SessionEvent::RunStart(code) => emit(json!({"run_start": code})),
-        SessionEvent::RunEnd(result) => {
-            let mut output = result.logs.clone();
-            if let Some(value) = &result.value {
-                output.push_str("result: ");
-                output.push_str(value);
-            }
-            if let Some(error) = &result.error {
-                output.push_str(error);
-            }
+        SessionEvent::RunEnd { result, output } => {
             emit(
-                json!({"run_end": {"ok": result.ok, "output": output, "changes": [], "tool_summary": {"counts": [], "omitted": 0, "files": []}}}),
+                json!({"run_end": {"ok": result.ok, "output": output, "changes": [], "tool_summary": {"counts": [], "omitted": 0, "failures": 0, "files": []}}}),
             );
         }
         SessionEvent::Usage(usage) => emit(json!({"usage": usage})),
+        SessionEvent::Notice(text) => emit(json!({"notice":text})),
+    }
+}
+
+fn show_session_event(event: SessionEvent<'_>) {
+    match event {
+        SessionEvent::RunEnd { result, .. } => show_run(result),
+        SessionEvent::Notice(text) => eprintln!("{text}"),
+        _ => {}
     }
 }
 

@@ -161,6 +161,16 @@ pub trait Provider {
         on_event: &mut dyn FnMut(StreamEvent),
         cancel: &AtomicBool,
     ) -> Result<Reply>;
+
+    /// Context summarization: implementations should disable tools and bound output.
+    fn summarize(
+        &mut self,
+        messages: &[Message],
+        _max_tokens: u64,
+        cancel: &AtomicBool,
+    ) -> Result<Reply> {
+        self.complete(messages, &mut |_| {}, cancel)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -508,8 +518,39 @@ impl Provider for ChatCompletions {
         on_event: &mut dyn FnMut(StreamEvent),
         cancel: &AtomicBool,
     ) -> Result<Reply> {
+        self.complete_body(self.body(messages)?, on_event, cancel)
+    }
+
+    fn summarize(
+        &mut self,
+        messages: &[Message],
+        max_tokens: u64,
+        cancel: &AtomicBool,
+    ) -> Result<Reply> {
+        let mut body = self.body(messages)?;
+        let object = body.as_object_mut().unwrap();
+        object.remove("tools");
+        object.remove("reasoning_effort");
+        match self.wire.protocol {
+            Protocol::ChatCompletions | Protocol::AnthropicMessages => {
+                if self.deepseek || self.wire.protocol == Protocol::AnthropicMessages { object.insert("thinking".into(), json!({"type":"disabled"})); }
+                object.remove("output_config");
+                object.insert("max_tokens".into(), json!(max_tokens));
+            }
+            Protocol::Responses => { object.remove("reasoning"); }
+        }
+        self.complete_body(body, &mut |_| {}, cancel)
+    }
+}
+
+impl ChatCompletions {
+    fn complete_body(
+        &mut self,
+        body: Value,
+        on_event: &mut dyn FnMut(StreamEvent),
+        cancel: &AtomicBool,
+    ) -> Result<Reply> {
         check_cancel(cancel).map_err(|e| anyhow::anyhow!(e.reason))?;
-        let body = self.body(messages)?;
         let step_started = Instant::now();
         let mut immediate_used = false;
         for attempt in 1..=MAX_ATTEMPTS {

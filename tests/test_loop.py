@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import threading
+import tempfile
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -47,7 +48,15 @@ class LoopTest(unittest.TestCase):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
-        self.env = dict(os.environ, NIB_BASE_URL=f"http://127.0.0.1:{self.server.server_port}/v1", NIB_MODEL="mock", NIB_API_KEY="test-only", NO_PROXY="127.0.0.1")
+        temporary = tempfile.TemporaryDirectory(prefix="nib-loop-")
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name).resolve()
+        self.cwd = self.tmp / "cwd"
+        self.cwd.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("NIB_", "OPENAI_", "CODEX_", "DEEPSEEK_", "ANTHROPIC_"))}
+        self.env.update(HOME=str(self.tmp), USERPROFILE=str(self.tmp), NIB_HOME=str(self.tmp / "nib"),
+                        NIB_BASE_URL=f"http://127.0.0.1:{self.server.server_port}/v1", NIB_MODEL="mock",
+                        NIB_API_KEY="test-only", NO_PROXY="127.0.0.1")
 
     def tearDown(self):
         self.server.shutdown()
@@ -55,7 +64,7 @@ class LoopTest(unittest.TestCase):
         self.thread.join()
 
     def invoke(self, *args, text=None):
-        return subprocess.run([str(BIN), *args], input=text, text=True, capture_output=True, env=self.env, timeout=30)
+        return subprocess.run([str(BIN), *args], input=text, text=True, capture_output=True, env=self.env, cwd=self.cwd, timeout=30)
 
     def test_run_and_final_answer(self):
         self.replies.extend([run_call("console.log('计算'); 6 * 7"), answer("The answer is 42.")])
