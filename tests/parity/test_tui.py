@@ -25,11 +25,12 @@ if os.name == "posix":
 
 
 class Terminal:
-    def __init__(self, root, env):
+    def __init__(self, root, env, args=()):
+        self.root, self.env = root, env
         self.master, self.slave = pty.openpty()
         self.size(120, 32)
         self.before = termios.tcgetattr(self.slave)
-        self.child = subprocess.Popen([str(BIN)], cwd=root, env=env, stdin=self.slave,
+        self.child = subprocess.Popen([str(BIN), *args], cwd=root, env=env, stdin=self.slave,
                                       stdout=self.slave, stderr=self.slave)
         self.data = bytearray()
         self.width, self.height = 120, 32
@@ -68,6 +69,21 @@ class Terminal:
     def expect(self, text):
         self.wait(lambda: self.shown(text), text)
 
+    @contextlib.contextmanager
+    def resume(self, *args):
+        self.quit()
+        resumed = Terminal(self.root, self.env, args)
+        try:
+            resumed.expect("Ask about this project")
+            yield resumed
+        finally:
+            resumed.close()
+
+    def quit(self):
+        if self.child.poll() is None:
+            self.send("/quit\r")
+            self.child.wait(timeout=5)
+
     def close(self):
         try:
             if self.child.poll() is None:
@@ -105,7 +121,8 @@ def fixture(replies):
         home = Path(tmp) / "home"
         home.mkdir()
         env = {k: v for k, v in os.environ.items() if not k.startswith(("NIB_", "XDG_"))}
-        env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), NIB_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
+        env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), NIB_HOME=str(home / '.nib'),
+                   CODEX_HOME=str(home / '.codex'), NIB_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
                    NIB_MODEL="mock-view-model", NIB_API_KEY="test-only", NO_PROXY="127.0.0.1",
                    TERM="xterm-256color", TERM_PROGRAM="Apple_Terminal")
         terminal = Terminal(root, env)
@@ -129,6 +146,83 @@ def mouse(button, col, row, release=False):
 
 @unittest.skipUnless(os.name == "posix", "PTY fixtures require POSIX; Windows native runner pending")
 class TuiTest(unittest.TestCase):
+    def assert_restored_terminal(self, t):
+        t.child.wait(timeout=5)
+        self.assertEqual(t.child.returncode, 0)
+        self.assertEqual(termios.tcgetattr(t.slave), t.before)
+        for marker in (b"\x1b[?1049l", b"\x1b[?2004l", b"\x1b[?1000l", b"\x1b[?25h"):
+            self.assertIn(marker, t.read())
+
+    def test_resume_transcript_and_input_history(self):
+        payload = "multiline 中文\n" * 6 + "paste-tail"
+        with fixture([answer("First durable answer"), answer("Second durable answer"),
+                      answer("Third durable answer")]) as (t, _, requests):
+            t.send("\x1b[200~" + payload + "\x1b[201~\r")
+            t.expect("First durable answer")
+            t.send("Second durable prompt\r")
+            t.expect("Second durable answer")
+            log = next(Path(t.env["NIB_HOME"]).joinpath("sessions").glob("*.jsonl"))
+            before = log.read_bytes()
+            with t.resume("--resume", log.stem) as r:
+                self.assert_restored_terminal(t)
+                r.expect("First durable answer")
+                r.expect("Second durable answer")
+                self.assertEqual(log.read_bytes(), before)
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(sum("Second durable answer" in line for line in r.rows()), 1)
+                r.send("unsent draft")
+                r.send("\x1b[A")
+                r.wait(lambda: "Second durable prompt" in r.rows()[-2], "latest input")
+                r.send("\x1b[A")
+                r.wait(lambda: "[Pasted #1" in r.rows()[-2], "older paste recalled")
+                r.send("\x1b[B\x1b[B")
+                r.wait(lambda: "unsent draft" in r.rows()[-2], "draft restored")
+                r.send("\x1b[A\x1b[A\r")
+                r.expect("Third durable answer")
+                self.assertEqual(requests[-1]["messages"][-1]["content"], payload)
+                r.send("\x04")
+                self.assert_restored_terminal(r)
+
+    def test_resume_notices_and_run_preview(self):
+        with fixture([]) as (t, _, requests):
+            log = next(Path(t.env["NIB_HOME"]).joinpath("sessions").glob("*.jsonl"))
+            # A committed synthetic record: no execution or provider request on resume.
+            result = "\n".join(f"result-line-{i:02}" for i in range(25))
+            record = {"from": 1, "messages": [
+                {"role": "user", "content": "remember this"},
+                {"role": "assistant", "content": "waiting notice", "waiting": True,
+                 "reasoning_content": "private reasoning"},
+                {"role": "assistant", "tool_calls": [
+                    {"id": "one", "type": "function", "function": {
+                        "name": "run", "arguments": json.dumps({"code": "recorded script"})}}]},
+                {"role": "tool", "tool_call_id": "one", "content": result, "run_ok": True},
+                {"role": "assistant", "content": "final committed text"},
+                {"role": "user", "source": "undo", "content": "undo notice"},
+            ]}
+            t.quit()
+            with log.open("ab") as out:
+                out.write((json.dumps(record) + "\n").encode())
+                out.write(b'{"from":7,"messages":[{"role":"user","content":"uncommitted"}]}')
+            with t.resume("-c") as r:
+                r.expect("waiting notice")
+                r.expect("undo notice")
+                r.expect("final committed text")
+                self.assertFalse(r.shown("private reasoning"))
+                self.assertFalse(r.shown("uncommitted"))
+                self.assertFalse(r.shown("result-line-00"))
+                r.send("\x1b[A")
+                r.wait(lambda: "remember this" in r.rows()[-2], "notice excluded from recall")
+                r.send("\x15\x0f")
+                r.expect("Preview · first 20 of 25 lines")
+                r.expect("result-line-19")
+                self.assertFalse(r.shown("result-line-20"))
+                row = next(i for i, line in enumerate(r.rows()) if "Show full result" in line)
+                r.send(mouse(0, 8, row) + mouse(0, 8, row, True))
+                r.expect("result-line-24")
+                self.assertEqual(requests, [])
+                r.child.send_signal(signal.SIGHUP)
+                self.assert_restored_terminal(r)
+
     def test_at_files(self):
         with fixture([answer("done")]) as (t, root, requests):
             (root / "src").mkdir()
@@ -304,6 +398,19 @@ class TuiTest(unittest.TestCase):
             self.assertFalse(t.shown("out-two"))
             t.send("\x0f")
             t.expect("out-two")
+            live_rows = [line.strip() for line in t.rows() if line.strip()]
+            with t.resume("-c") as r:
+                r.expect("second-done")
+                self.assertFalse(r.shown("out-one"))
+                self.assertFalse(r.shown("out-two"))
+                row = next(i for i, line in enumerate(r.rows()) if line.strip() == "Run")
+                r.send(mouse(0, 4, row) + mouse(0, 4, row, True))
+                r.expect("out-one")
+                r.send("\x0f")
+                r.expect("out-two")
+                for marker in ("out-one", "out-two", "result: 42", "result: 43", "first-done", "second-done"):
+                    self.assertEqual([line for line in live_rows if marker in line],
+                                     [line.strip() for line in r.rows() if marker in line])
 
 
 if __name__ == "__main__":

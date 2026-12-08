@@ -1,5 +1,6 @@
 use super::{
     editor::{clean, fit, wrap},
+    history::{History, ordinary_user},
     markdown::{dim, render},
 };
 use crate::{
@@ -18,6 +19,7 @@ pub enum Event {
     Reasoning,
     Arguments,
     Retry(String),
+    Notice(String),
     RunStart(String),
     RunEnd {
         ok: bool,
@@ -45,26 +47,59 @@ impl Event {
                 attempt, reason, ..
             }) => Self::Retry(format!("Retrying · attempt {attempt}/5 · {reason}")),
             SessionEvent::RunStart(code) => Self::RunStart(code.into()),
-            SessionEvent::RunEnd { result, .. } => {
-                let mut parts = vec![result.logs.clone()];
-                if let Some(v) = &result.value {
-                    parts.push(format!("result: {v}"));
-                }
-                if let Some(e) = &result.error {
-                    parts.push(e.clone());
-                }
-                if result.truncated {
-                    parts.push("Run output truncated".into());
-                }
-                Self::RunEnd {
-                    ok: result.ok,
-                    output: parts.join("\n"),
-                }
-            }
+            SessionEvent::RunEnd { result, .. } => Self::RunEnd {
+                ok: result.ok,
+                output: run_output(
+                    &result.logs,
+                    result.value.as_deref(),
+                    result.error.as_deref(),
+                    result.truncated,
+                ),
+            },
             SessionEvent::Usage(u) => Self::Usage(u.clone()),
+            SessionEvent::Notice(s) => Self::Notice(s.into()),
             _ => return None,
         })
     }
+}
+
+// The live event and the persisted envelope share the same display formatting.
+fn run_output(logs: &str, value: Option<&str>, error: Option<&str>, truncated: bool) -> String {
+    let mut parts = vec![logs.to_owned()];
+    if let Some(v) = value {
+        parts.push(format!("result: {v}"));
+    }
+    if let Some(e) = error {
+        parts.push(e.into());
+    }
+    if truncated {
+        parts.push("Run output truncated".into());
+    }
+    parts.join("\n")
+}
+
+fn restored_output(message: &serde_json::Value) -> (bool, String) {
+    let content = message["content"].as_str().unwrap_or("");
+    // A Step-limit hint may follow the JSON envelope. It is model context,
+    // not part of the Run preview; parse just the first complete JSON value.
+    let envelope = serde_json::Deserializer::from_str(content)
+        .into_iter::<serde_json::Value>()
+        .next()
+        .and_then(Result::ok);
+    if let Some(v) = envelope
+        && let (Some(ok), Some(truncated)) = (v["ok"].as_bool(), v["truncated"].as_bool())
+    {
+        return (
+            ok,
+            run_output(
+                v["logs"].as_str().unwrap_or(""),
+                v["value"].as_str(),
+                v["error"].as_str(),
+                truncated,
+            ),
+        );
+    }
+    (message["run_ok"].as_bool().unwrap_or(true), content.into())
 }
 
 enum Block {
@@ -75,6 +110,7 @@ enum Block {
         output: Option<String>,
         ok: bool,
         open: bool,
+        full: bool,
     },
     Notice(String),
     Failure {
@@ -95,9 +131,14 @@ impl Block {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Toggle {
+    Block(usize),
+    FullResult(usize),
+}
 pub struct Row {
     pub line: Line<'static>,
-    pub toggle: Option<usize>,
+    pub toggle: Option<Toggle>,
 }
 struct Entry {
     block: Block,
@@ -148,6 +189,52 @@ impl Model {
             self.new_output = true;
         }
         i
+    }
+    pub fn restore(&mut self, history: &History) {
+        let mut messages = history.messages.iter();
+        while let Some(message) = messages.next() {
+            let content = message["content"].as_str().unwrap_or("");
+            match message["role"].as_str() {
+                Some("user") if ordinary_user(message) => {
+                    self.push(Block::User(content.into()));
+                }
+                Some("user") => {
+                    self.push(Block::Notice(content.into()));
+                }
+                Some("assistant") => {
+                    if !content.is_empty() {
+                        self.push(if message["waiting"] == true {
+                            Block::Notice(content.into())
+                        } else {
+                            Block::Answer(content.into())
+                        });
+                    }
+                    if let Some(calls) = message["tool_calls"].as_array() {
+                        for call in calls {
+                            // History validation guarantees ordered matching results.
+                            let Some(result) = messages.next() else { break };
+                            let args = call["function"]["arguments"].as_str().unwrap_or("");
+                            let args =
+                                serde_json::from_str::<serde_json::Value>(args).unwrap_or_default();
+                            let script = result["executed_source"]
+                                .as_str()
+                                .or_else(|| args["code"].as_str())
+                                .unwrap_or("");
+                            let (ok, output) = restored_output(result);
+                            self.push(Block::Run {
+                                script: script.into(),
+                                output: Some(output),
+                                ok,
+                                open: !ok,
+                                full: false,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.follow();
     }
     pub fn begin(&mut self, prompt: String) {
         self.push(Block::User(prompt));
@@ -202,6 +289,9 @@ impl Model {
                 }
                 self.changed(i);
             }
+            Event::Notice(s) => {
+                self.push(Block::Notice(s));
+            }
             Event::Reasoning => self.phase("Thinking"),
             Event::Arguments => self.phase("Writing Run"),
             Event::Retry(reason) => {
@@ -219,6 +309,7 @@ impl Model {
                     output: None,
                     ok: true,
                     open: false,
+                    full: false,
                 }));
                 self.runs += 1;
                 self.phase("Running");
@@ -283,11 +374,25 @@ impl Model {
         }
         s
     }
-    pub fn toggle(&mut self, i: usize) {
-        if let Some(entry) = self.entries.get_mut(i)
-            && entry.block.toggle()
-        {
-            entry.cache = None;
+    pub fn toggle(&mut self, action: Toggle) {
+        let i = match action {
+            Toggle::Block(i) | Toggle::FullResult(i) => i,
+        };
+        if let Some(entry) = self.entries.get_mut(i) {
+            let changed = match action {
+                Toggle::Block(_) => entry.block.toggle(),
+                Toggle::FullResult(_) => {
+                    if let Block::Run { full, .. } = &mut entry.block {
+                        *full = !*full;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if changed {
+                entry.cache = None;
+            }
         }
     }
     pub fn toggle_latest(&mut self) {
@@ -296,7 +401,7 @@ impl Model {
             .iter()
             .rposition(|e| matches!(e.block, Block::Run { .. } | Block::Failure { .. }))
         {
-            self.toggle(i);
+            self.toggle(Toggle::Block(i));
         }
     }
     pub fn rows(&mut self, width: usize) -> Vec<&Row> {
@@ -358,7 +463,11 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
             }
             add(Line::default(), None);
         }
-        Block::Notice(s) => add(Line::styled(fit(&clean(s), width), dim()), None),
+        Block::Notice(s) => {
+            for row in wrap(&clean(s), width) {
+                add(Line::styled(row.text, dim()), None);
+            }
+        }
         Block::Failure { message, open } => {
             add(
                 Line::styled(
@@ -368,7 +477,7 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
                     ),
                     Style::default().fg(Color::Red),
                 ),
-                Some(i),
+                Some(Toggle::Block(i)),
             );
             if *open {
                 for r in wrap(&clean(message), width) {
@@ -384,6 +493,7 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
             output,
             ok,
             open,
+            full,
         } => {
             let title = if output.is_none() {
                 "  Run · running"
@@ -401,7 +511,7 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
                         Style::default().fg(Color::Red)
                     },
                 ),
-                Some(i),
+                Some(Toggle::Block(i)),
             );
             if *open {
                 for (name, text) in [
@@ -409,8 +519,38 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
                     ("Script", script.as_str()),
                 ] {
                     add(Line::styled(format!("    {name}"), dim()), None);
-                    for r in wrap(&clean(text), width.saturating_sub(6)) {
+                    let cleaned = clean(text);
+                    let count = cleaned.trim_end_matches('\n').lines().count();
+                    let preview = name == "Result" && count > 20;
+                    let shown = if preview && !full {
+                        cleaned.lines().take(20).collect::<Vec<_>>().join("\n")
+                    } else {
+                        cleaned
+                    };
+                    if preview && !full {
+                        add(
+                            Line::styled(
+                                format!("      Preview · first 20 of {count} lines"),
+                                dim(),
+                            ),
+                            None,
+                        );
+                    }
+                    for r in wrap(&shown, width.saturating_sub(6)) {
                         add(Line::raw(format!("      {}", r.text)), None);
+                    }
+                    if preview {
+                        add(
+                            Line::styled(
+                                if *full {
+                                    "      Show preview"
+                                } else {
+                                    "      Show full result"
+                                },
+                                dim(),
+                            ),
+                            Some(Toggle::FullResult(i)),
+                        );
                     }
                 }
             }
@@ -422,6 +562,38 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notice_is_independent_of_final_answer_and_run_preview() {
+        let mut model = Model::new("mock".into());
+        model.begin("prompt".into());
+        model.consume(Event::Text("partial".into()));
+        model.consume(Event::from_session(SessionEvent::Notice("notice")).unwrap());
+        model.consume(Event::End(Ok("final text".into())));
+        assert!(matches!(&model.entries[1].block, Block::Answer(s) if s == "final text"));
+        assert!(matches!(&model.entries[2].block, Block::Notice(s) if s == "notice"));
+        assert!(!model.active);
+
+        let result = crate::sandbox::RunResult {
+            ok: false,
+            logs: "example".into(),
+            value: None,
+            error: Some("error".into()),
+            truncated: true,
+        };
+        let content = format!(
+            "{}\n[2 Steps left in this Turn]",
+            serde_json::to_string(&result).unwrap()
+        );
+        let restored = restored_output(&serde_json::json!({"content":content}));
+        let Some(Event::RunEnd { ok, output }) = Event::from_session(SessionEvent::RunEnd {
+            result: &result,
+            output: "",
+        }) else {
+            panic!("missing Run preview")
+        };
+        assert_eq!(restored, (ok, output));
+    }
+
     #[test]
     fn retry_replaces_only_current_draft() {
         let mut m = Model::new("mock".into());

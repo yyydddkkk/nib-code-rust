@@ -1,5 +1,7 @@
 //! Presentation only: the caller owns Session and supplies events.
 mod editor;
+mod history;
+pub use history::History;
 mod markdown;
 mod model;
 mod paths;
@@ -150,7 +152,7 @@ struct Ui {
     denied: Vec<PathBuf>,
     menu: Option<Menu>,
     selected: usize,
-    visible: Vec<(Option<usize>, String)>,
+    visible: Vec<(Option<model::Toggle>, String)>,
     viewport: usize,
     total: usize,
     scroll_top: usize,
@@ -646,6 +648,7 @@ pub fn run(
     root: PathBuf,
     denied: Vec<PathBuf>,
     label: String,
+    history: History,
     tx: impl Fn(Command),
     rx: Receiver<Event>,
 ) -> Result<()> {
@@ -654,6 +657,10 @@ pub fn run(
     let _guard = ScreenGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut ui = Ui::new(root, denied, label);
+    ui.model.restore(&history);
+    for prompt in history.prompts() {
+        ui.editor.remember(prompt);
+    }
     let mut last = Instant::now();
     let mut dirty = true;
     loop {
@@ -671,6 +678,7 @@ pub fn run(
                 }
                 Ok(event) => {
                     let failed = matches!(&event, Event::End(Err(_)));
+                    let finished = matches!(&event, Event::End(_));
                     ui.model.consume(event);
                     if failed {
                         let draft = std::mem::take(&mut ui.queued)
@@ -680,7 +688,8 @@ pub fn run(
                         if !draft.is_empty() {
                             ui.editor.insert(&draft);
                         }
-                    } else if !ui.model.active
+                    } else if finished
+                        && !ui.model.active
                         && let Some(prompt) = ui.queued.pop_front()
                     {
                         ui.start(prompt, &tx);
