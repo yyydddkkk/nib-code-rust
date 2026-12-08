@@ -11,7 +11,7 @@ rquickjs = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bytes = "1"
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
@@ -20,6 +20,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hickory-resolver = "0.25"
 tower-service = "0.3"
 tokio = { version = "1", features = ["rt", "macros", "time", "net", "sync"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

@@ -1,0 +1,606 @@
+//! Responses and Messages stream state machines. Only explicit completion
+//! can produce an assistant message; deltas never become executable calls.
+use super::{
+    AttemptResult, ChatCompletions, Failure, FunctionCall, Message, Protocol, Reply, StreamEvent,
+    ToolCall, Usage, timing::Clock,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn invalid() -> Failure {
+    Failure::retry("InvalidResponse: invalid provider response")
+}
+fn incomplete() -> Failure {
+    Failure::retry(
+        "IncompleteResponse: the stream ended before a complete response; the Step was not committed",
+    )
+}
+fn string<'a>(v: &'a Value, key: &str) -> AttemptResult<&'a str> {
+    v[key].as_str().ok_or_else(invalid)
+}
+fn index(v: &Value, key: &str) -> AttemptResult<usize> {
+    let index = v[key].as_u64().unwrap_or(0);
+    if index > 256 {
+        return Err(invalid());
+    }
+    Ok(index as usize)
+}
+fn tokens(v: &Value, key: &str) -> u64 {
+    v[key].as_u64().unwrap_or(0)
+}
+fn text_delta(
+    text: &str,
+    reasoning: bool,
+    clock: &Clock<'_>,
+    emit: &mut dyn FnMut(StreamEvent),
+) -> AttemptResult<()> {
+    if !text.is_empty() {
+        clock.content(text.len())?;
+        emit(if reasoning {
+            StreamEvent::Reasoning(text.into())
+        } else {
+            StreamEvent::Text(text.into())
+        });
+        clock.check()?;
+    }
+    Ok(())
+}
+fn arguments(
+    index: usize,
+    text: &str,
+    clock: &Clock<'_>,
+    emit: &mut dyn FnMut(StreamEvent),
+) -> AttemptResult<()> {
+    if !text.is_empty() {
+        clock.content(text.len())?;
+        clock.arguments(index, text.len())?;
+        emit(StreamEvent::ToolArguments {
+            index,
+            bytes: text.len(),
+        });
+        clock.check()?;
+    }
+    Ok(())
+}
+
+pub(super) enum Decoder {
+    Responses(Responses),
+    Anthropic(Anthropic),
+}
+
+impl Decoder {
+    pub(super) fn new(protocol: Protocol) -> Self {
+        match protocol {
+            Protocol::Responses => Self::Responses(Responses::default()),
+            Protocol::AnthropicMessages => Self::Anthropic(Anthropic::default()),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn push(
+        &mut self,
+        data: &[u8],
+        p: &ChatCompletions,
+        clock: &Clock<'_>,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> AttemptResult<Option<Reply>> {
+        let v: Value = serde_json::from_slice(data).map_err(|_| invalid())?;
+        match self {
+            Self::Responses(r) => r.push(v, p, clock, emit),
+            Self::Anthropic(a) => a.push(v, p, clock, emit),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Responses {
+    pending: BTreeSet<usize>,
+    argument_slots: BTreeSet<usize>,
+    items: BTreeMap<usize, Value>,
+    text: String,
+    reasoning: String,
+}
+
+impl Responses {
+    fn push(
+        &mut self,
+        v: Value,
+        p: &ChatCompletions,
+        clock: &Clock<'_>,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> AttemptResult<Option<Reply>> {
+        match string(&v, "type")? {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                let delta = string(&v, "delta")?;
+                text_delta(delta, false, clock, emit)?;
+                self.text.push_str(delta);
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                let delta = string(&v, "delta")?;
+                text_delta(delta, true, clock, emit)?;
+                self.reasoning.push_str(delta);
+            }
+            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+                let i = index(&v, "output_index")?;
+                if self.items.contains_key(&i) {
+                    return Err(invalid());
+                }
+                self.argument_slots.insert(i);
+                arguments(i, string(&v, "delta")?, clock, emit)?;
+            }
+            "response.output_item.added" => {
+                let i = index(&v, "output_index")?;
+                if self.items.contains_key(&i) || !self.pending.insert(i) {
+                    return Err(invalid());
+                }
+            }
+            "response.output_item.done" => {
+                let i = index(&v, "output_index")?;
+                if !v["item"].is_object() || self.items.insert(i, v["item"].clone()).is_some() {
+                    return Err(invalid());
+                }
+                self.pending.remove(&i);
+            }
+            "response.failed" | "response.incomplete" | "error" => {
+                return Err(response_error(&v, p));
+            }
+            "response.completed" | "response.done" => {
+                let response = &v["response"];
+                if !response.is_object() {
+                    return Err(invalid());
+                }
+                if response["status"]
+                    .as_str()
+                    .is_some_and(|s| s != "completed")
+                {
+                    return Err(response_error(&v, p));
+                }
+                if !self.pending.is_empty() {
+                    return Err(incomplete());
+                }
+                if self.items.is_empty()
+                    && let Some(items) = response["output"].as_array()
+                {
+                    if items.len() > 257 {
+                        return Err(invalid());
+                    }
+                    self.items.extend(items.iter().cloned().enumerate());
+                }
+                if self.argument_slots.iter().any(|i| {
+                    !self.items.get(i).is_some_and(|item| {
+                        matches!(
+                            item["type"].as_str(),
+                            Some("function_call" | "custom_tool_call")
+                        )
+                    })
+                }) {
+                    return Err(incomplete());
+                }
+                let mut calls = Vec::new();
+                let mut final_text = String::new();
+                let mut items = Vec::new();
+                for (i, item) in std::mem::take(&mut self.items) {
+                    if i != items.len() {
+                        return Err(invalid());
+                    }
+                    if item["status"].as_str().is_some_and(|s| s != "completed") {
+                        return Err(incomplete());
+                    }
+                    match string(&item, "type")? {
+                        "message" => {
+                            let content = item["content"].as_array().ok_or_else(invalid)?;
+                            for part in content {
+                                final_text.push_str(match string(part, "type")? {
+                                    "output_text" => string(part, "text")?,
+                                    "refusal" => string(part, "refusal")?,
+                                    _ => return Err(invalid()),
+                                });
+                            }
+                        }
+                        "reasoning" => {}
+                        "function_call" | "custom_tool_call" => {
+                            let custom = item["type"] == "custom_tool_call";
+                            let wire = string(&item, if custom { "input" } else { "arguments" })?;
+                            let args = if custom {
+                                json!({"code":wire}).to_string()
+                            } else {
+                                wire.into()
+                            };
+                            push_call(&mut calls, &item, "call_id", custom, args)?;
+                            clock.bind_arguments(i, calls.len() - 1, wire.len())?;
+                        }
+                        _ => return Err(invalid()),
+                    }
+                    items.push(item);
+                }
+                if self.text.is_empty() && !final_text.is_empty() {
+                    text_delta(&final_text, false, clock, emit)?;
+                    self.text = final_text;
+                }
+                let u = &response["usage"];
+                let usage = Usage {
+                    prompt_tokens: tokens(u, "input_tokens"),
+                    completion_tokens: tokens(u, "output_tokens"),
+                    prompt_cache_hit_tokens: tokens(&u["input_tokens_details"], "cached_tokens"),
+                    prompt_cache_write_tokens: tokens(
+                        &u["input_tokens_details"],
+                        "cache_write_tokens",
+                    ),
+                };
+                let mut completed = reply(
+                    p,
+                    std::mem::take(&mut self.text),
+                    std::mem::take(&mut self.reasoning),
+                    calls,
+                    items,
+                    usage,
+                );
+                if let Message::Assistant {
+                    continuation: Some(c),
+                    ..
+                } = &mut completed.message
+                {
+                    c.response_id = response["id"].as_str().map(str::to_owned);
+                }
+                return Ok(Some(completed));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}
+
+fn response_error(v: &Value, p: &ChatCompletions) -> Failure {
+    let error = v["response"]["error"]
+        .as_object()
+        .or_else(|| v["error"].as_object());
+    let e = error
+        .map(|e| Value::Object(e.clone()))
+        .unwrap_or_else(|| v.clone());
+    let numeric = e["code"].as_u64().map(|n| n.to_string());
+    let code = v["response"]["incomplete_details"]["reason"]
+        .as_str()
+        .or_else(|| e["code"].as_str())
+        .or(numeric.as_deref())
+        .or_else(|| e["type"].as_str())
+        .unwrap_or("unknown");
+    let status = e["status_code"]
+        .as_u64()
+        .or_else(|| e["status"].as_u64())
+        .or_else(|| v["status_code"].as_u64())
+        .or_else(|| v["status"].as_u64())
+        .or_else(|| {
+            code.trim_start_matches("http_")
+                .trim_start_matches("HTTP ")
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0);
+    let fatal = (400..500).contains(&status) && status != 429
+        || matches!(
+            code,
+            "context_length_exceeded"
+                | "insufficient_quota"
+                | "usage_not_included"
+                | "invalid_prompt"
+                | "invalid_request_error"
+                | "invalid_request"
+                | "bad_request"
+                | "unauthorized"
+                | "authentication_error"
+                | "invalid_api_key"
+                | "permission_denied"
+                | "forbidden"
+                | "not_found"
+                | "method_not_allowed"
+                | "request_too_large"
+                | "unsupported_media_type"
+                | "unprocessable_entity"
+                | "cyber_policy"
+        );
+    // Error messages are untrusted. Omit auth bodies and redact selected credentials.
+    let detail = if matches!(status, 401 | 403)
+        || matches!(
+            code,
+            "unauthorized"
+                | "authentication_error"
+                | "invalid_api_key"
+                | "permission_denied"
+                | "forbidden"
+        ) {
+        "check credentials".into()
+    } else {
+        safe_detail(e["message"].as_str().unwrap_or(code), p)
+    };
+    Failure {
+        retry: !fatal,
+        fallback: false,
+        immediate: false,
+        delay_ms: if !fatal
+            && p.wire.provider == "codex"
+            && (status == 429 || code == "rate_limit_exceeded")
+        {
+            e["message"].as_str().and_then(retry_delay_ms)
+        } else {
+            None
+        },
+        reason: format!(
+            "{} stream failed: {}: {}; the Step was not committed",
+            p.wire.provider,
+            safe_detail(code, p),
+            detail
+        ),
+    }
+}
+
+pub(super) fn retry_delay_ms(message: &str) -> Option<u64> {
+    let lower = message.to_ascii_lowercase();
+    for (i, needle) in lower.match_indices("try again in ") {
+        let rest = lower[i + needle.len()..].trim_start();
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        let Ok(number) = rest[..end].parse::<f64>() else {
+            continue;
+        };
+        let unit = rest[end..].trim_start();
+        let ms = if unit.starts_with("ms") {
+            number
+        } else if unit.starts_with('s') {
+            number * 1000.0
+        } else {
+            continue;
+        };
+        if ms.is_finite() && ms >= 0.0 && ms < u64::MAX as f64 {
+            return Some(ms.ceil() as u64);
+        }
+    }
+    None
+}
+
+fn safe_detail(s: &str, p: &ChatCompletions) -> String {
+    let mut text = s.to_owned();
+    for secret in [p.key.as_deref(), p.wire.account_id.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+    {
+        text = text.replace(secret, "[redacted]");
+    }
+    text.chars().filter(|c| !c.is_control()).take(300).collect()
+}
+
+fn push_call(
+    calls: &mut Vec<ToolCall>,
+    item: &Value,
+    id_key: &str,
+    custom: bool,
+    args: String,
+) -> AttemptResult<()> {
+    let id = string(item, id_key)?;
+    let name = string(item, "name")?;
+    if id.is_empty() || name.is_empty() || calls.len() >= 64 || calls.iter().any(|c| c.id == id) {
+        return Err(invalid());
+    }
+    calls.push(ToolCall {
+        id: id.into(),
+        kind: if custom { "custom" } else { "function" }.into(),
+        function: FunctionCall {
+            name: name.into(),
+            arguments: args,
+        },
+    });
+    Ok(())
+}
+
+fn reply(
+    p: &ChatCompletions,
+    text: String,
+    reasoning: String,
+    calls: Vec<ToolCall>,
+    items: Vec<Value>,
+    usage: Usage,
+) -> Reply {
+    Reply {
+        finish_reason: if calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        }
+        .into(),
+        usage,
+        message: Message::Assistant {
+            content: Some(text),
+            tool_calls: calls,
+            reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+            continuation: Some(p.continuation(items)),
+        },
+    }
+}
+
+struct Block {
+    value: Value,
+    args: String,
+    done: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Anthropic {
+    blocks: Vec<Block>,
+    started: bool,
+    reason: Option<String>,
+    usage: Value,
+}
+
+impl Anthropic {
+    fn merge_usage(&mut self, usage: &Value) {
+        if let Some(u) = usage.as_object() {
+            for (k, v) in u {
+                if v.is_u64() {
+                    self.usage[k] = v.clone();
+                }
+            }
+        }
+    }
+
+    fn push(
+        &mut self,
+        v: Value,
+        p: &ChatCompletions,
+        clock: &Clock<'_>,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> AttemptResult<Option<Reply>> {
+        match string(&v, "type")? {
+            "error" => {
+                let kind = v["error"]["type"].as_str().unwrap_or("api_error");
+                return Err(Failure {
+                    retry: matches!(kind, "overloaded_error" | "api_error" | "rate_limit_error"),
+                    fallback: false,
+                    immediate: false,
+                    delay_ms: None,
+                    reason: format!(
+                        "{}: {}; the Step was not committed",
+                        p.wire.provider,
+                        safe_detail(kind, p)
+                    ),
+                });
+            }
+            "message_start" => {
+                if self.started {
+                    return Err(invalid());
+                }
+                self.started = true;
+                self.merge_usage(&v["message"]["usage"]);
+            }
+            "content_block_start" => {
+                if index(&v, "index")? != self.blocks.len() || !v["content_block"].is_object() {
+                    return Err(invalid());
+                }
+                self.blocks.push(Block {
+                    value: v["content_block"].clone(),
+                    args: String::new(),
+                    done: false,
+                });
+            }
+            "content_block_delta" => {
+                let i = index(&v, "index")?;
+                let b = self
+                    .blocks
+                    .get_mut(i)
+                    .filter(|b| !b.done)
+                    .ok_or_else(invalid)?;
+                let d = &v["delta"];
+                let kind = string(d, "type")?;
+                match kind {
+                    "text_delta" | "thinking_delta" | "signature_delta" => {
+                        let (block_kind, key) = match kind {
+                            "text_delta" => ("text", "text"),
+                            "thinking_delta" => ("thinking", "thinking"),
+                            _ => ("thinking", "signature"),
+                        };
+                        if b.value["type"] != block_kind {
+                            return Err(invalid());
+                        }
+                        let text = string(d, key)?;
+                        let mut accumulated = b.value[key].as_str().unwrap_or("").to_owned();
+                        accumulated.push_str(text);
+                        b.value[key] = json!(accumulated);
+                        if key != "signature" {
+                            text_delta(text, key == "thinking", clock, emit)?;
+                        }
+                    }
+                    "input_json_delta" => {
+                        if b.value["type"] != "tool_use" {
+                            return Err(invalid());
+                        }
+                        let args = string(d, "partial_json")?;
+                        b.args.push_str(args);
+                        arguments(i, args, clock, emit)?;
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let b = self
+                    .blocks
+                    .get_mut(index(&v, "index")?)
+                    .filter(|b| !b.done)
+                    .ok_or_else(invalid)?;
+                b.done = true;
+            }
+            "message_delta" => {
+                self.merge_usage(&v["usage"]);
+                if let Some(reason) = v["delta"]["stop_reason"].as_str() {
+                    self.reason = Some(reason.into());
+                }
+            }
+            "message_stop" => {
+                if !self.started || self.blocks.iter().any(|b| !b.done) {
+                    return Err(incomplete());
+                }
+                let reason = self.reason.as_deref().ok_or_else(incomplete)?;
+                if !matches!(reason, "end_turn" | "tool_use" | "stop_sequence") {
+                    return Err(Failure::terminal(format!(
+                        "{} incomplete output: {}",
+                        p.wire.provider,
+                        safe_detail(reason, p)
+                    )));
+                }
+                let mut text = String::new();
+                let mut reasoning = String::new();
+                let mut calls = Vec::new();
+                let mut items = Vec::new();
+                for (i, mut b) in std::mem::take(&mut self.blocks).into_iter().enumerate() {
+                    match string(&b.value, "type")? {
+                        "text" => text.push_str(string(&b.value, "text")?),
+                        "thinking" => {
+                            if string(&b.value, "signature")?.is_empty() {
+                                return Err(invalid());
+                            }
+                            reasoning.push_str(string(&b.value, "thinking")?);
+                        }
+                        "redacted_thinking" => {
+                            string(&b.value, "data")?;
+                        }
+                        "tool_use" => {
+                            if !b.args.is_empty() {
+                                b.value["input"] =
+                                    serde_json::from_str(&b.args).map_err(|_| invalid())?;
+                            }
+                            if !b.value["input"].is_object() {
+                                return Err(invalid());
+                            }
+                            let args = b.value["input"].to_string();
+                            let wire_len = if b.args.is_empty() {
+                                args.len()
+                            } else {
+                                b.args.len()
+                            };
+                            push_call(&mut calls, &b.value, "id", false, args)?;
+                            clock.bind_arguments(i, calls.len() - 1, wire_len)?;
+                        }
+                        _ => return Err(invalid()),
+                    }
+                    items.push(b.value);
+                }
+                if (reason == "tool_use") != !calls.is_empty() {
+                    return Err(invalid());
+                }
+                let u = &self.usage;
+                let hit = tokens(u, "cache_read_input_tokens");
+                let write = tokens(u, "cache_creation_input_tokens");
+                let usage = Usage {
+                    prompt_tokens: tokens(u, "input_tokens")
+                        .saturating_add(hit)
+                        .saturating_add(write),
+                    completion_tokens: tokens(u, "output_tokens"),
+                    prompt_cache_hit_tokens: hit,
+                    prompt_cache_write_tokens: write,
+                };
+                return Ok(Some(reply(p, text, reasoning, calls, items, usage)));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}

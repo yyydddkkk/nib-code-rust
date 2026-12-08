@@ -1,0 +1,284 @@
+//! A Session-exclusive WebSocket using the same verified HTTP connector,
+//! TLS, proxy and cancellation machinery as SSE. State is disposable.
+use super::{
+    AttemptResult, ChatCompletions, Failure, Message, Protocol, Reply, StreamEvent,
+    protocols::Decoder,
+    timing::{Clock, HeaderClock},
+    wire::normalize,
+};
+use futures_util::{FutureExt, SinkExt, StreamExt};
+use hyper::upgrade::Upgraded;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        self, Message as Frame,
+        protocol::{Role, WebSocketConfig},
+    },
+};
+
+const MAX_MESSAGE: usize = 2 * 1024 * 1024;
+const MAX_STREAM: usize = 16 * 1024 * 1024;
+
+struct Observed {
+    io: TokioIo<Upgraded>,
+    clock: Option<HeaderClock>,
+}
+
+impl AsyncRead for Observed {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.io).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(())))
+            && buf.filled().len() > before
+            && let Some(clock) = &self.clock
+        {
+            clock.received();
+        }
+        result
+    }
+}
+impl AsyncWrite for Observed {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+struct Previous {
+    id: String,
+    properties: Value,
+    prefix: Vec<Value>,
+}
+
+pub(super) struct SessionSocket {
+    stream: WebSocketStream<Observed>,
+    previous: Option<Previous>,
+    turn_state: Option<String>,
+    used: bool,
+}
+
+fn ws_failure(error: tungstenite::Error, stale: bool) -> Failure {
+    match error {
+        tungstenite::Error::Protocol(
+            tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+        )
+        | tungstenite::Error::ConnectionClosed
+        | tungstenite::Error::AlreadyClosed => {
+            if stale {
+                Failure::immediate("WebSocketClosed: reconnecting")
+            } else {
+                Failure::retry("WebSocketClosed")
+            }
+        }
+        tungstenite::Error::Protocol(_)
+        | tungstenite::Error::Utf8(_)
+        | tungstenite::Error::Capacity(_) => Failure::fallback("WebSocketProtocol: invalid frame"),
+        _ => Failure::retry("WebSocket connection failed"),
+    }
+}
+
+impl SessionSocket {
+    pub(super) async fn new(io: Upgraded, turn_state: Option<String>) -> Self {
+        let io = Observed {
+            io: TokioIo::new(io),
+            clock: None,
+        };
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
+        let stream = WebSocketStream::from_raw_socket(io, Role::Client, Some(config)).await;
+        Self {
+            stream,
+            previous: None,
+            turn_state,
+            used: false,
+        }
+    }
+
+    pub(super) async fn complete(
+        mut self,
+        mut body: Value,
+        p: &ChatCompletions,
+        clock: &Clock<'_>,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> AttemptResult<(Self, Reply)> {
+        self.stream.get_mut().clock = Some(clock.header_clock());
+        clock.header_clock().activate();
+        // Nonblocking preflight: answer queued pings and discard stale or
+        // unexpectedly active connections before sending another request.
+        if self.used {
+            while let Some(frame) = self.stream.next().now_or_never() {
+                match frame {
+                    Some(Ok(Frame::Ping(_))) => {
+                        clock
+                            .wait(self.stream.flush())
+                            .await?
+                            .map_err(|e| ws_failure(e, true))?;
+                    }
+                    Some(Ok(Frame::Pong(_))) => {}
+                    _ => return Err(Failure::immediate("WebSocketClosed: reconnecting")),
+                }
+            }
+        }
+        let input = body
+            .as_object_mut()
+            .and_then(|o| o.remove("input"))
+            .and_then(|v| v.as_array().cloned())
+            .ok_or_else(|| Failure::terminal("invalid WebSocket request"))?;
+        let properties = body;
+        let mut incremental = self.previous.as_ref().filter(|previous| {
+            previous.properties == properties && input.starts_with(&previous.prefix)
+        });
+        for _ in 0..2 {
+            let mut payload = properties.clone();
+            payload["type"] = json!("response.create");
+            if let Some(prev) = incremental {
+                payload["previous_response_id"] = json!(prev.id);
+                payload["input"] = json!(&input[prev.prefix.len()..]);
+            } else {
+                payload["input"] = json!(&input);
+            }
+            if let Some(turn) = &self.turn_state {
+                payload["client_metadata"] = json!({"x-codex-turn-state":turn});
+            }
+            clock
+                .wait(self.stream.send(Frame::Text(payload.to_string().into())))
+                .await?
+                .map_err(|e| ws_failure(e, self.used))?;
+            let mut decoder = Decoder::new(Protocol::Responses);
+            let mut received = false;
+            let mut visible = false;
+            let mut total = 0;
+            loop {
+                let frame = clock.wait(self.stream.next()).await?;
+                let stale = self.used && !received;
+                let frame = frame
+                    .ok_or_else(|| {
+                        if stale {
+                            Failure::immediate("WebSocketClosed: reconnecting")
+                        } else {
+                            Failure::retry("WebSocketClosed")
+                        }
+                    })?
+                    .map_err(|e| ws_failure(e, stale))?;
+                let data = match frame {
+                    Frame::Text(data) => data,
+                    Frame::Ping(_) => {
+                        clock.network_progress()?;
+                        clock
+                            .wait(self.stream.flush())
+                            .await?
+                            .map_err(|e| ws_failure(e, stale))?;
+                        continue;
+                    }
+                    Frame::Pong(_) => {
+                        clock.network_progress()?;
+                        continue;
+                    }
+                    Frame::Close(_) => {
+                        return Err(if stale {
+                            Failure::immediate("WebSocketClosed: reconnecting")
+                        } else {
+                            Failure::retry("WebSocketClosed")
+                        });
+                    }
+                    _ => {
+                        return Err(Failure::fallback(
+                            "WebSocketProtocol: expected text message",
+                        ));
+                    }
+                };
+                received = true;
+                total += data.len();
+                if total > MAX_STREAM {
+                    return Err(Failure::fallback("WebSocketMessageTooLarge"));
+                }
+                clock.bytes(data.len())?;
+                if !data.is_empty() {
+                    emit(StreamEvent::Data(data.len()));
+                }
+                let v: Value = serde_json::from_str(data.as_str())
+                    .map_err(|_| Failure::retry("InvalidResponse: invalid WebSocket event"))?;
+                if v["type"] == "response.metadata"
+                    && self.turn_state.is_none()
+                    && let Some(headers) = v["headers"].as_object()
+                    && let Some((_, value)) = headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-codex-turn-state"))
+                {
+                    let value = value.as_array().and_then(|a| a.first()).unwrap_or(value);
+                    self.turn_state = value
+                        .as_str()
+                        .filter(|s| !s.contains(['\r', '\n']))
+                        .map(str::to_owned);
+                }
+                // Server disposed of its previous-response cache; retry with
+                // full input on this connection only before any visible output.
+                if !visible
+                    && incremental.is_some()
+                    && [
+                        &v["code"],
+                        &v["error"]["code"],
+                        &v["response"]["error"]["code"],
+                    ]
+                    .iter()
+                    .any(|c| **c == "previous_response_not_found")
+                {
+                    incremental = None;
+                    clock.clear_arguments();
+                    break;
+                }
+                if let Some(reply) = decoder.push(data.as_bytes(), p, clock, &mut |e| {
+                    visible |= matches!(e, StreamEvent::Text(_) | StreamEvent::Reasoning(_));
+                    emit(e);
+                })? {
+                    self.previous = None;
+                    if let Message::Assistant {
+                        continuation: Some(c),
+                        ..
+                    } = &reply.message
+                        && let Some(id) = &c.response_id
+                        && let Ok(output) = c
+                            .items
+                            .iter()
+                            .map(normalize)
+                            .collect::<anyhow::Result<Vec<_>>>()
+                    {
+                        let mut prefix = input;
+                        prefix.extend(output);
+                        self.previous = Some(Previous {
+                            id: id.clone(),
+                            properties,
+                            prefix,
+                        });
+                    }
+                    self.used = true;
+                    self.stream.get_mut().clock = None;
+                    return Ok((self, reply));
+                }
+            }
+        }
+        Err(Failure::terminal("previous_response_not_found"))
+    }
+}

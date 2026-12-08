@@ -3,7 +3,7 @@ mod sandbox;
 mod session;
 
 use anyhow::{Context, Result, bail, ensure};
-use provider::{ChatCompletions, Limits, StreamEvent};
+use provider::{ChatCompletions, Limits, Protocol, StreamEvent, WireConfig};
 use serde_json::{Value, json};
 use session::{Session, SessionEvent, TurnStats};
 use std::{
@@ -159,7 +159,41 @@ fn connect(effort: Option<&str>) -> Result<(Session<ChatCompletions>, String)> {
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| "default".into());
-    let mut provider = ChatCompletions::new(&base, model, key)?;
+    // Explicit test/CLI adapter; service discovery and credential precedence
+    // belong to config-auth.
+    let service = env::var("NIB_PROVIDER").unwrap_or_else(|_| "chat_completions".into());
+    let protocol = match env::var("NIB_PROTOCOL").ok().as_deref() {
+        Some("responses") => Protocol::Responses,
+        Some("anthropic_messages") => Protocol::AnthropicMessages,
+        Some("chat_completions") => Protocol::ChatCompletions,
+        Some(_) => bail!("unknown provider protocol"),
+        None => match service.as_str() {
+            "openai" | "codex" | "xai" => Protocol::Responses,
+            "anthropic" => Protocol::AnthropicMessages,
+            _ => Protocol::ChatCompletions,
+        },
+    };
+    let mut provider = if service == "chat_completions" && protocol == Protocol::ChatCompletions {
+        ChatCompletions::new(&base, model, key)?
+    } else {
+        let wire = WireConfig {
+            protocol,
+            custom_run: matches!(service.as_str(), "openai" | "codex")
+                && env::var("NIB_CODEX_RUN_TOOL").as_deref() != Ok("function"),
+            codex_websocket: env::var("NIB_CODEX_TRANSPORT").as_deref() != Ok("sse"),
+            fast: env::var("NIB_CODEX_FAST").as_deref() == Ok("true"),
+            account_id: env::var("NIB_CODEX_ACCOUNT_ID").ok(),
+            reasoning_summary: env::var("NIB_REASONING_SUMMARY").as_deref() == Ok("auto"),
+            cache_key: format!(
+                "rust-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            ),
+            provider: service,
+            ..WireConfig::default()
+        };
+        ChatCompletions::resolved(&base, model, key, wire)?
+    };
     provider.set_effort(&effort)?;
     let mut limits = Limits::default();
     limits.idle = duration_env("NIB_STREAM_IDLE_TIMEOUT_S", limits.idle)?;
@@ -240,7 +274,7 @@ fn json_event(event: SessionEvent<'_>, effort: &str) {
         }
         SessionEvent::Stream(StreamEvent::ToolArguments { index, bytes }) => {
             // Argument progress is internal; it is not a text delta.
-            debug_assert!(index <= 64 && bytes > 0);
+            debug_assert!(index <= 256 && bytes > 0);
         }
         SessionEvent::RunStart(code) => emit(json!({"run_start": code})),
         SessionEvent::RunEnd(result) => {

@@ -49,6 +49,7 @@ struct State {
     monitoring: bool,
     expired: Option<Expired>,
     metrics: AttemptMetrics,
+    explicit_bindings: bool,
 }
 
 impl State {
@@ -61,6 +62,7 @@ impl State {
             monitoring: false,
             expired: None,
             metrics: AttemptMetrics::default(),
+            explicit_bindings: false,
         }
     }
 
@@ -202,16 +204,34 @@ impl Clock<'_> {
             .map_err(|_| Failure::terminal("argument timing allocation failed"))
     }
 
+    pub fn clear_arguments(&self) {
+        let mut state = self.state.0.lock().unwrap();
+        state.metrics.clear_arguments();
+        state.explicit_bindings = false;
+    }
+
+    pub fn bind_arguments(&self, index: usize, call_index: usize, len: usize) -> AttemptResult<()> {
+        let mut state = self.state.0.lock().unwrap();
+        state.explicit_bindings = true;
+        state
+            .metrics
+            .final_arguments(index, len, self.step_started.elapsed())
+            .map_err(|_| Failure::terminal("argument timing allocation failed"))?;
+        state.metrics.bind(index, call_index);
+        Ok(())
+    }
+
     fn report(&self, result: &AttemptResult<Reply>) -> AttemptResult<AttemptReport> {
         let mut state = self.state.0.lock().unwrap();
         let start_ms = state.started.duration_since(self.step_started).as_millis() as u64;
+        let explicit_bindings = state.explicit_bindings;
         let metrics = &mut state.metrics;
         let codes = if let Ok(Reply {
             message: Message::Assistant { tool_calls, .. },
             ..
         }) = result
         {
-            for (index, call) in tool_calls.iter().enumerate() {
+            for (index, call) in tool_calls.iter().enumerate().filter(|_| !explicit_bindings) {
                 metrics
                     .final_arguments(
                         index,
