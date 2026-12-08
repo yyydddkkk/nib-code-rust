@@ -38,6 +38,32 @@ pub fn codex_home(env: &Env) -> Result<PathBuf> {
     }
     Ok(user_home(env)?.join(".codex"))
 }
+/// Opt-in isolation for the Rust executable during migration. Library callers
+/// retain the pinned Zig home and Codex fallback rules unless they use this.
+/// Explicit homes (including synthetic credential stores) always take priority.
+pub fn development_env(mut env: Env) -> Result<Env> {
+    if !env.contains_key("NIB_HOME") {
+        let home = user_home(&env)?.join(".nib-rust");
+        env.insert(
+            "NIB_HOME".into(),
+            home.into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("Invalid home path"))?,
+        );
+    }
+    if !env.contains_key("CODEX_HOME") {
+        let codex = home(&env)?.join("codex");
+        env.insert(
+            "CODEX_HOME".into(),
+            codex
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("Invalid Codex home path"))?,
+        );
+    }
+    Ok(env)
+}
+
 pub fn record_tools(env: &Env) -> bool {
     env.get("NIB_RECORD").is_some_and(|v| v != "off")
 }

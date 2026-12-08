@@ -28,6 +28,9 @@ Options:
 
 TUI: Enter sends · Shift+Enter adds a line · Esc cancels · Ctrl+O opens latest details
 
+Development isolation: NIB_HOME defaults to ~/.nib-rust, not ~/.nib.
+CODEX_HOME defaults to $NIB_HOME/codex; set it explicitly to use another store.
+
 Lite, plugin execution and in-place updates require further integration.
 ";
 
@@ -246,6 +249,38 @@ mod tests {
     use super::*;
     fn command(args: &[&str]) -> Result<Command, Error> {
         parse(args.iter().map(OsString::from).collect())
+    }
+
+    #[test]
+    fn development_defaults_are_opt_in() {
+        use nib::config::{Env, codex_home, development_env, home};
+        use std::path::Path;
+        let env = Env::from([
+            ("HOME".into(), "/fictional".into()),
+            ("USERPROFILE".into(), "/fictional".into()),
+        ]);
+        let root = Path::new("/fictional");
+        assert_eq!(home(&env).unwrap(), root.join(".nib"));
+        assert_eq!(codex_home(&env).unwrap(), root.join(".codex"));
+        let dev = development_env(env.clone()).unwrap();
+        assert_eq!(home(&dev).unwrap(), root.join(".nib-rust"));
+        assert_eq!(codex_home(&dev).unwrap(), root.join(".nib-rust/codex"));
+        assert_eq!(development_env(dev.clone()).unwrap(), dev);
+        assert_eq!(home(&env).unwrap(), root.join(".nib"));
+
+        let explicit = Env::from([
+            ("NIB_HOME".into(), "/test/nib".into()),
+            ("CODEX_HOME".into(), "/test/codex".into()),
+            ("NIB_API_KEY".into(), "synthetic".into()),
+        ]);
+        assert_eq!(development_env(explicit.clone()).unwrap(), explicit);
+        let mut only_nib = explicit;
+        only_nib.remove("CODEX_HOME");
+        assert_eq!(
+            codex_home(&development_env(only_nib).unwrap()).unwrap(),
+            Path::new("/test/nib").join("codex")
+        );
+        assert!(development_env(Env::new()).is_err());
     }
 
     #[test]

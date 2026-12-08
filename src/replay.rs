@@ -6,7 +6,6 @@ use anyhow::{Context, Result, bail, ensure};
 use logs::{Key, Recording, Run};
 use serde::Serialize;
 use std::{
-    env,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -157,12 +156,8 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
     report
 }
 
-pub fn cli(args: &[String]) -> Result<()> {
+pub fn cli(args: &[String], home: &Path) -> Result<()> {
     let opt = Options::parse(args)?;
-    let home = env::var_os("NIB_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".nib")))
-        .context("NIB_HOME or HOME required")?;
     let dir = home.join("sessions");
     let runs = logs::load_main(&read(&dir.join(format!("{}.jsonl", opt.id)), MAX_LOG)?)?;
     let records = logs::load_calls(
