@@ -9,6 +9,7 @@ mod paths;
 mod selection;
 
 use anyhow::Result;
+pub use catalog::argument as model_argument;
 use crossterm::{
     cursor::{Hide, Show},
     event::{
@@ -23,7 +24,15 @@ use crossterm::{
 };
 use editor::{Editor, fit, wrap};
 use markdown::dim;
-pub use model::Event;
+pub use model::{Event, ModelSelection};
+
+pub fn effort_argument(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("/effort")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+const EFFORTS: &[&str] = &[
+    "default", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+];
 use model::Model;
 use ratatui::{
     Terminal,
@@ -43,6 +52,7 @@ use std::{
 pub enum Command {
     Submit { prompt: String, turn: u64 },
     SelectModel { provider: String, model: String },
+    SelectEffort { effort: String },
     Cancel,
     Reset,
     Quit,
@@ -117,6 +127,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Keyboard shortcuts"),
     ("/status", "Turn details"),
     ("/model", "Choose model"),
+    ("/effort", "Choose reasoning effort"),
 ];
 
 enum Menu {
@@ -126,6 +137,7 @@ enum Menu {
     },
     Slash(Vec<&'static str>),
     Models(Vec<catalog::Choice>),
+    Efforts,
     Panel(Vec<String>),
     ModelDetails {
         qualified: String,
@@ -138,6 +150,7 @@ impl Menu {
             Self::Paths { hits, .. } => hits.len(),
             Self::Slash(h) => h.len(),
             Self::Models(h) => h.len(),
+            Self::Efforts => EFFORTS.len(),
             Self::Panel(h) | Self::ModelDetails { lines: h, .. } => h.len(),
         }
     }
@@ -152,6 +165,7 @@ impl Menu {
             Self::Models(h) => h
                 .get(i)
                 .map_or_else(|| "No matching catalog models".into(), |c| c.qualified()),
+            Self::Efforts => format!("/effort {}", EFFORTS[i]),
             Self::Panel(h) | Self::ModelDetails { lines: h, .. } => h[i].clone(),
         }
     }
@@ -265,10 +279,36 @@ impl Ui {
             model: model.into(),
         });
     }
-    fn model_selected(&mut self, result: Result<String, String>) {
+    fn confirm_effort(&mut self, effort: &str, tx: &impl Fn(Command)) {
+        if self.model.active || self.selecting_model {
+            self.panel(vec![
+                "Turn running or model selection pending · retry when idle".into(),
+            ]);
+            return;
+        }
+        if nib::config::Effort::parse(effort).is_err() {
+            self.panel(vec![
+                "Invalid effort · use /effort to choose a level".into(),
+            ]);
+            return;
+        }
+        self.selecting_model = true;
+        self.ghost = None;
+        self.turn += 1;
+        tx(Command::SelectEffort {
+            effort: effort.into(),
+        });
+    }
+    fn model_selected(&mut self, result: Result<ModelSelection, String>) {
         self.selecting_model = false;
         match result {
-            Ok(label) => {
+            Ok(ModelSelection { label, fresh }) => {
+                if fresh {
+                    self.model.clear();
+                    self.selection = Default::default();
+                    self.scroll_top = 0;
+                    self.ghost = None;
+                }
                 let project = self
                     .root
                     .file_name()
@@ -276,8 +316,10 @@ impl Ui {
                     .unwrap_or(".");
                 self.model.title = format!("{project} · {label}");
                 self.model_label = label.clone();
-                self.model
-                    .consume(Event::Notice(format!("Selected model · {label}")));
+                self.model.consume(Event::Notice(format!(
+                    "Selected model · {label}{}",
+                    if fresh { " · new Session" } else { "" }
+                )));
             }
             Err(error) => self
                 .model
@@ -331,6 +373,24 @@ impl Ui {
             }
             self.menu = Some(Menu::Models(hits));
             self.selected = 0;
+            return true;
+        }
+        if let Some(effort) = effort_argument(text) {
+            let effort = effort.to_owned();
+            self.editor.clear();
+            if effort.is_empty() {
+                self.menu = Some(Menu::Efforts);
+                self.selected = EFFORTS
+                    .iter()
+                    .position(|e| {
+                        self.model_label
+                            .rsplit_once(" · ")
+                            .is_some_and(|(_, value)| value == *e)
+                    })
+                    .unwrap_or(0);
+            } else {
+                self.confirm_effort(&effort, tx);
+            }
             return true;
         }
         match text {
@@ -476,6 +536,16 @@ impl Ui {
                             self.update_menu();
                         } else {
                             self.model_details(choice.qualified(), choice.details());
+                        }
+                        return true;
+                    }
+                    Menu::Efforts => {
+                        let effort = EFFORTS[self.selected];
+                        if k.code == KeyCode::Tab {
+                            self.editor.clear();
+                            self.editor.insert(&format!("/effort {effort}"));
+                        } else {
+                            self.confirm_effort(effort, tx);
                         }
                         return true;
                     }

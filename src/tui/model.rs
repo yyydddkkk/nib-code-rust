@@ -13,6 +13,11 @@ use ratatui::{
 };
 use std::time::{Duration, Instant};
 
+pub struct ModelSelection {
+    pub label: String,
+    pub fresh: bool,
+}
+
 pub enum Event {
     Step(usize),
     Text(String),
@@ -27,7 +32,7 @@ pub enum Event {
     },
     Usage(Usage),
     End(Result<String, String>),
-    ModelSelected(Result<String, String>),
+    ModelSelected(Result<ModelSelection, String>),
     /// Supplied by the future Session prediction service, never requested by UI.
     #[allow(dead_code)]
     Prediction {

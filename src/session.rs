@@ -27,6 +27,8 @@ pub struct Settings {
     pub model: String,
     pub provider: String,
     pub effort: String,
+    /// Explicit interactive preference, separate from startup overrides.
+    pub selected_effort: Option<String>,
     pub context_window: u64,
     pub max_steps: Option<usize>,
     pub tune: String,
@@ -156,7 +158,7 @@ impl<P: Provider> Session<P> {
             let messages = vec![Message::System { content: system }];
             let mut header = json!({"cwd":settings.cwd,"provider":settings.provider,"model":settings.model,
                 "family":family,"profile":family.profile(),"tuning":tuning,"system_sha":system_sha,
-                "nib_version":env!("CARGO_PKG_VERSION")});
+                "nib_version":env!("CARGO_PKG_VERSION"),"selected_effort":settings.selected_effort});
             context::record_extensions(&mut header, &extensions)?;
             let log = log::Log::create(&settings.home.join("sessions"), header, &messages)?;
             (log, messages, tuning, extensions)
@@ -198,15 +200,26 @@ impl<P: Provider> Session<P> {
             .unwrap_or("unknown")
     }
 
-    /// Called by the Session owner between Turns. The replacement is fully
-    /// resolved and constructed before the durable identity is committed.
-    /// Existing messages (including origin-tagged continuations), system
-    /// instructions, tuning, extensions and Step ordinals remain untouched.
-    pub fn switch_model(&mut self, provider: P, settings: Settings) -> Result<()> {
-        ensure!(
-            settings.provider == self.provider_id(),
-            "Cannot switch services in place"
-        );
+    pub fn effort(&self) -> &str {
+        &self.effort
+    }
+
+    pub fn selected_effort(&self) -> Option<&str> {
+        self.log.as_ref()?.header["selected_effort"].as_str()
+    }
+
+    /// Called by the Session owner between Turns. Construct and commit before
+    /// replacing the live provider. A service change never transfers history,
+    /// cached continuations or the old profile to another service.
+    /// Return whether the UI must clear its transcript.
+    pub fn switch_model(&mut self, mut provider: P, settings: Settings) -> Result<bool> {
+        if settings.provider != self.provider_id() {
+            let next = Self::open(provider, settings, None)?;
+            *self = next;
+            return Ok(true);
+        }
+        // Same service: retain the frozen system, tuning, origin-tagged
+        // continuations and Step ordinals, including across process resume.
         let log = self
             .log
             .as_mut()
@@ -215,8 +228,11 @@ impl<P: Provider> Session<P> {
         log.append(json!({
             "from": self.messages.len(), "messages": [],
             "model": settings.model, "context_tokens": tokens,
+            "selected_effort": settings.selected_effort,
         }))?;
         log.header["model"] = json!(settings.model);
+        log.header["selected_effort"] = json!(settings.selected_effort);
+        provider.set_cache_key(log.cache_key());
         self.provider = provider;
         self.context_window = settings.context_window;
         self.context_tokens = tokens;
@@ -225,7 +241,7 @@ impl<P: Provider> Session<P> {
         self.record_tools = settings.record_tools;
         self.run_output_bytes = settings.run_output_bytes;
         self.effort = settings.effort;
-        Ok(())
+        Ok(false)
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -788,6 +804,57 @@ mod tests {
     }
 
     #[test]
+    fn failed_cross_service_open_keeps_original_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = |provider: &str, model: &str| Settings {
+            home: temp.path().join("home"),
+            cwd: temp.path().into(),
+            model: model.into(),
+            provider: provider.into(),
+            effort: "default".into(),
+            selected_effort: None,
+            context_window: 128000,
+            max_steps: None,
+            tune: String::new(),
+            record_tools: false,
+            run_output_bytes: sandbox::OUTPUT_BYTES,
+        };
+        let mut session = Session::open(
+            Mock {
+                replies: [answer("first"), answer("still original")].into(),
+            },
+            settings("one", "gpt-original"),
+            None,
+        )
+        .unwrap();
+        turn(&mut session, "first", |_| unreachable!()).unwrap();
+        let id = session.id().to_owned();
+        let directory = temp.path().join("home/sessions");
+        let moved = temp.path().join("old-sessions");
+        std::fs::rename(&directory, &moved).unwrap();
+        std::fs::write(&directory, "not a directory").unwrap();
+        assert!(
+            session
+                .switch_model(
+                    Mock {
+                        replies: [answer("wrong")].into()
+                    },
+                    settings("two", "claude-local")
+                )
+                .is_err()
+        );
+        assert_eq!(session.id(), id);
+        assert_eq!(session.provider_id(), "one");
+        assert_eq!(session.model(), "gpt-original");
+        assert_eq!(session.messages.len(), 3);
+        assert_eq!(
+            turn(&mut session, "second", |_| unreachable!()).unwrap(),
+            "still original"
+        );
+        assert_eq!(session.messages.len(), 5);
+    }
+
+    #[test]
     fn recording_obeys_completed_step_boundary() {
         let temp = tempfile::tempdir().unwrap();
         let settings = || Settings {
@@ -796,6 +863,7 @@ mod tests {
             model: "mock".into(),
             provider: "chat_completions".into(),
             effort: "default".into(),
+            selected_effort: None,
             context_window: 128000,
             max_steps: None,
             tune: String::new(),
