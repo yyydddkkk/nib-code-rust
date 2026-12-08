@@ -1,9 +1,14 @@
 mod decode;
 mod metrics;
 #[cfg(test)]
+mod protocol_tests;
+mod protocols;
+#[cfg(test)]
 mod tests;
 mod timing;
 mod transport;
+mod websocket;
+mod wire;
 
 use anyhow::{Result, bail, ensure};
 use http::Uri;
@@ -41,6 +46,8 @@ pub enum Message {
         tool_calls: Vec<ToolCall>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuation: Option<Continuation>,
     },
     Tool {
         tool_call_id: String,
@@ -48,7 +55,59 @@ pub enum Message {
     },
 }
 
-#[derive(Default, Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Continuation {
+    pub provider: String,
+    pub model: String,
+    pub protocol: Protocol,
+    // Complete, ordered output, not display text.
+    pub items: Vec<Value>,
+    pub effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    ChatCompletions,
+    Responses,
+    AnthropicMessages,
+}
+
+/// Resolved wire configuration; no filesystem or environment discovery.
+#[derive(Clone)]
+pub struct WireConfig {
+    pub provider: String,
+    pub protocol: Protocol,
+    pub custom_run: bool,
+    pub account_id: Option<String>,
+    pub cache_key: String,
+    pub reasoning_summary: bool,
+    pub fast: bool,
+    pub codex_websocket: bool,
+    pub max_output: Option<u32>,
+    pub key_hint: String,
+}
+
+impl Default for WireConfig {
+    fn default() -> Self {
+        Self {
+            provider: "chat_completions".into(),
+            protocol: Protocol::ChatCompletions,
+            custom_run: false,
+            account_id: None,
+            cache_key: String::new(),
+            reasoning_summary: false,
+            fast: false,
+            codex_websocket: true,
+            max_output: None,
+            key_hint: "NIB_API_KEY".into(),
+        }
+    }
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -123,6 +182,7 @@ impl Default for Limits {
 
 pub struct ChatCompletions {
     endpoint: String,
+    wire: WireConfig,
     model: String,
     key: Option<String>,
     effort: String,
@@ -132,6 +192,15 @@ pub struct ChatCompletions {
 
 impl ChatCompletions {
     pub fn new(base_url: &str, model: String, key: Option<String>) -> Result<Self> {
+        Self::resolved(base_url, model, key, WireConfig::default())
+    }
+
+    pub fn resolved(
+        base_url: &str,
+        model: String,
+        key: Option<String>,
+        wire: WireConfig,
+    ) -> Result<Self> {
         let uri: Uri = base_url
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid provider base URL"))?;
@@ -152,8 +221,23 @@ impl ChatCompletions {
             loopback || key.as_ref().is_some_and(|k| !k.is_empty()),
             "set NIB_API_KEY for the selected endpoint"
         );
+        ensure!(
+            !wire.provider.is_empty(),
+            "provider identity must not be empty"
+        );
+        ensure!(
+            wire.provider != "codex" || wire.protocol == Protocol::Responses,
+            "Codex requires Responses protocol"
+        );
+        let path = match wire.protocol {
+            Protocol::ChatCompletions => "/chat/completions",
+            Protocol::Responses if wire.provider == "codex" => "/codex/responses",
+            Protocol::Responses => "/responses",
+            Protocol::AnthropicMessages => "/v1/messages",
+        };
         Ok(Self {
-            endpoint: format!("{}/chat/completions", base_url.trim_end_matches('/')),
+            endpoint: format!("{}{path}", base_url.trim_end_matches('/')),
+            wire,
             model,
             key,
             effort: "default".into(),
@@ -194,7 +278,7 @@ impl ChatCompletions {
         Ok(())
     }
 
-    fn body(&self, messages: &[Message]) -> Value {
+    fn body(&self, messages: &[Message]) -> Result<Value> {
         let mut body = json!({
             "model": self.model,
             "messages": messages,
@@ -206,6 +290,31 @@ impl ChatCompletions {
                 "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"], "additionalProperties": false}
             }}]
         });
+        // Strip opaque continuation from Chat wire messages, and only replay
+        // reasoning from the matching model/service (or legacy untagged Chat).
+        for (wire_message, message) in body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(messages)
+        {
+            if let Message::Assistant { continuation, .. } = message {
+                let object = wire_message.as_object_mut().unwrap();
+                object.remove("continuation");
+                if continuation.as_ref().is_some_and(|c| !self.matches(c)) {
+                    object.remove("reasoning_content");
+                }
+            }
+        }
+        if self.wire.protocol != Protocol::ChatCompletions {
+            return wire::body(self, messages, &body["tools"][0]["function"]);
+        }
+        if let Some(max) = self.wire.max_output {
+            body["max_tokens"] = json!(max);
+        }
+        if !matches!(self.wire.provider.as_str(), "chat_completions" | "deepseek") {
+            return Ok(body);
+        }
         match self.effort.as_str() {
             "default" => {}
             "off" => body["thinking"] = json!({"type": "disabled"}),
@@ -214,7 +323,43 @@ impl ChatCompletions {
                 body["reasoning_effort"] = json!(effort);
             }
         }
-        body
+        Ok(body)
+    }
+
+    fn fast_requested(&self) -> bool {
+        self.wire.provider == "codex"
+            && self.wire.fast
+            && matches!(
+                self.model.as_str(),
+                "gpt-6.2-sol"
+                    | "gpt-6.2-astra"
+                    | "gpt-6.1-sol"
+                    | "gpt-6.1-terra"
+                    | "gpt-6-astra"
+                    | "gpt-6-sol"
+                    | "gpt-6-luna"
+                    | "gpt-5.6-luna"
+                    | "gpt-5.6-sol"
+                    | "gpt-5.6-terra"
+                    | "gpt-5.5"
+            )
+    }
+
+    fn matches(&self, continuation: &Continuation) -> bool {
+        continuation.provider == self.wire.provider
+            && continuation.model == self.model
+            && continuation.protocol == self.wire.protocol
+    }
+
+    fn continuation(&self, items: Vec<Value>) -> Continuation {
+        Continuation {
+            provider: self.wire.provider.clone(),
+            model: self.model.clone(),
+            protocol: self.wire.protocol,
+            items,
+            effort: self.effort.clone(),
+            response_id: None,
+        }
     }
 
     #[cfg(test)]
@@ -243,7 +388,7 @@ impl ChatCompletions {
                 .map_err(|_| Failure::terminal("invalid provider request"))?;
             let result = self
                 .transport
-                .request(&self.endpoint, self.key.as_deref(), bytes, &clock, on_event)
+                .request_provider(self, bytes, &clock, on_event)
                 .await;
             clock.check()?;
             result
@@ -260,6 +405,9 @@ type AttemptResult<T> = std::result::Result<T, Failure>;
 struct Failure {
     reason: String,
     retry: bool,
+    fallback: bool,
+    immediate: bool,
+    delay_ms: Option<u64>,
 }
 
 impl Failure {
@@ -267,6 +415,23 @@ impl Failure {
         Self {
             reason: reason.into(),
             retry: true,
+            fallback: false,
+            immediate: false,
+            delay_ms: None,
+        }
+    }
+
+    fn fallback(reason: impl Into<String>) -> Self {
+        Self {
+            fallback: true,
+            ..Self::retry(reason)
+        }
+    }
+
+    fn immediate(reason: impl Into<String>) -> Self {
+        Self {
+            immediate: true,
+            ..Self::retry(reason)
         }
     }
 
@@ -274,6 +439,9 @@ impl Failure {
         Self {
             reason: reason.into(),
             retry: false,
+            fallback: false,
+            immediate: false,
+            delay_ms: None,
         }
     }
 }
@@ -306,8 +474,9 @@ impl Provider for ChatCompletions {
         cancel: &AtomicBool,
     ) -> Result<Reply> {
         check_cancel(cancel).map_err(|e| anyhow::anyhow!(e.reason))?;
-        let body = self.body(messages);
+        let body = self.body(messages)?;
         let step_started = Instant::now();
+        let mut immediate_used = false;
         for attempt in 1..=MAX_ATTEMPTS {
             let mut visible = false;
             let result = self.attempt_at(
@@ -320,12 +489,34 @@ impl Provider for ChatCompletions {
                 step_started,
             );
             match result {
-                Ok(reply) => return Ok(reply),
-                Err(failure) if !failure.retry || visible || attempt == MAX_ATTEMPTS => {
+                Err(failure) if failure.fallback && attempt < MAX_ATTEMPTS => {
+                    self.wire.codex_websocket = false;
+                    on_event(StreamEvent::Retry {
+                        attempt,
+                        delay_ms: 0,
+                        reason: failure.reason,
+                    });
+                }
+                Err(failure) if failure.immediate && !immediate_used && attempt < MAX_ATTEMPTS => {
+                    immediate_used = true;
+                }
+                Ok(mut reply) => {
+                    if let Message::Assistant { continuation, .. } = &mut reply.message
+                        && continuation.is_none()
+                    {
+                        *continuation = Some(self.continuation(vec![]));
+                    }
+                    return Ok(reply);
+                }
+                Err(failure)
+                    if !failure.retry
+                        || (visible && self.wire.provider != "codex")
+                        || attempt == MAX_ATTEMPTS =>
+                {
                     bail!(failure.reason)
                 }
                 Err(failure) => {
-                    let delay_ms = 1000 << (attempt - 1);
+                    let delay_ms = failure.delay_ms.unwrap_or(1000 << (attempt - 1));
                     on_event(StreamEvent::Retry {
                         attempt,
                         delay_ms,

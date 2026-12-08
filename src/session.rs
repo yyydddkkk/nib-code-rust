@@ -153,7 +153,8 @@ impl<P: Provider> Session<P> {
 }
 
 fn execute(call: &ToolCall) -> sandbox::RunResult {
-    let args = if call.kind == "function" && call.function.name == "run" {
+    let args = if matches!(call.kind.as_str(), "function" | "custom") && call.function.name == "run"
+    {
         serde_json::from_str::<RunArgs>(&call.function.arguments)
             .map_err(|_| "invalid Run arguments")
     } else {
@@ -182,6 +183,7 @@ mod tests {
                 content: Some(text.into()),
                 tool_calls: vec![],
                 reasoning_content: None,
+                continuation: None,
             },
             finish_reason: "stop".into(),
             usage: Usage::default(),
@@ -201,6 +203,7 @@ mod tests {
                     },
                 }],
                 reasoning_content: None,
+                continuation: None,
             },
             finish_reason: "tool_calls".into(),
             usage: Usage::default(),

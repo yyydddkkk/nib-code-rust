@@ -98,6 +98,7 @@ fn request_effort_and_sse_round_trip() {
         content,
         reasoning_content,
         tool_calls,
+        ..
     } = reply.message
     else {
         panic!()
@@ -147,7 +148,11 @@ fn content_type_requires_json_or_sse_and_json_usage_is_preserved() {
         socket.write_all(br#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_cache_hit_tokens":7}}"#).unwrap();
     });
     let reply = provider
-        .attempt(&provider.body(&[]), &mut |_| {}, &AtomicBool::new(false))
+        .attempt(
+            &provider.body(&[]).unwrap(),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
         .unwrap();
     assert_eq!(reply.usage.prompt_cache_hit_tokens, 7);
     worker.join().unwrap();
@@ -156,7 +161,7 @@ fn content_type_requires_json_or_sse_and_json_usage_is_preserved() {
         socket.write_all(b"data: [DONE]\n\n").unwrap();
     });
     assert!(
-        matches!(provider.attempt(&provider.body(&[]), &mut |_| {}, &AtomicBool::new(false)), Err(e) if e.reason.contains("content type"))
+        matches!(provider.attempt(&provider.body(&[]).unwrap(), &mut |_| {}, &AtomicBool::new(false)), Err(e) if e.reason.contains("content type"))
     );
     worker.join().unwrap();
 }
@@ -243,7 +248,11 @@ fn idle_timeout_closes_socket_and_partial_lines_reset_idle() {
         closed(socket);
     });
     provider.set_limits(fast_limits()).unwrap();
-    let result = provider.attempt(&provider.body(&[]), &mut |_| {}, &AtomicBool::new(false));
+    let result = provider.attempt(
+        &provider.body(&[]).unwrap(),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    );
     assert!(matches!(result, Err(e) if e.reason.contains("Stream idle timeout")));
     worker.join().unwrap();
 
@@ -262,7 +271,11 @@ fn idle_timeout_closes_socket_and_partial_lines_reset_idle() {
     });
     provider.set_limits(fast_limits()).unwrap();
     provider
-        .attempt(&provider.body(&[]), &mut |_| {}, &AtomicBool::new(false))
+        .attempt(
+            &provider.body(&[]).unwrap(),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
         .unwrap();
     worker.join().unwrap();
 }
@@ -294,7 +307,11 @@ fn heartbeat_only_content_timeout_and_argument_progress_request_timeout() {
                 request: Duration::from_millis(350),
             })
             .unwrap();
-        let result = provider.attempt(&provider.body(&[]), &mut |_| {}, &AtomicBool::new(false));
+        let result = provider.attempt(
+            &provider.body(&[]).unwrap(),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        );
         assert!(matches!(result, Err(e) if e.reason.contains(expected)));
         worker.join().unwrap();
     }
@@ -502,7 +519,11 @@ fn consecutive_sse_requests_reuse_the_same_tcp_connection() {
     let provider = ChatCompletions::new(&url, "mock".into(), None).unwrap();
     for _ in 0..2 {
         provider
-            .attempt(&provider.body(&[]), &mut |_| {}, &AtomicBool::new(false))
+            .attempt(
+                &provider.body(&[]).unwrap(),
+                &mut |_| {},
+                &AtomicBool::new(false),
+            )
             .unwrap();
     }
     worker.join().unwrap();
@@ -539,13 +560,13 @@ fn cancellation_before_headers_closes_socket_and_client_can_request_again() {
             cancel_ref.store(true, Ordering::Release);
         });
         let start = Instant::now();
-        let result = provider.attempt(&provider.body(&[]), &mut |_| {}, &cancel);
+        let result = provider.attempt(&provider.body(&[]).unwrap(), &mut |_| {}, &cancel);
         assert!(matches!(result, Err(e) if e.reason.contains("canceled")));
         assert!(start.elapsed() < Duration::from_secs(2));
     });
     cancel.store(false, Ordering::Release);
     provider
-        .attempt(&provider.body(&[]), &mut |_| {}, &cancel)
+        .attempt(&provider.body(&[]).unwrap(), &mut |_| {}, &cancel)
         .unwrap();
     worker.join().unwrap();
 }
@@ -649,7 +670,11 @@ fn request_deadline_interrupts_pending_headers() {
             request: Duration::from_millis(150),
         })
         .unwrap();
-    let result = provider.attempt(&provider.body(&[]), &mut |_| {}, &AtomicBool::new(false));
+    let result = provider.attempt(
+        &provider.body(&[]).unwrap(),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    );
     assert!(matches!(result, Err(e) if e.reason.contains("Model request timeout")));
     worker.join().unwrap();
 }
@@ -659,7 +684,11 @@ fn redirects_are_terminal_and_not_followed() {
     let (provider, worker) = server(|socket, _| {
         socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
     });
-    let result = provider.attempt(&provider.body(&[]), &mut |_| {}, &AtomicBool::new(false));
+    let result = provider.attempt(
+        &provider.body(&[]).unwrap(),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    );
     assert!(matches!(result, Err(e) if !e.retry && e.reason == "provider HTTP 307"));
     worker.join().unwrap();
 }
@@ -677,7 +706,11 @@ fn oversized_rejection_detail_is_not_exposed() {
         // Client may stop reading as soon as the limit is exceeded.
         let _ = socket.write_all(&detail);
     });
-    let result = provider.attempt(&provider.body(&[]), &mut |_| {}, &AtomicBool::new(false));
+    let result = provider.attempt(
+        &provider.body(&[]).unwrap(),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    );
     assert!(matches!(result, Err(e) if !e.retry && e.reason == "HTTP 413"));
     worker.join().unwrap();
 }

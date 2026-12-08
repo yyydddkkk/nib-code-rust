@@ -1,7 +1,7 @@
 //! Bounded, incremental Chat Completions SSE and JSON decoding.
 use super::{
-    AttemptResult, Failure, FunctionCall, Message, Reply, StreamEvent, ToolCall, Usage,
-    timing::Clock,
+    AttemptResult, ChatCompletions, Failure, FunctionCall, Message, Protocol, Reply, StreamEvent,
+    ToolCall, Usage, protocols::Decoder, timing::Clock,
 };
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -231,6 +231,7 @@ impl Accumulator {
                 content: Some(self.text),
                 tool_calls: calls,
                 reasoning_content: (!self.reasoning.is_empty()).then_some(self.reasoning),
+                continuation: None,
             },
             finish_reason,
             usage: self.usage,
@@ -281,15 +282,21 @@ pub(super) async fn stream(
     response: &mut HttpResponse,
     clock: &Clock<'_>,
     emit: &mut dyn FnMut(StreamEvent),
+    provider: Option<&ChatCompletions>,
 ) -> AttemptResult<Reply> {
     let mut parser = Sse::default();
     let mut reply = Accumulator::default();
+    let mut other = provider
+        .filter(|p| p.wire.protocol != Protocol::ChatCompletions)
+        .map(|p| Decoder::new(p.wire.protocol));
     let mut total = 0;
     loop {
         let Some(chunk) = read(response, clock).await? else {
-            return Err(Failure::retry(
-                "incomplete provider response: missing [DONE]",
-            ));
+            return Err(Failure::retry(if other.is_some() {
+                "IncompleteResponse: missing provider completion event"
+            } else {
+                "incomplete provider response: missing [DONE]"
+            }));
         };
         emit(StreamEvent::Data(chunk.len()));
         total += chunk.len();
@@ -299,6 +306,12 @@ pub(super) async fn stream(
         for &byte in &chunk {
             if let Some(data) = parser.feed(byte)? {
                 clock.check()?;
+                if let Some(decoder) = other.as_mut() {
+                    if let Some(reply) = decoder.push(&data, provider.unwrap(), clock, emit)? {
+                        return Ok(reply);
+                    }
+                    continue;
+                }
                 if data == b"[DONE]" {
                     return reply.finish();
                 }
@@ -345,6 +358,7 @@ pub(super) async fn nonstream(
         content,
         reasoning_content,
         tool_calls,
+        ..
     } = &choice.message
     else {
         return Err(invalid());

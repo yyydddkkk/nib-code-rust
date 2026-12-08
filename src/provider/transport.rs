@@ -2,7 +2,7 @@
 //! Plain HTTP proxies support forwarding and HTTPS CONNECT. Other matched
 //! proxy schemes are rejected; loopback and NO_PROXY remain direct.
 use super::{
-    AttemptResult, Failure, Reply, StreamEvent, decode,
+    AttemptResult, ChatCompletions, Failure, Protocol, Reply, StreamEvent, WireConfig, decode,
     timing::{Clock, HeaderClock},
 };
 use bytes::Bytes;
@@ -537,6 +537,7 @@ mod tests;
 pub(super) struct Transport {
     loopback: bool,
     connection: RefCell<Option<Connection>>,
+    websocket: RefCell<Option<super::websocket::SessionSocket>>,
 }
 
 // Keep the client (including its resolver and connection pool) bound to the
@@ -662,6 +663,7 @@ impl Transport {
         Ok(Self {
             loopback,
             connection: RefCell::new(Some(Self::connection(loopback)?)),
+            websocket: RefCell::new(None),
         })
     }
 
@@ -691,11 +693,13 @@ impl Transport {
             })
         };
         if result.is_err() {
+            self.websocket.borrow_mut().take();
             self.connection.borrow_mut().take().unwrap().shutdown();
         }
         result
     }
 
+    #[cfg(test)]
     pub(super) async fn request(
         &self,
         endpoint: &str,
@@ -704,6 +708,159 @@ impl Transport {
         clock: &Clock<'_>,
         emit: &mut dyn FnMut(StreamEvent),
     ) -> AttemptResult<Reply> {
+        self.request_wire(endpoint, key, bytes, clock, emit, None)
+            .await
+    }
+
+    pub(super) async fn request_provider(
+        &self,
+        provider: &ChatCompletions,
+        bytes: Vec<u8>,
+        clock: &Clock<'_>,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> AttemptResult<Reply> {
+        if provider.wire.provider == "codex" && provider.wire.codex_websocket {
+            let body = serde_json::from_slice(&bytes)
+                .map_err(|_| Failure::terminal("invalid provider request"))?;
+            let socket = self.websocket.borrow_mut().take();
+            let socket = if let Some(socket) = socket {
+                socket
+            } else {
+                {
+                    let (io, state) = self.open_websocket(provider, clock).await?;
+                    super::websocket::SessionSocket::new(io, state).await
+                }
+            };
+            let (socket, reply) = socket.complete(body, provider, clock, emit).await?;
+            *self.websocket.borrow_mut() = Some(socket);
+            return Ok(reply);
+        }
+        self.request_wire(
+            &provider.endpoint,
+            provider.key.as_deref(),
+            bytes,
+            clock,
+            emit,
+            Some(provider),
+        )
+        .await
+    }
+
+    async fn open_websocket(
+        &self,
+        p: &ChatCompletions,
+        clock: &Clock<'_>,
+    ) -> AttemptResult<(hyper::upgrade::Upgraded, Option<String>)> {
+        use tokio_tungstenite::tungstenite::handshake::{client::generate_key, derive_accept_key};
+        let uri: Uri = p
+            .endpoint
+            .parse()
+            .map_err(|_| Failure::terminal("invalid provider URL"))?;
+        let (client, observer, proxy) = {
+            let connection = self.connection.borrow();
+            let connection = connection.as_ref().unwrap();
+            (
+                connection.client.clone(),
+                connection.observer.clone(),
+                selected_proxy(connection.matcher.as_deref(), &uri)?,
+            )
+        };
+        let forwarded = uri.scheme_str() == Some("http") && proxy.is_some();
+        let key = generate_key();
+        let mut req = Request::get(uri)
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", &key)
+            .header(
+                "chatgpt-account-id",
+                p.wire.account_id.as_deref().unwrap_or(""),
+            )
+            .header("openai-beta", "responses_websockets=2026-02-06")
+            .header("originator", "nib")
+            .header("session-id", &p.wire.cache_key)
+            .header("x-client-request-id", &p.wire.cache_key)
+            .header(
+                "x-codex-routing-hint",
+                if p.fast_requested() {
+                    format!("model={};tier=priority", p.model)
+                } else {
+                    format!("model={}", p.model)
+                },
+            );
+        if let Some(key) = &p.key {
+            let mut auth = header::HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| Failure::terminal("invalid provider request"))?;
+            auth.set_sensitive(true);
+            req = req.header(header::AUTHORIZATION, auth);
+        }
+        if forwarded && let Some(auth) = proxy.as_ref().and_then(Intercept::basic_auth) {
+            req = req.header(header::PROXY_AUTHORIZATION, auth.clone());
+        }
+        let (body, upload) = upload(vec![]);
+        let mut req = req
+            .body(body)
+            .map_err(|_| Failure::terminal("invalid provider request"))?;
+        let capture = capture_connection(&mut req);
+        let guard = observer.begin(capture, clock.header_clock(), upload.0.clone(), 0);
+        let mut response = clock
+            .wait(client.request(req))
+            .await?
+            .map_err(|_| Failure::retry("WebSocket connection failed"))?;
+        let status = response.status().as_u16();
+        if status != 101 {
+            return Err(match status {
+                401 | 403 => {
+                    Failure::terminal(format!("codex HTTP {status}; check {}", p.wire.key_hint))
+                }
+                429 | 500..=599 => Failure::retry(format!("codex HTTP {status}")),
+                _ => Failure::fallback(format!("WebSocketHandshake: HTTP {status}")),
+            });
+        }
+        let headers = response.headers();
+        let contains = |name: &str, token: &str| {
+            headers
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|v| v.split(',').any(|s| s.trim().eq_ignore_ascii_case(token)))
+        };
+        if !contains("connection", "upgrade")
+            || !contains("upgrade", "websocket")
+            || headers
+                .get("sec-websocket-accept")
+                .and_then(|v| v.to_str().ok())
+                != Some(derive_accept_key(key.as_bytes()).as_str())
+            || headers.contains_key("sec-websocket-extensions")
+            || headers.contains_key("sec-websocket-protocol")
+        {
+            return Err(Failure::fallback(
+                "WebSocketHandshake: invalid upgrade response",
+            ));
+        }
+        let state = headers
+            .get("x-codex-turn-state")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        drop(guard);
+        let io = clock
+            .wait(hyper::upgrade::on(&mut response))
+            .await?
+            .map_err(|_| Failure::fallback("WebSocketHandshake: upgrade failed"))?;
+        Ok((io, state))
+    }
+
+    async fn request_wire(
+        &self,
+        endpoint: &str,
+        key: Option<&str>,
+        bytes: Vec<u8>,
+        clock: &Clock<'_>,
+        emit: &mut dyn FnMut(StreamEvent),
+        provider: Option<&ChatCompletions>,
+    ) -> AttemptResult<Reply> {
+        let default = WireConfig::default();
+        let wire = provider.map_or(&default, |p| &p.wire);
         let uri: Uri = endpoint
             .parse()
             .map_err(|_| Failure::terminal("invalid provider URL"))?;
@@ -727,10 +884,43 @@ impl Transport {
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONTENT_LENGTH, len);
         if let Some(key) = key {
-            let mut authorization = header::HeaderValue::from_str(&format!("Bearer {key}"))
+            let anthropic = wire.protocol == Protocol::AnthropicMessages;
+            let value = if anthropic {
+                key.to_owned()
+            } else {
+                format!("Bearer {key}")
+            };
+            let mut authorization = header::HeaderValue::from_str(&value)
                 .map_err(|_| Failure::terminal("invalid provider request"))?;
             authorization.set_sensitive(true);
-            req = req.header(header::AUTHORIZATION, authorization);
+            req = req.header(
+                if anthropic {
+                    "x-api-key"
+                } else {
+                    "authorization"
+                },
+                authorization,
+            );
+        }
+        if wire.protocol == Protocol::AnthropicMessages {
+            req = req.header("anthropic-version", "2023-06-01");
+        }
+        if wire.provider == "codex" {
+            req = req
+                .header(
+                    "chatgpt-account-id",
+                    wire.account_id.as_deref().unwrap_or(""),
+                )
+                .header("openai-beta", "responses=experimental")
+                .header("originator", "nib")
+                .header("session-id", &wire.cache_key)
+                .header("x-client-request-id", &wire.cache_key);
+            if provider.is_some_and(|p| p.fast_requested()) {
+                req = req.header(
+                    "x-codex-routing-hint",
+                    format!("model={};tier=priority", provider.unwrap().model),
+                );
+            }
         }
         if forwarded && let Some(auth) = proxy.as_ref().and_then(Intercept::basic_auth) {
             req = req.header(header::PROXY_AUTHORIZATION, auth.clone());
@@ -748,7 +938,10 @@ impl Transport {
             // read. Bytes already accepted by the OS may still be in flight.
             upload.0.send_replace(Upload::Pause);
             return Err(match status {
-                401 => Failure::terminal("provider HTTP 401; check NIB_API_KEY"),
+                401 => Failure::terminal(format!(
+                    "{} HTTP 401; check {}",
+                    wire.provider, wire.key_hint
+                )),
                 // An HTTP forwarding proxy can echo its credentials in its
                 // own error body. Never expose untrusted proxy detail.
                 413 if forwarded => Failure::terminal("HTTP 413"),
@@ -756,6 +949,9 @@ impl Transport {
                 _ => Failure {
                     reason: format!("provider HTTP {status}"),
                     retry: status == 429 || status >= 500,
+                    fallback: false,
+                    immediate: false,
+                    delay_ms: None,
                 },
             });
         }
@@ -771,8 +967,10 @@ impl Transport {
             .trim()
             .to_ascii_lowercase();
         match media_type.as_str() {
-            "text/event-stream" => decode::stream(&mut response, clock, emit).await,
-            "application/json" => decode::nonstream(&mut response, clock, emit).await,
+            "text/event-stream" => decode::stream(&mut response, clock, emit, provider).await,
+            "application/json" if wire.protocol == Protocol::ChatCompletions => {
+                decode::nonstream(&mut response, clock, emit).await
+            }
             _ => Err(Failure::retry("invalid provider response content type")),
         }
     }

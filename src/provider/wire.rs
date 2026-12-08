@@ -1,0 +1,313 @@
+//! Protocol-specific serialization of portable history.
+use super::{ChatCompletions, Message, Protocol};
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+
+pub(super) fn body(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<Value> {
+    match p.wire.protocol {
+        Protocol::Responses => responses(p, messages, tool),
+        Protocol::AnthropicMessages => anthropic(p, messages, tool),
+        Protocol::ChatCompletions => unreachable!(),
+    }
+}
+
+fn developer_system(p: &ChatCompletions) -> bool {
+    if !matches!(p.wire.provider.as_str(), "codex" | "openai") {
+        return false;
+    }
+    let name = p
+        .model
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let Some(version) = name.strip_prefix("gpt-") else {
+        return false;
+    };
+    let mut parts = version.split(['-', '.']);
+    let major = parts
+        .next()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    major > 6 || major == 6 && minor >= 2
+}
+
+fn responses(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<Value> {
+    let mut input = Vec::new();
+    let developer = developer_system(p);
+    let mut instructions = "You are a helpful assistant.";
+    for (i, message) in messages.iter().enumerate() {
+        match message {
+            Message::System { content } => {
+                if developer {
+                    input.push(json!({"role":"developer","content":content}));
+                } else {
+                    instructions = content;
+                }
+            }
+            Message::User { content } => input.push(json!({"role":"user","content":content})),
+            Message::Assistant {
+                content,
+                tool_calls,
+                continuation,
+                ..
+            } => {
+                if let Some(c) = continuation
+                    .as_ref()
+                    .filter(|c| p.matches(c) && !c.items.is_empty())
+                {
+                    // Normalized ordered output keeps phases and encrypted reasoning.
+                    for item in &c.items {
+                        input.push(normalize(item)?);
+                    }
+                    continue;
+                }
+                if let Some(text) = content.as_ref().filter(|t| !t.is_empty()) {
+                    input.push(json!({"role":"assistant","content":text}));
+                }
+                for call in tool_calls {
+                    if call.kind == "custom" {
+                        let args: Value = serde_json::from_str(&call.function.arguments)?;
+                        let code = args["code"]
+                            .as_str()
+                            .ok_or_else(|| anyhow::anyhow!("missing custom tool input"))?;
+                        input.push(json!({"type":"custom_tool_call","call_id":call.id,"name":call.function.name,"input":code}));
+                    } else {
+                        input.push(json!({"type":"function_call","call_id":call.id,"name":call.function.name,"arguments":call.function.arguments}));
+                    }
+                }
+            }
+            Message::Tool {
+                tool_call_id,
+                content,
+            } => {
+                let custom = messages[..i].iter().any(|m| matches!(m, Message::Assistant { tool_calls, .. } if tool_calls.iter().any(|c| c.id == *tool_call_id && c.kind == "custom")));
+                input.push(json!({"type":if custom {"custom_tool_call_output"} else {"function_call_output"}, "call_id":tool_call_id,"output":content}));
+            }
+        }
+    }
+    let tool = if p.wire.custom_run {
+        json!({"type":"custom","name":tool["name"],"description":tool["description"],"format":{"type":"grammar","syntax":"lark","definition":r"SOURCE: /[\s\S]+/"}})
+    } else {
+        json!({"type":"function","name":tool["name"],"description":tool["description"],"parameters":tool["parameters"],"strict":false})
+    };
+    let mut body = json!({"model":p.model,"store":false,"stream":true,"instructions":instructions,
+        "input":input,"include":["reasoning.encrypted_content"],"tools":[tool]});
+    if !p.wire.cache_key.is_empty() {
+        body["prompt_cache_key"] = json!(p.wire.cache_key);
+    }
+    let effort = match p.effort.as_str() {
+        "default" => None,
+        "off" | "none" | "minimal" if p.wire.provider == "xai" => None,
+        "off"
+            if matches!(
+                p.model.as_str(),
+                "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.1-sol" | "gpt-6-astra"
+            ) =>
+        {
+            Some("low")
+        }
+        "off" => Some("none"),
+        v => Some(v),
+    };
+    if let Some(effort) = effort {
+        body["reasoning"]["effort"] = json!(effort);
+    }
+    if p.wire.reasoning_summary {
+        body["reasoning"]["summary"] = json!("auto");
+    }
+    if p.fast_requested() {
+        body["service_tier"] = json!("priority");
+    }
+    Ok(body)
+}
+
+fn family(model: &str, name: &str) -> bool {
+    model == name
+        || model.strip_prefix(name).is_some_and(|suffix| {
+            suffix.len() == 9
+                && suffix.starts_with('-')
+                && suffix[1..].bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+fn anthropic(p: &ChatCompletions, messages: &[Message], tool: &Value) -> Result<Value> {
+    let is = |names: &[&str]| names.iter().any(|n| family(&p.model, n));
+    let managed_family = is(&[
+        "claude-opus-5",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5",
+        "claude-fable-5-1",
+        "claude-mythos-5",
+        "claude-mythos-5-1",
+    ]);
+    let adaptive = managed_family
+        || is(&[
+            "claude-opus-4-6",
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-sonnet-4-6",
+        ]);
+    let cannot_disable = is(&[
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5",
+        "claude-fable-5-1",
+        "claude-mythos-5",
+        "claude-mythos-5-1",
+    ]);
+    let effort = match p.effort.as_str() {
+        "default" => None,
+        "off" | "none" => Some(if cannot_disable { "low" } else { "off" }),
+        "minimal" if adaptive => Some("low"),
+        "xhigh" if is(&["claude-opus-4-6", "claude-sonnet-4-6"]) => Some("high"),
+        v => Some(v),
+    };
+    let managed = managed_family && effort.is_some_and(|e| e != "off");
+    let ephemeral = json!({"type":"ephemeral"});
+    let mut system = Vec::new();
+    let mut history: Vec<Value> = Vec::new();
+    let last_user = messages
+        .iter()
+        .rposition(|m| matches!(m, Message::User { .. } | Message::Tool { .. }));
+    for (index, message) in messages.iter().enumerate() {
+        let mut block = match message {
+            Message::System { content } => {
+                system.push(json!({"type":"text","text":content,"cache_control":ephemeral}));
+                continue;
+            }
+            Message::User { content } => json!({"type":"text","text":content}),
+            Message::Tool {
+                tool_call_id,
+                content,
+            } => json!({"type":"tool_result","tool_use_id":tool_call_id,"content":content}),
+            Message::Assistant {
+                content,
+                tool_calls,
+                continuation,
+                ..
+            } => {
+                let mut blocks = Vec::new();
+                if let Some(c) = continuation
+                    .as_ref()
+                    .filter(|c| p.matches(c) && !c.items.is_empty())
+                {
+                    blocks.clone_from(&c.items);
+                } else {
+                    if let Some(text) = content.as_ref().filter(|t| !t.is_empty()) {
+                        blocks.push(json!({"type":"text","text":text}));
+                    }
+                    for call in tool_calls {
+                        let input: Value = serde_json::from_str(&call.function.arguments)?;
+                        ensure!(input.is_object(), "invalid Anthropic tool history");
+                        blocks.push(json!({"type":"tool_use","id":call.id,"name":call.function.name,"input":input}));
+                    }
+                }
+                if blocks.is_empty() {
+                    continue;
+                }
+                if managed {
+                    let historical = continuation
+                        .as_ref()
+                        .map(|c| c.effort.as_str())
+                        .unwrap_or("high");
+                    let level = if matches!(historical, "low" | "medium" | "high" | "xhigh" | "max")
+                    {
+                        historical
+                    } else {
+                        "high"
+                    };
+                    history.push(
+                        json!({"role":"system","content":[],"output_config":{"effort":level}}),
+                    );
+                }
+                history.push(json!({"role":"assistant","content":blocks}));
+                continue;
+            }
+        };
+        if Some(index) == last_user {
+            block["cache_control"] = ephemeral.clone();
+        }
+        if let Some(last) = history.last_mut().filter(|v| v["role"] == "user") {
+            last["content"].as_array_mut().unwrap().push(block);
+        } else {
+            history.push(json!({"role":"user","content":[block]}));
+        }
+    }
+    if managed {
+        history.push(json!({"role":"system","content":[],"output_config":{"effort":effort}}));
+    }
+    let budget = if adaptive {
+        0
+    } else {
+        match effort {
+            None | Some("off") => 0,
+            Some("minimal") => 1024,
+            Some("low") => 2048,
+            Some("medium") => 8192,
+            _ => 16384,
+        }
+    };
+    let mut body = json!({"model":p.model,"max_tokens":p.wire.max_output.unwrap_or(128000).max(budget + 1024).min(128000),
+        "stream":true,"system":system,"messages":history,"tools":[{"name":tool["name"],"description":tool["description"],"input_schema":tool["parameters"],"cache_control":ephemeral}]});
+    if let Some(level) = effort {
+        if level == "off" {
+            body["thinking"] = json!({"type":"disabled"});
+        } else if managed {
+            body["thinking"] = json!({"type":"adaptive","display":"summarized","block_binding":{"prefix_mismatch_behavior":"drop_block"}});
+            body["output_config"] = json!({"effort":"low"});
+        } else if adaptive {
+            body["thinking"] = json!({"type":"adaptive"});
+            body["output_config"] = json!({"effort":level});
+        } else {
+            body["thinking"] = json!({"type":"enabled","budget_tokens":budget});
+        }
+    }
+    Ok(body)
+}
+
+pub(super) fn normalize(item: &Value) -> Result<Value> {
+    Ok(match item["type"].as_str() {
+        Some("reasoning") => item.clone(),
+        Some(kind @ ("function_call" | "custom_tool_call")) => {
+            let key = if kind == "function_call" {
+                "arguments"
+            } else {
+                "input"
+            };
+            let mut v = json!({"type":kind,"call_id":item["call_id"],"name":item["name"]});
+            v[key] = item[key].clone();
+            v
+        }
+        Some("message") => {
+            let mut text = String::new();
+            for part in item["content"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("invalid continuation message"))?
+            {
+                let key = match part["type"].as_str() {
+                    Some("output_text") => "text",
+                    Some("refusal") => "refusal",
+                    _ => anyhow::bail!("invalid continuation content"),
+                };
+                text.push_str(
+                    part[key]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("invalid continuation text"))?,
+                );
+            }
+            let mut v = json!({"role":item["role"],"content":text});
+            if !item["phase"].is_null() {
+                v["phase"] = item["phase"].clone();
+            }
+            v
+        }
+        _ => anyhow::bail!("unknown continuation item"),
+    })
+}

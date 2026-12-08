@@ -115,6 +115,7 @@ fn canceled_pending_dns_drops_resolver_before_return() {
         worker_dropped: worker_dropped.clone(),
     });
     let transport = Transport {
+        websocket: RefCell::new(None),
         loopback: true,
         connection: RefCell::new(Some(
             Connection::new(Dns(Arc::new(move |name| resolver.resolve(name)))).unwrap(),
@@ -233,6 +234,7 @@ fn canceled_hickory_dns_releases_loopback_udp_socket() {
         })
     }));
     let transport = Transport {
+        websocket: RefCell::new(None),
         loopback: true,
         connection: RefCell::new(Some(Connection::new(resolver).unwrap())),
     };
@@ -488,6 +490,7 @@ fn unsupported_proxy_is_rejected_instead_of_bypassed() {
 
 fn proxy_transport(matcher: Matcher) -> Transport {
     Transport {
+        websocket: RefCell::new(None),
         loopback: false,
         connection: RefCell::new(Some(
             Connection::with_proxy(Dns::system(), Some(Arc::new(matcher))).unwrap(),
@@ -700,6 +703,7 @@ fn verified_tls_over_connect_reuses_socket_and_stops_raw_progress_after_headers(
     let proxy = format!("http://user:secret@{}", listener.local_addr().unwrap());
     let matcher = Matcher::builder().all(proxy).build();
     let transport = Transport {
+        websocket: RefCell::new(None),
         loopback: false,
         connection: RefCell::new(Some(
             Connection::with_tls(
@@ -857,6 +861,7 @@ fn delayed_resolution_defers_idle_and_content_checks_but_not_total_deadline() {
             })
         }));
         let transport = Transport {
+            websocket: RefCell::new(None),
             loopback: true,
             connection: RefCell::new(Some(Connection::new(resolver).unwrap())),
         };
