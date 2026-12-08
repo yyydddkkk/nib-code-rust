@@ -146,6 +146,9 @@ impl Editor {
         });
         self.pastes.sort_by_key(|p| p.start);
     }
+    pub fn has_pastes(&self) -> bool {
+        !self.pastes.is_empty()
+    }
     pub fn is_plain(&self, start: usize) -> bool {
         !self
             .pastes

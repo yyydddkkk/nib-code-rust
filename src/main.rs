@@ -358,7 +358,11 @@ fn interactive_tui(
     let worker = std::thread::spawn(move || {
         for command in work {
             match command {
-                tui::Command::Submit { prompt, turn } => {
+                tui::Command::Submit {
+                    prompt,
+                    images,
+                    turn,
+                } => {
                     // The generation tags future asynchronous prediction replies.
                     debug_assert!(turn > 0);
                     let forward = |event: SessionEvent<'_>| {
@@ -367,11 +371,23 @@ fn interactive_tui(
                         }
                     };
                     let result = if let Some(focus) = compact_focus(&prompt) {
-                        session
-                            .compact_manual(focus, &worker_cancel, forward)
-                            .map(|()| String::new())
+                        // The editor may expand a collapsed paste into a command.
+                        // Do not silently drop selected attachments on that path.
+                        if images.is_empty() {
+                            session
+                                .compact_manual(focus, &worker_cancel, forward)
+                                .map(|()| String::new())
+                        } else {
+                            Err(anyhow::anyhow!("Compaction accepts text only"))
+                        }
                     } else {
-                        session.turn(prompt, &worker_cancel, &mut TurnStats::default(), forward)
+                        session.turn_with_images(
+                            prompt,
+                            &images,
+                            &worker_cancel,
+                            &mut TurnStats::default(),
+                            forward,
+                        )
                     };
                     if events
                         .send(tui::Event::End(result.map_err(|e| format!("{e:#}"))))

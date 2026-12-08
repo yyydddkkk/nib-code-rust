@@ -50,9 +50,18 @@ use std::{
 };
 
 pub enum Command {
-    Submit { prompt: String, turn: u64 },
-    SelectModel { provider: String, model: String },
-    SelectEffort { effort: String },
+    Submit {
+        prompt: String,
+        images: Vec<PathBuf>,
+        turn: u64,
+    },
+    SelectModel {
+        provider: String,
+        model: String,
+    },
+    SelectEffort {
+        effort: String,
+    },
     Cancel,
     Reset,
     Quit,
@@ -128,6 +137,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/status", "Turn details"),
     ("/model", "Choose model"),
     ("/effort", "Choose reasoning effort"),
+    ("/image", "Select an image path for next message"),
+    ("/image-clear", "Remove all selected images"),
 ];
 
 enum Menu {
@@ -190,6 +201,7 @@ struct Ui {
     model_label: String,
     selecting_model: bool,
     queued: std::collections::VecDeque<String>,
+    images: Vec<PathBuf>,
     turn: u64,
     ghost: Option<String>,
 }
@@ -215,6 +227,7 @@ impl Ui {
             model_label: label,
             selecting_model: false,
             queued: Default::default(),
+            images: vec![],
             turn: 0,
             ghost: None,
         }
@@ -305,6 +318,7 @@ impl Ui {
             Ok(ModelSelection { label, fresh }) => {
                 if fresh {
                     self.model.clear();
+                    self.images.clear();
                     self.selection = Default::default();
                     self.scroll_top = 0;
                     self.ghost = None;
@@ -326,13 +340,14 @@ impl Ui {
                 .consume(Event::Notice(format!("Could not select model: {error}"))),
         }
     }
-    fn start(&mut self, prompt: String, tx: &impl Fn(Command)) {
+    fn start(&mut self, prompt: String, images: Vec<PathBuf>, tx: &impl Fn(Command)) {
         self.turn += 1;
         self.ghost = None;
         self.selection = Default::default();
-        self.model.begin(prompt.clone());
+        self.model.begin(prompt.clone(), &images);
         tx(Command::Submit {
             prompt,
+            images,
             turn: self.turn,
         });
     }
@@ -393,11 +408,46 @@ impl Ui {
             }
             return true;
         }
+        // Selection is a local command, never inferred from paste, a mention,
+        // history labels, or model output. The worker imports only on Send.
+        if let Some(path) = text.strip_prefix("/image")
+            && (path.is_empty() || path.starts_with(char::is_whitespace))
+        {
+            let path = path.trim();
+            let mut notice = None;
+            if !path.is_empty() {
+                if path.contains(char::is_control) || self.editor.has_pastes() {
+                    notice = Some("Use one literal image path per command".into());
+                } else if self.images.len() >= nib::image::MAX_PER_RUN {
+                    notice = Some("At most 4 images per message".into());
+                } else {
+                    self.images.push(self.root.join(path));
+                }
+            }
+            self.editor.clear();
+            let mut lines = vec![notice.unwrap_or_else(|| {
+                "Usage: /image <path> · /image-clear removes selections".into()
+            })];
+            lines.extend(self.images.iter().enumerate().map(|(i, p)| {
+                format!(
+                    "[Image #{}] {}",
+                    i + 1,
+                    model::safe_name(&p.to_string_lossy())
+                )
+            }));
+            self.panel(lines);
+            return true;
+        }
         match text {
+            "/image-clear" => {
+                self.images.clear();
+                self.panel(vec!["Image selections cleared".into()]);
+            }
             "/quit" => return false,
             "/simple" => self.model.simple = !self.model.simple,
             "/new" if !self.model.active => {
                 self.model.clear();
+                self.images.clear();
                 self.turn += 1;
                 self.ghost = None;
                 tx(Command::Reset);
@@ -406,6 +456,7 @@ impl Ui {
                 "Enter send · Shift+Enter newline".into(),
                 "Ctrl+O toggle Run · Ctrl+S toggle Simple mode".into(),
                 "PgUp/PgDn scroll · Esc cancel".into(),
+                "/image <path> select · /image-clear remove selections".into(),
             ]),
             "/status" => self.panel(vec![
                 format!("{} steps · {} Runs", self.model.steps, self.model.runs),
@@ -415,13 +466,29 @@ impl Ui {
                 ),
             ]),
             _ if text.is_empty() => return true,
+            _ if !self.images.is_empty()
+                && (text == "/compact"
+                    || text
+                        .strip_prefix("/compact")
+                        .is_some_and(|s| s.starts_with(char::is_whitespace))) =>
+            {
+                self.panel(vec![
+                    "Compaction accepts text only · /image-clear first".into(),
+                ]);
+                return true;
+            }
+            _ if self.model.active && !self.images.is_empty() => {
+                self.panel(vec!["Turn running · send images when idle".into()]);
+                return true;
+            }
             _ if self.model.active => {
                 self.queued.push_back(self.editor.take());
                 return true;
             }
             _ => {
                 let prompt = self.editor.take();
-                self.start(prompt, tx);
+                let images = std::mem::take(&mut self.images);
+                self.start(prompt, images, tx);
                 return true;
             }
         }
@@ -461,6 +528,7 @@ impl Ui {
                     tx(Command::Cancel);
                 } else if ctrl {
                     self.editor.clear();
+                    self.images.clear();
                 }
                 return true;
             }
@@ -469,6 +537,7 @@ impl Ui {
             }
             (KeyCode::Char('u'), true, _) => {
                 self.editor.clear();
+                self.images.clear();
                 self.menu = None;
                 return true;
             }
@@ -781,6 +850,14 @@ impl Ui {
                         fit(" Local catalog · Enter for details ", w - 2),
                         dim(),
                     ));
+                } else if !self.images.is_empty() {
+                    frame = frame.title_top(Line::styled(
+                        fit(
+                            &format!(" {} selected image(s) · /image to list ", self.images.len()),
+                            w - 2,
+                        ),
+                        dim(),
+                    ));
                 }
                 if !simple && w > 12 {
                     frame = frame.title_bottom(
@@ -904,7 +981,7 @@ pub fn run(
                         && !ui.model.active
                         && let Some(prompt) = ui.queued.pop_front()
                     {
-                        ui.start(prompt, &tx);
+                        ui.start(prompt, vec![], &tx);
                     }
                     dirty = true;
                 }
@@ -939,6 +1016,78 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_selection_is_explicit_and_cannot_join_queued_text() {
+        use std::cell::RefCell;
+        let mut ui = Ui::new("/fixture".into(), vec![], "mock".into());
+        let commands = RefCell::new(vec![]);
+        let tx = |c| commands.borrow_mut().push(c);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        ui.input(Input::Paste("not a selected.png".into()), &tx);
+        ui.key(enter, &tx);
+        assert!(
+            matches!(commands.borrow().last(), Some(Command::Submit { images, .. }) if images.is_empty())
+        );
+        ui.editor.insert("queued text");
+        ui.key(enter, &tx);
+        assert_eq!(ui.queued.front().unwrap(), "queued text");
+        for _ in 0..5 {
+            ui.editor.insert("/image path with spaces.png");
+            ui.key(enter, &tx);
+        }
+        assert_eq!(ui.images.len(), 4);
+        assert_eq!(ui.images[0], PathBuf::from("/fixture/path with spaces.png"));
+        ui.editor.insert("image prompt");
+        ui.key(enter, &tx);
+        assert_eq!(ui.editor.text, "image prompt");
+        assert_eq!(ui.queued.len(), 1);
+        assert_eq!(commands.borrow().len(), 1);
+        ui.model.consume(Event::End(Ok("done".into())));
+        let queued = ui.queued.pop_front().unwrap();
+        ui.start(queued, vec![], &tx);
+        assert!(
+            matches!(commands.borrow().last(), Some(Command::Submit { images, .. }) if images.is_empty())
+        );
+        assert_eq!(ui.images.len(), 4);
+        ui.model.consume(Event::End(Ok("done".into())));
+        ui.key(enter, &tx);
+        assert!(
+            matches!(commands.borrow().last(), Some(Command::Submit { prompt, images, .. }) if prompt == "image prompt" && images.len() == 4)
+        );
+        assert!(ui.images.is_empty());
+    }
+
+    #[test]
+    fn selected_images_clear_with_draft_or_fresh_session_only() {
+        let mut ui = Ui::new("/fixture".into(), vec![], "mock".into());
+        let tx = |_: Command| panic!("must stay local");
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        ui.editor.insert("/image shot.png");
+        ui.key(enter, &tx);
+        ui.model_selected(Ok(ModelSelection {
+            label: "mock · high".into(),
+            fresh: false,
+        }));
+        assert_eq!(ui.images.len(), 1);
+        ui.model_selected(Err("selection failed".into()));
+        assert_eq!(ui.images.len(), 1);
+        ui.editor.insert("/compact");
+        ui.key(enter, &tx);
+        assert_eq!(ui.images.len(), 1);
+        ui.key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(ui.images.is_empty());
+        ui.editor.insert("/image another.png");
+        ui.key(enter, &tx);
+        ui.model_selected(Ok(ModelSelection {
+            label: "other".into(),
+            fresh: true,
+        }));
+        assert!(ui.images.is_empty());
+    }
+
     #[test]
     fn catalog_selection_never_submits_or_queues_even_during_turn() {
         let mut ui = Ui::new(".".into(), vec![], "mock".into());

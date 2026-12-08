@@ -11,7 +11,10 @@ use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
 };
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 pub struct ModelSelection {
     pub label: String,
@@ -108,8 +111,43 @@ fn restored_output(message: &serde_json::Value) -> (bool, String) {
     (message["run_ok"].as_bool().unwrap_or(true), content.into())
 }
 
+// A display label is never an input path. Resume projects metadata only;
+// even a missing or cleared image keeps its historical reference.
+pub(super) fn safe_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_control() { '�' } else { c })
+        .collect()
+}
+
+fn image_label(index: usize, name: &str, dimensions: Option<(u64, u64)>) -> String {
+    let mut label = format!("[Image #{}] {}", index + 1, safe_name(name));
+    if let Some((width, height)) = dimensions {
+        label.push_str(&format!(" · {width}×{height}"));
+    }
+    label
+}
+
+fn restored_images(message: &serde_json::Value) -> Vec<String> {
+    message["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, image)| {
+            image_label(
+                i,
+                image["name"].as_str().unwrap_or("Unnamed image"),
+                image["width"].as_u64().zip(image["height"].as_u64()),
+            )
+        })
+        .collect()
+}
+
 enum Block {
-    User(String),
+    User {
+        text: String,
+        images: Vec<String>,
+    },
     Answer(String),
     Run {
         script: String,
@@ -202,7 +240,10 @@ impl Model {
             let content = message["content"].as_str().unwrap_or("");
             match message["role"].as_str() {
                 Some("user") if ordinary_user(message) => {
-                    self.push(Block::User(content.into()));
+                    self.push(Block::User {
+                        text: content.into(),
+                        images: restored_images(message),
+                    });
                 }
                 Some("user") => {
                     self.push(Block::Notice(content.into()));
@@ -242,8 +283,22 @@ impl Model {
         }
         self.follow();
     }
-    pub fn begin(&mut self, prompt: String) {
-        self.push(Block::User(prompt));
+    pub fn begin(&mut self, prompt: String, paths: &[PathBuf]) {
+        let images = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                image_label(
+                    i,
+                    &p.file_name().unwrap_or(p.as_os_str()).to_string_lossy(),
+                    None,
+                )
+            })
+            .collect();
+        self.push(Block::User {
+            text: prompt,
+            images,
+        });
         self.active = true;
         self.started = Instant::now();
         self.progress = self.started;
@@ -444,7 +499,7 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
     let mut rows = vec![];
     let mut add = |line, toggle| rows.push(Row { line, toggle });
     match block {
-        Block::User(text) => {
+        Block::User { text, images } => {
             add(Line::styled("▎", Style::default().fg(Color::Blue)), None);
             for (n, row) in wrap(&clean(text), width.saturating_sub(2))
                 .into_iter()
@@ -460,6 +515,11 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
                     ]),
                     None,
                 );
+            }
+            for image in images {
+                for row in wrap(image, width.saturating_sub(2)) {
+                    add(Line::styled(format!("  {}", row.text), dim()), None);
+                }
             }
             add(Line::styled("▎", Style::default().fg(Color::Blue)), None);
         }
@@ -569,9 +629,34 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
 mod tests {
     use super::*;
     #[test]
+    fn image_metadata_is_display_only_even_for_missing_files() {
+        let history = History {
+            messages: vec![serde_json::json!({
+                "role": "user", "content": "describe",
+                "images": [
+                    {"name": "shot\n.png", "path": "/never/open/me", "width": 640, "height": 480},
+                    {"name": "other.png", "path": "/another/missing/path"}
+                ]
+            })],
+        };
+        let mut model = Model::new("mock".into());
+        model.restore(&history);
+        let text = model
+            .rows(80)
+            .iter()
+            .map(|r| r.line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("[Image #1] shot�.png · 640×480"));
+        assert!(text.contains("[Image #2] other.png"));
+        assert!(!text.contains("/never/open/me"));
+        assert_eq!(history.prompts().collect::<Vec<_>>(), ["describe"]);
+    }
+
+    #[test]
     fn notice_is_independent_of_final_answer_and_run_preview() {
         let mut model = Model::new("mock".into());
-        model.begin("prompt".into());
+        model.begin("prompt".into(), &[]);
         model.consume(Event::Text("partial".into()));
         model.consume(Event::from_session(SessionEvent::Notice("notice")).unwrap());
         model.consume(Event::End(Ok("final text".into())));
@@ -603,10 +688,10 @@ mod tests {
     #[test]
     fn retry_replaces_only_current_draft() {
         let mut m = Model::new("mock".into());
-        m.begin("first".into());
+        m.begin("first".into(), &[]);
         m.consume(Event::Text("old answer".into()));
         m.consume(Event::End(Ok("old answer".into())));
-        m.begin("second".into());
+        m.begin("second".into(), &[]);
         m.consume(Event::Text("bad draft".into()));
         m.consume(Event::Retry("Retrying".into()));
         let text = |m: &mut Model| {
