@@ -248,9 +248,7 @@
         "src/update.zig",
         "src/update/*",
         "build.zig",
-        "build.zig.zon",
-        "scripts/*",
-        ".github/*"
+        "build.zig.zon"
       ],
       "reference_tests": [
         "test_cli.py",
@@ -274,6 +272,109 @@
       "reference_tests": [],
       "scope": "Audit all baseline tests and source inventory; retain equivalent assertions. Compare matched workloads on the same platform, run complete Linux/macOS and Windows preview validation, and obtain explicit maintainer approval before switching the released binary.",
       "gate": "tests/parity/test_final_parity.py"
+    }
+  ],
+  "artifacts": [
+    {
+      "owner": "provider-streaming",
+      "patterns": [
+        "tests/mock_stream_idle.py",
+        "tests/mock_llm.py",
+        "tests/mock_llm_tool.py"
+      ]
+    },
+    {
+      "owner": "provider-protocols",
+      "patterns": [
+        "tests/mock_codex.py",
+        "tests/mock_providers.py",
+        "scripts/codex_ws_memory.py"
+      ]
+    },
+    {
+      "owner": "config-auth",
+      "patterns": [
+        "tests/mock_oauth.py",
+        "tests/redaction_fixtures.py"
+      ]
+    },
+    {
+      "owner": "session-context",
+      "patterns": [
+        "scripts/prompt_footprint.py",
+        "scripts/prompt_footprint.zig"
+      ]
+    },
+    {
+      "owner": "session-log",
+      "patterns": [
+        "scripts/stats.py",
+        "scripts/stats_db.py",
+        "scripts/bench-record.py",
+        "scripts/bench-record.zig"
+      ]
+    },
+    {
+      "owner": "sandbox-run",
+      "patterns": [
+        "scripts/bench_scheduler.py",
+        "scripts/bench_scheduler.zig"
+      ]
+    },
+    {
+      "owner": "files",
+      "patterns": [
+        "tests/change_helpers.py",
+        "scripts/bench_read.py"
+      ]
+    },
+    {
+      "owner": "platform-process",
+      "patterns": [
+        "tests/windows_bash_jobs.py"
+      ]
+    },
+    {
+      "owner": "background",
+      "patterns": [
+        "tests/background_assertions.py",
+        "tests/mock_agent.py"
+      ]
+    },
+    {
+      "owner": "extensions",
+      "patterns": [
+        "tests/mock_http.py",
+        "tests/mock_mcp.py"
+      ]
+    },
+    {
+      "owner": "tui",
+      "patterns": [
+        "tests/capture_design.py",
+        "scripts/fullscreen.py",
+        "scripts/screen.py"
+      ]
+    },
+    {
+      "owner": "cli-release",
+      "patterns": [
+        "install.ps1",
+        "install.sh",
+        ".github/*",
+        "scripts/charts.py",
+        "scripts/ci_e2e_groups.py",
+        "scripts/ci_matrix.py",
+        "scripts/ci_release_metadata.py",
+        "scripts/dev-install.sh",
+        "scripts/full_agent_memory.py",
+        "scripts/idle_memory.py",
+        "scripts/lite-layout.ld",
+        "scripts/lite_rss.py",
+        "scripts/lite_turn_rss.py",
+        "scripts/memory_tls.py",
+        "scripts/test-all.sh"
+      ]
     }
   ]
 }

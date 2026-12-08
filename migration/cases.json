@@ -1,0 +1,679 @@
+{
+  "baseline": "87d4578afce2723267de4599b8df178185e200c8",
+  "cases": [
+    {
+      "id": "stream-idle.test_main_retries_idle_attempt.chat-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_main_retries_idle_attempt"
+        }
+      ]
+    },
+    {
+      "id": "stream-idle.test_main_retries_idle_attempt.codex-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-protocols",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_main_retries_idle_attempt.records",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_exhausted_retries_fail_clearly.chat-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_exhausted_retries_fail_clearly"
+        }
+      ]
+    },
+    {
+      "id": "stream-idle.test_exhausted_retries_fail_clearly.codex-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-protocols",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_exhausted_retries_fail_clearly.records",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_content_and_request_deadlines.chat-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_content_and_request_deadlines"
+        }
+      ]
+    },
+    {
+      "id": "stream-idle.test_content_and_request_deadlines.codex-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-protocols",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_content_and_request_deadlines.records",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_reasoning_progress_extends_content_deadline.chat-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_reasoning_progress_extends_content_deadline"
+        }
+      ]
+    },
+    {
+      "id": "stream-idle.test_reasoning_progress_extends_content_deadline.codex-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-protocols",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_reasoning_progress_extends_content_deadline.records",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_pauses_shorter_than_timeout.chat-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_pauses_shorter_than_timeout"
+        }
+      ]
+    },
+    {
+      "id": "stream-idle.test_pauses_shorter_than_timeout.codex-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-protocols",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_pauses_shorter_than_timeout.records",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_heartbeats_keep_stream_alive.chat-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_heartbeats_keep_stream_alive"
+        }
+      ]
+    },
+    {
+      "id": "stream-idle.test_heartbeats_keep_stream_alive.codex-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-protocols",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_heartbeats_keep_stream_alive.records",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_partial_bytes_without_newline_keep_stream_alive.chat-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_partial_bytes_without_newline_keep_stream_alive"
+        }
+      ]
+    },
+    {
+      "id": "stream-idle.test_partial_bytes_without_newline_keep_stream_alive.codex-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-protocols",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_partial_bytes_without_newline_keep_stream_alive.records",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_first_body_wait_is_not_a_gap.chat-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_first_body_wait_is_not_a_gap"
+        }
+      ]
+    },
+    {
+      "id": "stream-idle.test_first_body_wait_is_not_a_gap.codex-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-protocols",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_first_body_wait_is_not_a_gap.records",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_visible_partial_preserves_replay_boundary.chat-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_visible_partial_preserves_replay_boundary"
+        }
+      ]
+    },
+    {
+      "id": "stream-idle.test_visible_partial_preserves_replay_boundary.codex-wire",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "provider-protocols",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_visible_partial_preserves_replay_boundary.records",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_summary_retries_without_committing_failed_text",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "session-context",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_resume_log_without_max_gap",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_tools_llm_retries_after_partial_reply",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "background",
+      "tests": []
+    },
+    {
+      "id": "stream-idle.test_child_inherits_timeout_without_rereading_config",
+      "reference": "tests/test_stream_idle.py",
+      "owner": "provider-streaming",
+      "due": "background",
+      "tests": []
+    },
+    {
+      "id": "effort.chat-wire",
+      "reference": "tests/test_effort.py",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_effort_wire"
+        }
+      ]
+    },
+    {
+      "id": "effort.codex-wire",
+      "reference": "tests/test_effort.py",
+      "owner": "provider-streaming",
+      "due": "provider-protocols",
+      "tests": []
+    },
+    {
+      "id": "effort.precedence",
+      "reference": "tests/test_effort.py",
+      "owner": "provider-streaming",
+      "due": "config-auth",
+      "tests": []
+    },
+    {
+      "id": "effort.step-constant",
+      "reference": "tests/test_effort.py",
+      "owner": "provider-streaming",
+      "due": "session-context",
+      "tests": []
+    },
+    {
+      "id": "effort.legacy-run",
+      "reference": "tests/test_effort.py",
+      "owner": "provider-streaming",
+      "due": "sandbox-run",
+      "tests": []
+    },
+    {
+      "id": "effort.legacy-resume",
+      "reference": "tests/test_effort.py",
+      "owner": "provider-streaming",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "providers.test_chat_completion_consistency",
+      "reference": "tests/test_providers.py",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_chat_completion_consistency"
+        }
+      ]
+    },
+    {
+      "id": "providers.test_chat_preserves_http_rejection_during_upload",
+      "reference": "tests/test_providers.py",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_chat_preserves_http_rejection_during_upload"
+        }
+      ]
+    },
+    {
+      "id": "sse.joins-data-lines",
+      "reference": "src/provider/sse.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_sse_multiline"
+        }
+      ]
+    },
+    {
+      "id": "openai.chunks-usage",
+      "reference": "src/provider/openai.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_fragmented_tool_arguments_and_usage"
+        }
+      ]
+    },
+    {
+      "id": "openai.omit-null-fields",
+      "reference": "src/provider/openai.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_request_shape"
+        }
+      ]
+    },
+    {
+      "id": "openai.reasoning-thinking",
+      "reference": "src/provider/openai.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_effort_wire"
+        }
+      ]
+    },
+    {
+      "id": "openai.summary-request",
+      "reference": "src/provider/openai.zig",
+      "owner": "provider-streaming",
+      "due": "session-context",
+      "tests": []
+    },
+    {
+      "id": "openai.argument-timing",
+      "reference": "src/provider/openai.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_fragmented_tool_arguments_and_usage"
+        }
+      ]
+    },
+    {
+      "id": "openai.json-object",
+      "reference": "src/provider/openai.zig",
+      "owner": "provider-streaming",
+      "due": "background",
+      "tests": []
+    },
+    {
+      "id": "openai.custom-effort",
+      "reference": "src/provider/openai.zig",
+      "owner": "provider-streaming",
+      "due": "config-auth",
+      "tests": []
+    },
+    {
+      "id": "openai.images",
+      "reference": "src/provider/openai.zig",
+      "owner": "provider-streaming",
+      "due": "replay-images",
+      "tests": []
+    },
+    {
+      "id": "idle.diagnostic",
+      "reference": "src/provider/idle.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_exhausted_retries_fail_clearly"
+        }
+      ]
+    },
+    {
+      "id": "idle.first-read",
+      "reference": "src/provider/idle.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_main_retries_idle_attempt"
+        }
+      ]
+    },
+    {
+      "id": "idle.partial-lines",
+      "reference": "src/provider/idle.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_partial_bytes_without_newline_keep_stream_alive"
+        }
+      ]
+    },
+    {
+      "id": "idle.cancel-read",
+      "reference": "src/provider/idle.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_cancel_stream"
+        }
+      ]
+    },
+    {
+      "id": "cancel.request-deadline",
+      "reference": "src/provider/cancel.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_content_and_request_deadlines"
+        }
+      ]
+    },
+    {
+      "id": "cancel.pre-cancel-and-active",
+      "reference": "src/provider/cancel.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_cancel_stream"
+        }
+      ]
+    },
+    {
+      "id": "cancel.watcher-stop",
+      "reference": "src/provider/cancel.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_cancel_stream"
+        }
+      ]
+    },
+    {
+      "id": "retry.forward-data-notices",
+      "reference": "src/provider/retry.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_main_retries_idle_attempt"
+        }
+      ]
+    },
+    {
+      "id": "retry.codex-replay",
+      "reference": "src/provider/retry.zig",
+      "owner": "provider-streaming",
+      "due": "provider-protocols",
+      "tests": []
+    },
+    {
+      "id": "retry.limit-detail",
+      "reference": "src/provider/retry.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_exhausted_retries_fail_clearly"
+        }
+      ]
+    },
+    {
+      "id": "retry.codex-after",
+      "reference": "src/provider/retry.zig",
+      "owner": "provider-streaming",
+      "due": "provider-protocols",
+      "tests": []
+    },
+    {
+      "id": "retry.cancel-backoff",
+      "reference": "src/provider/retry.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_cancel_retry"
+        }
+      ]
+    },
+    {
+      "id": "retry.buffered-replay",
+      "reference": "src/provider/retry.zig",
+      "owner": "provider-streaming",
+      "due": "session-context",
+      "tests": []
+    },
+    {
+      "id": "retry.idle-visible",
+      "reference": "src/provider/retry.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_visible_partial_preserves_replay_boundary"
+        }
+      ]
+    },
+    {
+      "id": "timing.argument-samples",
+      "reference": "src/provider/timing.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_fragmented_tool_arguments_and_usage"
+        }
+      ]
+    },
+    {
+      "id": "timing.attempt-reset",
+      "reference": "src/provider/timing.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_main_retries_idle_attempt"
+        }
+      ]
+    },
+    {
+      "id": "timing.sparse-indices",
+      "reference": "src/provider/timing.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_fragmented_tool_arguments_and_usage"
+        }
+      ]
+    },
+    {
+      "id": "timing.fixed-slots",
+      "reference": "src/provider/timing.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_fragmented_tool_arguments_and_usage"
+        }
+      ]
+    },
+    {
+      "id": "timing.lazy-storage",
+      "reference": "src/provider/timing.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_fragmented_tool_arguments_and_usage"
+        }
+      ]
+    },
+    {
+      "id": "timing.byte-gaps",
+      "reference": "src/provider/timing.zig",
+      "owner": "provider-streaming",
+      "due": "provider-streaming",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_first_body_wait_is_not_a_gap"
+        }
+      ]
+    },
+    {
+      "id": "provider.explicit-effort",
+      "reference": "src/provider.zig",
+      "owner": "provider-streaming",
+      "due": "config-auth",
+      "tests": []
+    },
+    {
+      "id": "provider.provider-definitions",
+      "reference": "src/provider.zig",
+      "owner": "provider-streaming",
+      "due": "provider-protocols",
+      "tests": []
+    },
+    {
+      "id": "provider.model-catalogs",
+      "reference": "src/provider.zig",
+      "owner": "provider-streaming",
+      "due": "config-auth",
+      "tests": []
+    },
+    {
+      "id": "provider.vision",
+      "reference": "src/provider.zig",
+      "owner": "provider-streaming",
+      "due": "replay-images",
+      "tests": []
+    }
+  ]
+}

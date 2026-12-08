@@ -2,7 +2,7 @@
 
 The target is full behavioral parity with nib 0.34.0, followed by a separately approved cutover. The current Rust Session loop is a prototype, not an accepted parity slice. The Zig reference is the sibling `../nib-code` at `87d4578afce2723267de4599b8df178185e200c8`. Read committed reference files with `git -C ../nib-code show <commit>:<path>` so the reference does not drift while Zig development continues. Do not edit the Zig repository.
 
-The [execution plan](execution-plan.md) defines preparation, shared contracts, slice dependencies, case-level coverage and the review/delegation workflow. Keep preparation separate from acceptance; the current runner does not yet enforce case-level dependencies.
+The [execution plan](execution-plan.md) defines preparation, shared contracts, slice dependencies, case-level coverage and the review/delegation workflow. Keep preparation separate from acceptance. `cases.json` now records case ownership, due slices and planned test symbols; the runner checks due evidence, but assertion equivalence requires review.
 
 ## One iteration
 
@@ -41,9 +41,9 @@ This uses the existing nib's configured provider and may incur model costs. It r
 
 ## Plan and acceptance
 
-`plan.json` is the ordered inventory of slices, reference source globs, reference tests, and required Rust parity gates. `status` checks that every tracked baseline source/build file and test script is accounted for. A reference test assigned to a slice may depend on later slices; retain its cases and record such dependencies explicitly rather than deleting or weakening assertions. Slice acceptance is based on the declared scope, not on a count of translated lines.
+`plan.json` is the ordered inventory of slices, reference source globs, reference tests, supporting fixtures and distribution artifacts, and required Rust parity gates. `cases.json` maps pinned behavior groups to owning and due slices and planned Rust test symbols; extend the map before each slice. `status` checks that every tracked baseline source/build file, test script, and supporting artifact in the declared inventory is accounted for. A reference test assigned to a slice may depend on later slices; retain its cases and record such dependencies explicitly rather than deleting or weakening assertions. Slice acceptance is based on the declared scope, not on a count of translated lines.
 
-A parity gate is an offline Python black-box test suite that uses `NIB_TEST_BIN`. Port the original cases it covers, including error paths, and retain their useful fixtures. `check` requires a gate file but cannot prove that it contains all meaningful assertions. Review the original suite and the implementation before accepting; record gaps and withhold acceptance when the slice's scope is incomplete. Never replace a failing assertion with an unconditional pass. Tests must use temporary homes/workspaces, mock providers and synthetic credentials. Do not access the live nib auth/config/session store.
+A parity gate is an offline Python black-box test suite that uses `NIB_TEST_BIN`. Port the original cases it covers, including error paths, and retain their useful fixtures. `check` requires the gate and the test path/symbol for every due case; this is a mechanical check, not proof that it contains all meaningful assertions. It isolates subprocess home and provider environments and continues to run all gates after the final acceptance. Review the original suite and the implementation before accepting; record gaps and withhold acceptance when the slice's scope is incomplete. Never replace a failing assertion with an unconditional pass. Tests must use temporary homes/workspaces, mock providers and synthetic credentials. Do not access the live nib auth/config/session store.
 
 The product principles and UI/log behavior in the reference docs apply. Use Rust libraries when they remove real maintenance cost. Keep concrete types and direct ownership; measure optional features, TLS, runtime, rendering, and binary size. Do not add a heavyweight framework simply to port a small component.
 
