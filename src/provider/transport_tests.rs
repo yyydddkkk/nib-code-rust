@@ -60,8 +60,24 @@ fn failed_run_drops_detached_async_work_but_success_keeps_runtime() {
     assert_eq!(error.reason, "test failure");
     assert!(dropped.load(Ordering::Acquire));
     assert!(transport.connection.borrow().is_none());
-    transport.run(async { Ok(()) }).unwrap();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let guard = DropFlag(dropped.clone());
+    transport
+        .run(async {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let _guard = guard;
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+            });
+            ready.await.unwrap();
+            Ok(())
+        })
+        .unwrap();
     assert!(transport.connection.borrow().is_some());
+    assert!(!dropped.load(Ordering::Acquire));
+    drop(transport);
+    assert!(dropped.load(Ordering::Acquire));
 }
 
 // A minimal test-only resolver: issue a DNS A query over real loopback UDP
@@ -344,6 +360,243 @@ fn attempt(
 
 const SSE: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n";
 
+fn write_sse(socket: &mut TcpStream, len: usize) {
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {len}\r\n\r\n"
+    )
+    .unwrap();
+    socket.write_all(SSE).unwrap();
+}
+
+#[test]
+fn fully_framed_chunked_streams_can_reuse_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+    let transport = Transport::new(true).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut socket = accept(&listener);
+            for _ in 0..2 {
+                read_request(&mut socket);
+                let mut response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n", SSE.len()).into_bytes();
+                response.extend_from_slice(SSE);
+                response.extend_from_slice(b"\r\n0\r\n\r\n");
+                socket.write_all(&response).unwrap();
+            }
+            assert_closed(&mut socket);
+        });
+        for _ in 0..2 {
+            assert!(attempt(&transport, &endpoint, header_limits()).0.is_ok());
+            assert!(transport.connection.borrow().is_some());
+        }
+        drop(transport);
+    });
+}
+
+#[test]
+fn completed_stream_with_unfinished_http_body_releases_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+    let transport = Transport::new(true).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut socket = accept(&listener);
+            read_request(&mut socket);
+            // Logical completion precedes HTTP completion. Never send the
+            // remaining byte, and keep the peer open until the client closes.
+            write_sse(&mut socket, SSE.len() + 1);
+            assert_closed(&mut socket);
+            let mut socket = accept(&listener);
+            read_request(&mut socket);
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n", SSE.len()).unwrap();
+            socket.write_all(SSE).unwrap();
+            socket.write_all(b"\r\n").unwrap();
+            // No terminating chunk either.
+            assert_closed(&mut socket);
+            let mut socket = accept(&listener);
+            read_request(&mut socket);
+            write_sse(&mut socket, SSE.len());
+        });
+        for _ in 0..2 {
+            let (result, report, _) = attempt(&transport, &endpoint, header_limits());
+            assert!(result.is_ok());
+            assert_eq!(report.content_bytes, 5);
+            assert_eq!(report.bytes, SSE.len() as u64);
+            assert!(transport.connection.borrow().is_none());
+        }
+        assert!(attempt(&transport, &endpoint, header_limits()).0.is_ok());
+    });
+}
+
+#[test]
+fn backpressured_upload_releases_connection_on_completion_or_cancellation() {
+    const LEN: usize = 16 * 1024 * 1024;
+    for canceled in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let transport = Transport::new(true).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (done, returned) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let cancel_ref = &cancel;
+            scope.spawn(move || {
+                let mut socket = accept(&listener);
+                let head = proxy_head(&mut socket);
+                assert!(head.contains(&format!("content-length: {LEN}\r\n")));
+                // Do not drain the request while the response is processed.
+                if canceled {
+                    cancel_ref.store(true, Ordering::Release);
+                } else {
+                    write_sse(&mut socket, SSE.len());
+                }
+                returned.recv_timeout(TEST_TIMEOUT).unwrap();
+                let mut received = 0;
+                let mut buffer = [0; 8192];
+                loop {
+                    match socket.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) => received += n,
+                        Err(e) if e.kind() == ErrorKind::ConnectionReset => break,
+                        other => panic!("upload socket not closed: {other:?}"),
+                    }
+                }
+                assert!(received < LEN, "fixture did not exercise unfinished upload");
+            });
+            let result = transport.run(transport.request(
+                &endpoint,
+                None,
+                vec![b'x'; LEN],
+                &clock(&cancel),
+                &mut |_| {},
+            ));
+            done.send(()).unwrap();
+            if canceled {
+                assert!(matches!(result, Err(e) if e.reason == "provider request canceled"));
+            } else {
+                assert!(result.is_ok());
+            }
+            assert!(transport.connection.borrow().is_none());
+        });
+    }
+}
+
+#[test]
+fn repeated_reuse_cancel_and_recovery_release_all_sockets() {
+    const CYCLES: usize = 4;
+    const REQUESTS: usize = 8;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+    let transport = Transport::new(true).unwrap();
+    let cancel = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..CYCLES {
+                let mut socket = accept(&listener);
+                for _ in 0..REQUESTS {
+                    read_request(&mut socket);
+                    write_sse(&mut socket, SSE.len());
+                }
+                read_request(&mut socket);
+                cancel.store(true, Ordering::Release);
+                assert_closed(&mut socket);
+            }
+            let mut socket = accept(&listener);
+            read_request(&mut socket);
+            write_sse(&mut socket, SSE.len());
+            assert_closed(&mut socket);
+        });
+        for _ in 0..CYCLES {
+            for _ in 0..REQUESTS {
+                assert!(
+                    attempt(
+                        &transport,
+                        &endpoint,
+                        Limits {
+                            idle: TEST_TIMEOUT,
+                            content: TEST_TIMEOUT,
+                            request: TEST_TIMEOUT
+                        }
+                    )
+                    .0
+                    .is_ok()
+                );
+            }
+            let result = transport.run(transport.request(
+                &endpoint,
+                None,
+                b"{}".to_vec(),
+                &clock(&cancel),
+                &mut |_| {},
+            ));
+            assert!(matches!(result, Err(e) if e.reason == "provider request canceled"));
+            assert!(transport.connection.borrow().is_none());
+            cancel.store(false, Ordering::Release);
+        }
+        assert!(attempt(&transport, &endpoint, header_limits()).0.is_ok());
+        assert!(transport.connection.borrow().is_some());
+        drop(transport);
+    });
+}
+
+#[test]
+fn websocket_session_reset_and_drop_close_upgraded_socket_without_another_run() {
+    use crate::provider::Provider;
+    use tokio_tungstenite::tungstenite::{Message, accept as accept_websocket};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let mut provider = ChatCompletions::resolved(
+        &endpoint,
+        "mock".into(),
+        None,
+        WireConfig {
+            provider: "codex".into(),
+            protocol: Protocol::Responses,
+            cache_key: "first".into(),
+            ..WireConfig::default()
+        },
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let (closed, observed) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            for _ in 0..2 {
+                let mut socket = accept_websocket(accept(&listener)).unwrap();
+                for _ in 0..2 {
+                    let message = socket.read().unwrap();
+                    let request: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                    assert_eq!(request["type"], "response.create");
+                    socket.send(Message::Text(r#"{"type":"response.completed","response":{"id":"mock-response","status":"completed"}}"#.into())).unwrap();
+                }
+                assert_closed(socket.get_mut());
+                closed.send(()).unwrap();
+            }
+        });
+        for session in 0..2 {
+            for _ in 0..2 {
+                let result = provider.transport.run(provider.transport.request_provider(
+                    &provider,
+                    br#"{"input":[]}"#.to_vec(),
+                    &clock(&cancel),
+                    &mut |_| {},
+                ));
+                assert!(result.is_ok(), "{:?}", result.err());
+                assert!(provider.transport.websocket.borrow().is_some());
+            }
+            if session == 0 {
+                provider.set_cache_key("second");
+                assert!(provider.transport.websocket.borrow().is_none());
+                assert!(provider.transport.connection.borrow().is_some());
+                observed.recv_timeout(TEST_TIMEOUT).unwrap();
+            }
+        }
+        drop(provider);
+        observed.recv_timeout(TEST_TIMEOUT).unwrap();
+    });
+}
+
 #[test]
 fn fragmented_headers_renew_idle_on_new_and_reused_connection_without_counting_headers() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -592,6 +845,55 @@ fn https_connect_sends_only_proxy_auth_then_tls_clienthello_and_cancels() {
         assert!(matches!(result, Err(e) if e.reason.contains("canceled")));
         assert!(transport.connection.borrow().is_none());
     });
+}
+
+#[test]
+fn pending_proxy_connect_response_is_closed_on_cancellation_or_deadline() {
+    for canceled in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let transport = proxy_transport(Matcher::builder().all(proxy).build());
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut socket = accept(&listener);
+                let head = proxy_head(&mut socket);
+                assert!(head.starts_with("CONNECT provider.invalid:443 HTTP/1.1\r\n"));
+                // Stop before any proxy response or TLS handshake.
+                if canceled {
+                    cancel.store(true, Ordering::Release);
+                }
+                assert_closed(&mut socket);
+            });
+            let clock = Clock::new(
+                Limits {
+                    idle: TEST_TIMEOUT,
+                    content: TEST_TIMEOUT,
+                    request: if canceled {
+                        TEST_TIMEOUT
+                    } else {
+                        Duration::from_secs(1)
+                    },
+                },
+                &cancel,
+                Instant::now(),
+            );
+            let result = transport.run(transport.request(
+                "https://provider.invalid/",
+                None,
+                b"{}".to_vec(),
+                &clock,
+                &mut |_| {},
+            ));
+            let error = result.err().expect("proxy unexpectedly completed");
+            if canceled {
+                assert_eq!(error.reason, "provider request canceled");
+            } else {
+                assert!(error.reason.contains("Model request timeout"));
+            }
+            assert!(transport.connection.borrow().is_none());
+        });
+    }
 }
 
 #[test]

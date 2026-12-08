@@ -9,7 +9,7 @@ use bytes::Bytes;
 use hickory_resolver::{TokioResolver, config::LookupIpStrategy};
 use http::{Extensions, Request, Response, Uri, header};
 use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
-use hyper::body::{Frame, Incoming};
+use hyper::body::{Body as _, Frame, Incoming};
 use hyper_rustls::HttpsConnector;
 use hyper_util::{
     client::{
@@ -25,7 +25,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     future::Future,
     io,
     net::SocketAddr,
@@ -113,6 +113,7 @@ struct RequestWrites {
     remaining: usize,
     delimiter: u32,
     head_done: bool,
+    flushed: bool,
 }
 
 impl RequestWrites {
@@ -121,6 +122,7 @@ impl RequestWrites {
             remaining: len,
             delimiter: 0,
             head_done: false,
+            flushed: false,
         }
     }
 
@@ -237,6 +239,7 @@ impl HeaderObserver {
     fn flushed(&self, id: &SocketId) {
         self.with_selected(id, |active| {
             if active.outgoing.complete() {
+                active.outgoing.flushed = true;
                 active.clock.activate();
             }
         });
@@ -297,6 +300,18 @@ impl HeaderObserver {
 }
 
 struct HeaderGuard(HeaderObserver);
+
+impl HeaderGuard {
+    fn upload_flushed(&self) -> bool {
+        self.0
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|active| active.outgoing.flushed)
+    }
+}
+
 impl Drop for HeaderGuard {
     fn drop(&mut self) {
         self.0.clear();
@@ -547,6 +562,7 @@ struct Connection {
     observer: HeaderObserver,
     matcher: Option<Arc<Matcher>>,
     runtime: Runtime,
+    retire: Cell<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -638,6 +654,7 @@ impl Connection {
             observer,
             matcher,
             runtime,
+            retire: Cell::new(false),
         })
     }
 
@@ -680,10 +697,11 @@ impl Transport {
             );
         }
         let result = {
-            let connection = self.connection.borrow();
-            connection.as_ref().unwrap().runtime.block_on(async {
+            let borrowed = self.connection.borrow();
+            let connection = borrowed.as_ref().unwrap();
+            connection.runtime.block_on(async {
                 let result = future.await;
-                if result.is_ok() {
+                if result.is_ok() && !connection.retire.get() {
                     // Let Hyper return a completed HTTP/1 connection to its
                     // pool or process a dropped response before parking the
                     // runtime. This is only a reuse opportunity on success.
@@ -692,11 +710,20 @@ impl Transport {
                 result
             })
         };
-        if result.is_err() {
-            self.websocket.borrow_mut().take();
-            self.connection.borrow_mut().take().unwrap().shutdown();
+        let retire = self.connection.borrow().as_ref().unwrap().retire.get();
+        if result.is_err() || retire {
+            self.shutdown();
         }
         result
+    }
+
+    fn shutdown(&self) {
+        // The upgraded socket also belongs to this runtime. Release it
+        // before shutting down the I/O driver, including on normal drop.
+        self.reset_session_socket();
+        if let Some(connection) = self.connection.borrow_mut().take() {
+            connection.shutdown();
+        }
     }
 
     #[cfg(test)]
@@ -958,7 +985,6 @@ impl Transport {
                 },
             });
         }
-        drop(headers);
         let media_type = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -969,13 +995,47 @@ impl Transport {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        match media_type.as_str() {
+        let result = match media_type.as_str() {
             "text/event-stream" => decode::stream(&mut response, clock, emit, provider).await,
             "application/json" if wire.protocol == Protocol::ChatCompletions => {
                 decode::nonstream(&mut response, clock, emit).await
             }
             _ => Err(Failure::retry("invalid provider response content type")),
+        };
+        // Model completion need not coincide with HTTP message completion.
+        // Never park a dispatcher with an unfinished upload or response:
+        // dropping Incoming/the upload producer alone does not synchronously
+        // stop the HTTP connection task. Keep the completed reply, but retire
+        // this runtime rather than waiting for an uncooperative peer.
+        if result.is_ok() && (!headers.upload_flushed() || !response_finished(&mut response).await)
+        {
+            self.connection.borrow().as_ref().unwrap().retire.set(true);
         }
+        result
+    }
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+// A chunked response may deliver the completion event before Hyper consumes
+// its terminating chunk/trailers. Give framing only a bounded opportunity to
+// finish, without counting any additional model bytes or draining a body.
+async fn response_finished(response: &mut Response<Incoming>) -> bool {
+    let body = response.body_mut();
+    if body.is_end_stream() {
+        return true;
+    }
+    if body.size_hint().exact().is_some_and(|len| len > 0) {
+        return false;
+    }
+    match tokio::time::timeout(Duration::from_millis(5), body.frame()).await {
+        Ok(None) => true,
+        Ok(Some(Ok(frame))) => frame.is_trailers() && body.is_end_stream(),
+        _ => false,
     }
 }
 
