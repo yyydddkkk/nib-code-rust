@@ -1,15 +1,20 @@
 //! Header-only image attachments. No pixel decoding or capture.
 #[cfg(test)]
 mod tests;
-use anyhow::{Result, ensure};
+use anyhow::Result;
+#[cfg(unix)]
+use anyhow::ensure;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::{
     fs,
+    fs::File,
     io::{Read, Write},
-    path::{Path, PathBuf},
 };
 
 pub const MAX_BYTES: usize = 5 * 1024 * 1024;
@@ -129,49 +134,145 @@ pub struct Image {
     pub bytes: u64,
     pub width: u32,
     pub height: u32,
+    // Never deserialize a filesystem authority from a log.
+    #[serde(skip)]
+    directory: Option<PathBuf>,
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>> {
-    ensure!(path.metadata()?.is_file(), "not a regular image file");
-    let file = fs::File::open(path)?;
-    ensure!(file.metadata()?.is_file(), "not a regular image file");
+#[cfg(unix)]
+fn read_file(file: File) -> Result<Vec<u8>> {
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "not a regular image file");
+    ensure!(
+        metadata.len() <= MAX_BYTES as u64,
+        "image is larger than 5 MB"
+    );
     let mut data = Vec::new();
     file.take(MAX_BYTES as u64 + 1).read_to_end(&mut data)?;
     ensure!(data.len() <= MAX_BYTES, "image is larger than 5 MB");
     Ok(data)
 }
 
+// Only the CLI calls this for an explicitly selected source path.
+#[cfg(unix)]
+pub fn import(dir: &Path, source: &Path) -> Result<Image> {
+    use nix::libc;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(source)?;
+    let data = read_file(file)?;
+    let name = source
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("missing image name"))?;
+    store(dir, &name.to_string_lossy(), &data)
+}
+
+#[cfg(not(unix))]
+pub fn import(_dir: &Path, _source: &Path) -> Result<Image> {
+    anyhow::bail!("image attachments are not supported on this platform yet")
+}
+
+#[cfg(unix)]
+fn filename(data: &[u8], format: Format) -> String {
+    let digest = Sha256::digest(data);
+    let hash: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{hash}.{}", format.extension())
+}
+
+// Open the session-owned directory and its child using directory descriptors.
+// Neither a symlink swapped into the image directory nor one at the image
+// filename can redirect a resumed reference outside this directory.
+#[cfg(unix)]
+fn open_directory(dir: &Path, create: bool) -> Result<File> {
+    use nix::{
+        errno::Errno,
+        fcntl::{OFlag, open, openat},
+        sys::stat::{Mode, mkdirat},
+    };
+    let parent = dir
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing image directory parent"))?;
+    let name = dir
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("missing image directory name"))?;
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let parent = open(parent, flags, Mode::empty())?;
+    if create {
+        match mkdirat(&parent, name, Mode::S_IRWXU) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(openat(&parent, name, flags, Mode::empty())?.into())
+}
+
+#[cfg(unix)]
+fn read_entry(dir: &File, name: &std::ffi::OsStr) -> Result<Vec<u8>> {
+    use nix::{
+        fcntl::{OFlag, openat},
+        sys::stat::Mode,
+    };
+    use std::os::unix::fs::MetadataExt;
+    let file: File = openat(
+        dir,
+        name,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?
+    .into();
+    ensure!(file.metadata()?.nlink() == 1, "invalid linked image file");
+    read_file(file)
+}
+
+#[cfg(unix)]
 pub fn store(dir: &Path, name: &str, data: &[u8]) -> Result<Image> {
+    use nix::{
+        errno::Errno,
+        fcntl::{OFlag, openat},
+        sys::stat::Mode,
+        unistd::{UnlinkatFlags, unlinkat},
+    };
     ensure!(data.len() <= MAX_BYTES, "image is larger than 5 MB");
     let info = probe(data)
         .ok_or_else(|| anyhow::anyhow!("unsupported image: expected png, jpeg, gif or webp"))?;
-    let digest = Sha256::digest(data);
-    let hash: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    let path = dir.join(format!("{hash}.{}", info.format.extension()));
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)?;
-    // Atomic replacement, without following an existing destination symlink.
-    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-        || read_bounded(&path).as_deref().ok() != Some(data)
-    {
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(data)?;
-        tmp.persist(&path)?;
+    let filename = filename(data, info.format);
+    let directory = open_directory(dir, true)?;
+    let entry = std::ffi::OsStr::new(&filename);
+    match openat(
+        &directory,
+        entry,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    ) {
+        Ok(fd) => {
+            let mut file = File::from(fd);
+            if let Err(error) = file.write_all(data).and_then(|_| file.sync_data()) {
+                let _ = unlinkat(&directory, entry, UnlinkatFlags::NoRemoveDir);
+                return Err(error.into());
+            }
+        }
+        Err(Errno::EEXIST) => ensure!(
+            read_entry(&directory, entry)? == data,
+            "stored image is invalid"
+        ),
+        Err(error) => return Err(error.into()),
     }
     Ok(Image {
-        path,
+        path: dir.join(filename),
         name: name.into(),
         media_type: info.format.media_type().into(),
         bytes: data.len() as u64,
         width: info.width,
         height: info.height,
+        directory: Some(dir.into()),
     })
+}
+
+#[cfg(not(unix))]
+pub fn store(_dir: &Path, _name: &str, _data: &[u8]) -> Result<Image> {
+    anyhow::bail!("image attachments are not supported on this platform yet")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -195,12 +296,53 @@ impl Image {
                     && i.format.media_type() == self.media_type
             })
     }
+    /// Bind a deserialized reference to its owning log's directory, not to
+    /// any directory recorded by the reference itself.
+    pub fn bind(&mut self, directory: &Path) {
+        self.directory = Some(directory.into());
+    }
+
+    #[cfg(unix)]
+    fn load(&self) -> Result<Vec<u8>> {
+        let dir = self
+            .directory
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("unbound image reference"))?;
+        let name = self
+            .path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("invalid image reference"))?;
+        let name_text = name.to_str().unwrap_or("");
+        let (hash, extension) = name_text.split_once('.').unwrap_or_default();
+        ensure!(
+            hash.len() == 32
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && matches!(extension, "png" | "jpg" | "gif" | "webp")
+                && self.path == dir.join(name),
+            "image reference outside Session directory"
+        );
+        let data = read_entry(&open_directory(dir, false)?, name)?;
+        let info = probe(&data).ok_or_else(|| anyhow::anyhow!("invalid stored image"))?;
+        ensure!(
+            self.validate(&data) && filename(&data, info.format) == name_text,
+            "invalid stored image"
+        );
+        Ok(data)
+    }
+
+    #[cfg(not(unix))]
+    fn load(&self) -> Result<Vec<u8>> {
+        anyhow::bail!("image references unavailable on this platform")
+    }
+
     pub fn part(&self, vision: bool) -> Part {
         if !vision {
             return Part::Text(self.omitted_text());
         }
-        match read_bounded(&self.path) {
-            Ok(data) if self.validate(&data) => Part::Data {
+        match self.load() {
+            Ok(data) => Part::Data {
                 media_type: self.media_type.clone(),
                 base64: STANDARD.encode(data),
             },

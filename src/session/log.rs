@@ -269,6 +269,10 @@ fn valid_history(messages: &[Message]) -> bool {
 }
 
 impl Log {
+    pub fn image_directory(&self) -> PathBuf {
+        self.directory.join(format!("{}.images", self.id))
+    }
+
     pub fn create(directory: &Path, mut header: Value, messages: &[Message]) -> Result<Self> {
         create_directory(directory)?;
         let id = id()?;
@@ -418,6 +422,14 @@ impl Log {
         }
         if damaged {
             log.append(json!({"repair":true}))?;
+        }
+        let directory = log.image_directory();
+        for message in &mut history {
+            if let Message::User { images, .. } = message {
+                for image in images {
+                    image.bind(&directory);
+                }
+            }
         }
         Ok((log, history))
     }

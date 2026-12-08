@@ -1,0 +1,228 @@
+"""Offline CLI-only attachment tests. All images are generated in a temporary workspace."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import threading
+import unittest
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from test_provider_protocols import responses, messages
+
+BIN = Path(os.environ.get("NIB_TEST_BIN", Path(__file__).resolve().parents[2] / "target/debug/nib")).resolve()
+
+
+def png(color):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\x00" + bytes(color)))
+            + chunk(b"IEND", b""))
+
+
+@unittest.skipUnless(os.name == "posix", "confined attachment storage currently requires Unix")
+class UserImages(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="nib-user-images-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.home = self.root / "home"
+        self.workspace = self.root / "workspace"
+        self.home.mkdir()
+        self.workspace.mkdir()
+        self.config = self.home / "config.toml"
+        self.source = self.workspace / "synthetic shot.png"
+        self.data = png((10, 20, 30))
+        self.source.write_bytes(self.data)
+        self.encoded = base64.b64encode(self.data).decode()
+        self.requests = []
+        self.protocol = "chat_completions"
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                test.requests.append((self.path, body))
+                if test.protocol == "chat_completions":
+                    data = json.dumps({"choices": [{"message": {"role": "assistant", "content": "mock answer"},
+                                                    "finish_reason": "stop"}]}).encode()
+                    media = "application/json"
+                else:
+                    events = responses(False) if test.protocol == "responses" else messages(False)
+                    data = b"".join(("data: " + json.dumps(e) + "\n\n").encode() for e in events)
+                    media = "text/event-stream"
+                self.send_response(200)
+                self.send_header("Content-Type", media)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.thread.join, 3)
+        self.addCleanup(self.server.shutdown)
+        self.env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "SYSTEMROOT") if k in os.environ}
+        self.env.update(HOME=str(self.root), USERPROFILE=str(self.root),
+                        NIB_HOME=str(self.home), CODEX_HOME=str(self.root / "codex"),
+                        NIB_PROVIDER="site", NIB_API_KEY="synthetic-key", NO_PROXY="127.0.0.1")
+        self.configure()
+
+    def configure(self, protocol="chat_completions", vision=True):
+        self.protocol = protocol
+        self.config.write_text(
+            '[providers.site]\nprotocol = "' + protocol + '"\n'
+            + f'base_url = "http://127.0.0.1:{self.server.server_port}"\n'
+            + 'model = "mock"\ncontext_window = 128000\n'
+            + f'vision = {str(vision).lower()}\napi_key_env = "NIB_API_KEY"\n')
+
+    def ask(self, *args, ok=True):
+        result = subprocess.run([str(BIN), "ask", "--json", *map(str, args)], cwd=self.workspace,
+                                env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        if ok:
+            self.assertEqual(events[-1]["end"]["text"], "mock answer")
+        else:
+            self.assertIn("error", events[-1])
+        return events
+
+    def log(self, events):
+        sid = events[0]["start"]["session_id"]
+        return self.home / "sessions" / (sid + ".jsonl")
+
+    def parts(self, index=0):
+        body = self.requests[-1][1]
+        history = body["input"] if self.protocol == "responses" else body["messages"]
+        self.assertTrue(all("images" not in m for m in history))
+        return [m["content"] for m in history if m.get("role") == "user"][index]
+
+    def image_part(self):
+        url = "data:image/png;base64," + self.encoded
+        if self.protocol == "chat_completions":
+            return {"type": "image_url", "image_url": {"url": url}}
+        if self.protocol == "responses":
+            return {"type": "input_image", "image_url": url}
+        return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": self.encoded}}
+
+    def assert_pixels(self, content, count=1):
+        self.assertEqual(content[0], {"type": "input_text" if self.protocol == "responses" else "text", "text": "describe"})
+        self.assertEqual(len(content), count + 1)
+        for part in content[1:]:
+            self.assertEqual({k: v for k, v in part.items() if k != "cache_control"}, self.image_part())
+
+    def attach(self):
+        events = self.ask("--image", self.source, "describe")
+        log = self.log(events)
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        ref = next(m["images"][0] for row in rows for m in row["messages"] if m["role"] == "user")
+        return log, rows, ref
+
+    def test_wire_and_resume_all_protocols(self):
+        for protocol, endpoint in (("chat_completions", "/chat/completions"),
+                                   ("responses", "/responses"), ("anthropic_messages", "/v1/messages")):
+            with self.subTest(protocol=protocol):
+                self.configure(protocol)
+                log, _, ref = self.attach()
+                self.assertEqual(self.requests[-1][0], endpoint)
+                self.assert_pixels(self.parts())
+                path = Path(ref["path"])
+                self.assertEqual(path.parent, log.with_suffix(".images"))
+                self.assertEqual(path.name, hashlib.sha256(self.data).hexdigest()[:32] + ".png")
+                self.assertEqual(path.read_bytes(), self.data)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((ref["name"], ref["media_type"], ref["width"], ref["height"], ref["bytes"]),
+                                 (self.source.name, "image/png", 1, 1, len(self.data)))
+                self.assertNotIn(self.encoded, log.read_text())
+                self.source.unlink()
+                self.ask("--resume", log.stem, "again")
+                self.assert_pixels(self.parts())
+                path.unlink()
+                self.ask("--resume", log.stem, "missing")
+                self.assertIn("unavailable: file is gone", self.parts()[1]["text"])
+                self.source.write_bytes(self.data)
+
+    def test_explicit_opt_in_and_limits(self):
+        self.ask(str(self.source))
+        self.assertEqual(self.parts(), str(self.source))
+        before = len(self.requests)
+        self.configure(vision=False)
+        events = self.ask("--image", self.workspace / "absent.png", "describe", ok=False)
+        self.assertIn("no image input", events[-1]["error"]["message"])
+        self.assertEqual(len(self.requests), before)
+        self.configure()
+        bad = self.workspace / "bad.png"
+        bad.write_bytes(b"not an image")
+        large = self.workspace / "large.png"
+        with large.open("wb") as out:
+            out.truncate(5 * 1024 * 1024 + 1)
+        fifo = self.workspace / "fifo.png"
+        os.mkfifo(fifo)
+        for source, error in ((bad, "unsupported image"), (large, "larger than 5 MB"),
+                              (fifo, "not a regular image file")):
+            events = self.ask("--image", source, "describe", ok=False)
+            self.assertIn(error, events[-1]["error"]["message"])
+        self.ask(*(["--image", str(self.source)] * 5), "describe", ok=False)
+        self.assertEqual(len(self.requests), before)
+
+    def test_dedup_and_request_budget(self):
+        log = self.log(self.ask(*(["--image", str(self.source)] * 4), "describe"))
+        self.assert_pixels(self.parts(), 4)
+        self.assertEqual(len(list(log.with_suffix(".images").iterdir())), 1)
+        self.ask("--resume", log.stem, "--image", self.source, "describe")
+        self.assertIn("omitted", self.parts()[1]["text"])
+        self.assert_pixels(self.parts(1))
+        self.configure(vision=False)
+        self.ask("--resume", log.stem, "no vision")
+        self.assertTrue(all("omitted" in p["text"] for p in self.parts()[1:]))
+        self.assertNotIn(self.encoded, json.dumps(self.requests[-1]))
+
+    def test_confined_references(self):
+        log, rows, ref = self.attach()
+        stored = Path(ref["path"])
+        directory = stored.parent
+        outside = self.workspace / stored.name
+        outside.write_bytes(self.data)
+        original = log.read_text()
+        for path in (outside, directory / ".." / ".." / "workspace" / outside.name):
+            with self.subTest(path=path):
+                ref["path"] = str(path)
+                log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                self.ask("--resume", log.stem, "confined")
+                self.assertIn("unavailable", self.parts()[1]["text"])
+                self.assertNotIn(self.encoded, json.dumps(self.requests[-1]))
+        log.write_text(original)
+        # Same format, size and dimensions, but different bytes: the hash
+        # must also match, not just the reference metadata.
+        altered = png((30, 20, 10))
+        self.assertEqual(len(altered), len(self.data))
+        stored.write_bytes(altered)
+        self.ask("--resume", log.stem, "tampered")
+        self.assertIn("unavailable", self.parts()[1]["text"])
+        stored.unlink()
+        for link in (lambda: stored.symlink_to(outside), lambda: os.link(outside, stored)):
+            link()
+            self.ask("--resume", log.stem, "confined")
+            self.assertIn("unavailable", self.parts()[1]["text"])
+            stored.unlink()
+        directory.rmdir()
+        directory.symlink_to(self.workspace, target_is_directory=True)
+        self.ask("--resume", log.stem, "confined")
+        self.assertIn("unavailable", self.parts()[1]["text"])
+        self.ask("--resume", log.stem, "--image", self.source, "describe", ok=False)
+        self.assertEqual(outside.read_bytes(), self.data)
+
+
+if __name__ == "__main__":
+    unittest.main()

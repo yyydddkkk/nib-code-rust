@@ -99,13 +99,14 @@ fn entry() -> Result<()> {
                 emit(json!({"start": {"session_id": session.id()}}));
             }
             let mut stats = TurnStats::default();
-            let answer = session.turn(prompt, &cancel, &mut stats, |event| {
-                if json {
-                    json_event(event, &effort);
-                } else {
-                    show_session_event(event);
-                }
-            });
+            let answer =
+                session.turn_with_images(prompt, &options.images, &cancel, &mut stats, |event| {
+                    if json {
+                        json_event(event, &effort);
+                    } else {
+                        show_session_event(event);
+                    }
+                });
             match answer {
                 Ok(answer) if json => emit(
                     json!({"end": {"text": answer, "usage": stats.usage, "steps": stats.steps, "timing":stats.timing}}),
@@ -244,6 +245,7 @@ fn connect(
         provider: cfg.provider.clone(),
         protocol,
         custom_run: cfg.custom_run,
+        vision: cfg.vision,
         account_id: cfg.credential.tokens.as_ref().map(|t| t.account_id.clone()),
         cache_key: format!(
             "rust-{}-{}",

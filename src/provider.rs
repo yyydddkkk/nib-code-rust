@@ -39,6 +39,8 @@ pub enum Message {
     },
     User {
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<nib::image::Image>,
     },
     Assistant {
         content: Option<String>,
@@ -88,6 +90,7 @@ pub struct WireConfig {
     pub provider: String,
     pub protocol: Protocol,
     pub custom_run: bool,
+    pub vision: bool,
     pub account_id: Option<String>,
     pub cache_key: String,
     pub reasoning_summary: bool,
@@ -103,6 +106,7 @@ impl Default for WireConfig {
             provider: "chat_completions".into(),
             protocol: Protocol::ChatCompletions,
             custom_run: false,
+            vision: false,
             account_id: None,
             cache_key: String::new(),
             reasoning_summary: false,
@@ -162,6 +166,10 @@ pub enum StreamEvent {
 }
 
 pub trait Provider {
+    fn supports_images(&self) -> bool {
+        false
+    }
+
     fn complete(
         &mut self,
         messages: &[Message],
@@ -332,12 +340,23 @@ impl ChatCompletions {
         });
         // Strip opaque continuation from Chat wire messages, and only replay
         // reasoning from the matching model/service (or legacy untagged Chat).
+        if self.wire.protocol != Protocol::ChatCompletions {
+            return wire::body(self, messages, &body["tools"][0]["function"]);
+        }
+        let mut budget = wire::ImageBudget::new(messages, self.wire.vision);
         for (wire_message, message) in body["messages"]
             .as_array_mut()
             .unwrap()
             .iter_mut()
             .zip(messages)
         {
+            if let Message::User { content, images } = message {
+                wire_message.as_object_mut().unwrap().remove("images");
+                if !images.is_empty() {
+                    wire_message["content"] =
+                        json!(budget.parts(content, images, nib::image::Wire::Chat));
+                }
+            }
             if let Message::Assistant { continuation, .. } = message {
                 let object = wire_message.as_object_mut().unwrap();
                 object.remove("continuation");
@@ -345,9 +364,6 @@ impl ChatCompletions {
                     object.remove("reasoning_content");
                 }
             }
-        }
-        if self.wire.protocol != Protocol::ChatCompletions {
-            return wire::body(self, messages, &body["tools"][0]["function"]);
         }
         if let Some(max) = self.wire.max_output {
             body["max_tokens"] = json!(max);
@@ -517,6 +533,10 @@ fn wait_retry(delay: Duration, cancel: &AtomicBool) -> AttemptResult<()> {
 }
 
 impl Provider for ChatCompletions {
+    fn supports_images(&self) -> bool {
+        self.wire.vision
+    }
+
     fn complete(
         &mut self,
         messages: &[Message],

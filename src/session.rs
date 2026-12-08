@@ -218,14 +218,45 @@ impl<P: Provider> Session<P> {
         prompt: String,
         cancel: &Arc<AtomicBool>,
         stats: &mut TurnStats,
+        on_event: impl FnMut(SessionEvent<'_>),
+    ) -> Result<String> {
+        self.turn_with_images(prompt, &[], cancel, stats, on_event)
+    }
+
+    pub fn turn_with_images(
+        &mut self,
+        prompt: String,
+        paths: &[PathBuf],
+        cancel: &Arc<AtomicBool>,
+        stats: &mut TurnStats,
         mut on_event: impl FnMut(SessionEvent<'_>),
     ) -> Result<String> {
         *stats = TurnStats::default();
+        ensure!(
+            paths.len() <= nib::image::MAX_PER_RUN,
+            "At most 4 images per ask"
+        );
+        let mut images = Vec::new();
+        if !paths.is_empty() {
+            ensure!(
+                self.provider.supports_images(),
+                "Selected model has no image input (does not support image input)"
+            );
+            let log = self
+                .log
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("image attachments require a Session log"))?;
+            let directory = log.image_directory();
+            for path in paths {
+                images.push(nib::image::import(&directory, path)?);
+            }
+        }
         on_event(SessionEvent::Usage(&stats.usage));
         let start = Instant::now();
         let mut committed = self.messages.len();
         self.messages.push(Message::User {
             content: self.extensions.expand(&prompt),
+            images,
         });
         let result = self.steps(cancel, stats, &mut committed, &mut on_event);
         if result.is_err() {
@@ -262,7 +293,16 @@ impl<P: Provider> Session<P> {
             return Ok(());
         };
         let mut request = self.messages[..plan.cut].to_vec();
-        request.push(Message::User { content: "Summarize the earlier conversation for continuation. Preserve the user's intent, decisions, concrete results and unresolved work. If there is an earlier summary, update it with the newer history. Return only the summary.".into() });
+        // Compaction receives metadata placeholders, not image pixels.
+        for message in &mut request {
+            if let Message::User { content, images } = message {
+                for image in images.drain(..) {
+                    content.push('\n');
+                    content.push_str(&image.omitted_text());
+                }
+            }
+        }
+        request.push(Message::User { images: vec![], content: "Summarize the earlier conversation for continuation. Preserve the user's intent, decisions, concrete results and unresolved work. If there is an earlier summary, update it with the newer history. Return only the summary.".into() });
         let summary = self
             .provider
             .summarize(&request, plan.summary_tokens, cancel);
