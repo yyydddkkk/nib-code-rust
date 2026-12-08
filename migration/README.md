@@ -2,6 +2,8 @@
 
 The target is full behavioral parity with nib 0.34.0, followed by a separately approved cutover. The current Rust Session loop is a prototype, not an accepted parity slice. The Zig reference is the sibling `../nib-code` at `87d4578afce2723267de4599b8df178185e200c8`. Read committed reference files with `git -C ../nib-code show <commit>:<path>` so the reference does not drift while Zig development continues. Do not edit the Zig repository.
 
+For linked Git worktrees, the runner first looks for the configured reference relative to that checkout, then falls back to the primary checkout's directory if the local path is absent. The pinned commit and inventory checks are unchanged.
+
 The [execution plan](execution-plan.md) defines preparation, shared contracts, slice dependencies, case-level coverage and the review/delegation workflow. Keep preparation separate from acceptance. `cases.json` now records case ownership, due slices and planned test symbols; the runner checks due evidence, but assertion equivalence requires review.
 
 ## One iteration

@@ -20,7 +20,7 @@ class Migration:
         self.plan = self.read("migration/plan.json")
         self.progress = self.read("migration/progress.json")
         self.baseline = self.plan["baseline"]
-        self.reference = (root / self.baseline["repository"]).resolve()
+        self.reference = self.reference_path()
         self.tasks = self.plan["tasks"]
         self.accepted = self.progress["accepted"]
         ids = [t["id"] for t in self.tasks]
@@ -41,6 +41,23 @@ class Migration:
         if not isinstance(self.cases, list):
             raise ValueError("cases must be a list")
         self.validate_cases()
+
+    def reference_path(self):
+        location = Path(self.baseline["repository"])
+        candidate = (self.root / location).resolve()
+        if candidate.exists() or location.is_absolute() or not (self.root / ".git").is_file():
+            return candidate
+        # Linked worktrees may live anywhere, while the configured Zig
+        # reference remains beside the primary checkout. Resolve the common
+        # Git directory without inspecting any live nib configuration.
+        common = subprocess.check_output(
+            ["git", "-C", str(self.root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            text=True,
+        ).strip()
+        git_dir = Path(common)
+        if git_dir.name == ".git":
+            return (git_dir.parent / location).resolve()
+        return candidate
 
     @staticmethod
     def relative_path(path):

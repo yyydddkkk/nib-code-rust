@@ -64,6 +64,18 @@ class MigrationTest(unittest.TestCase):
             command.assert_not_called()
         self.assertEqual((self.root / "migration/progress.json").read_bytes(), before)
 
+    def test_linked_worktree_resolves_reference_from_primary_checkout(self):
+        self.file(".git", "gitdir: /unused/worktrees/linked\n")
+        primary = self.root / "primary"
+        with patch.object(subprocess, "check_output", return_value=str(primary / ".git") + "\n") as git:
+            m = migrate.Migration(self.root)
+            self.assertEqual(m.reference, (primary / "reference").resolve())
+            git.assert_called_once()
+        (self.root / "reference").mkdir()
+        with patch.object(subprocess, "check_output") as git:
+            self.assertEqual(migrate.Migration(self.root).reference, (self.root / "reference").resolve())
+            git.assert_not_called()
+
     def test_inventory_and_prompt(self):
         m = migrate.Migration(self.root)
         with patch.object(m, "git", return_value=["src/main.zig", "tests/test_first.py"]):
