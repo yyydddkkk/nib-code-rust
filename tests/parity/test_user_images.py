@@ -153,6 +153,20 @@ class UserImages(unittest.TestCase):
                 self.assertIn("unavailable: file is gone", self.parts()[1]["text"])
                 self.source.write_bytes(self.data)
 
+    def test_fork_resume_cannot_read_parent_image_reference(self):
+        parent, rows, ref = self.attach()
+        child = parent.with_name("b" * 32 + ".jsonl")
+        inherited = rows[0]["messages"] + rows[1]["messages"]
+        header = dict(rows[0], messages=inherited, parent_session_id=parent.stem,
+                      cache_key=parent.stem,
+                      forked_from={"session": parent.stem, "message_count": len(inherited)})
+        child.write_text(json.dumps(header) + "\n")
+        self.ask("--resume", child.stem, "child")
+        self.assertIn("unavailable: file is gone", self.parts()[1]["text"])
+        self.assertTrue(Path(ref["path"]).exists())
+        self.ask("--resume", parent.stem, "parent")
+        self.assert_pixels(self.parts())
+
     def test_explicit_opt_in_and_limits(self):
         self.ask(str(self.source))
         self.assertEqual(self.parts(), str(self.source))

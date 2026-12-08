@@ -17,7 +17,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 fn main() -> ExitCode {
@@ -261,11 +261,7 @@ fn prepare_provider(
         custom_run: cfg.custom_run,
         vision: cfg.vision,
         account_id: cfg.credential.tokens.as_ref().map(|t| t.account_id.clone()),
-        cache_key: format!(
-            "rust-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        ),
+        cache_key: String::new(), // Bound to the durable Session on open.
         reasoning_summary: matches!(cfg.reasoning_summary, nib::config::Summary::Auto),
         fast: cfg.codex_fast,
         codex_websocket: matches!(cfg.codex_transport, nib::config::CodexTransport::Websocket),
@@ -349,12 +345,18 @@ fn interactive_tui(
                 tui::Command::Submit { prompt, turn } => {
                     // The generation tags future asynchronous prediction replies.
                     debug_assert!(turn > 0);
-                    let result =
-                        session.turn(prompt, &worker_cancel, &mut TurnStats::default(), |event| {
-                            if let Some(event) = tui::Event::from_session(event) {
-                                let _ = events.send(event);
-                            }
-                        });
+                    let forward = |event: SessionEvent<'_>| {
+                        if let Some(event) = tui::Event::from_session(event) {
+                            let _ = events.send(event);
+                        }
+                    };
+                    let result = if let Some(focus) = compact_focus(&prompt) {
+                        session
+                            .compact_manual(focus, &worker_cancel, forward)
+                            .map(|()| String::new())
+                    } else {
+                        session.turn(prompt, &worker_cancel, &mut TurnStats::default(), forward)
+                    };
                     if events
                         .send(tui::Event::End(result.map_err(|e| format!("{e:#}"))))
                         .is_err()
@@ -429,6 +431,11 @@ fn interactive_tui(
     result
 }
 
+fn compact_focus(prompt: &str) -> Option<&str> {
+    let rest = prompt.trim().strip_prefix("/compact")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
 fn interactive(mut session: Session<ChatCompletions>, cancel: Arc<AtomicBool>) -> Result<()> {
     let stdin = io::stdin();
     let terminal = stdin.is_terminal() && io::stdout().is_terminal();
@@ -448,6 +455,17 @@ fn interactive(mut session: Session<ChatCompletions>, cancel: Arc<AtomicBool>) -
             "/quit" => break,
             "/new" => session.reset()?,
             s if s.trim().is_empty() => {}
+            s if compact_focus(s).is_some() => {
+                if let Err(error) =
+                    session.compact_manual(compact_focus(s).unwrap(), &cancel, |event| {
+                        if let SessionEvent::Notice(text) = event {
+                            eprintln!("{}", terminal_text(text));
+                        }
+                    })
+                {
+                    eprintln!("Error: {error:#}");
+                }
+            }
             s => match session.turn(s.into(), &cancel, &mut TurnStats::default(), |event| {
                 if let SessionEvent::RunEnd { result, .. } = event {
                     show_run(result);
