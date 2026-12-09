@@ -21,6 +21,13 @@ pub struct ModelSelection {
     pub fresh: bool,
 }
 
+pub struct SessionSelection {
+    pub id: String,
+    pub label: String,
+    pub history: History,
+    pub resumed: bool,
+}
+
 pub enum Event {
     Step(usize),
     Text(String),
@@ -36,6 +43,9 @@ pub enum Event {
     Usage(Usage),
     End(Result<String, String>),
     ModelSelected(Result<ModelSelection, String>),
+    SessionsListed(Result<Vec<crate::session::log::SessionChoice>, String>),
+    Status(Vec<String>),
+    SessionSelected(Result<Option<SessionSelection>, String>),
     /// Supplied by the future Session prediction service, never requested by UI.
     #[allow(dead_code)]
     Prediction {
@@ -404,7 +414,11 @@ impl Model {
                 self.phase("Waiting for model");
             }
             Event::Usage(u) => self.usage = u,
-            Event::Prediction { .. } | Event::ModelSelected(_) => {}
+            Event::Prediction { .. }
+            | Event::ModelSelected(_)
+            | Event::SessionsListed(_)
+            | Event::Status(_)
+            | Event::SessionSelected(_) => {}
             Event::End(result) => {
                 match result {
                     Ok(answer) => {

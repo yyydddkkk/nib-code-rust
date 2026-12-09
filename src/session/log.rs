@@ -20,7 +20,7 @@ pub const RECORD_LIMIT: usize = 64 * 1024 * 1024;
 
 // A record exceeding the limit is not a torn suffix: reject it without
 // repairing or changing the durable log. Bound reads even without a newline.
-fn read_record(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<usize> {
+pub(crate) fn read_record(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<usize> {
     line.clear();
     let n = reader
         .take(RECORD_LIMIT as u64 + 1)
@@ -160,11 +160,18 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+pub struct SessionChoice {
+    pub id: String,
+    pub preview: String,
+    modified: SystemTime,
+}
+
 pub struct Log {
     file: File,
     pub id: String,
     pub directory: PathBuf,
     pub header: Value,
+    origin_model: Option<String>,
     pub ordinal: usize,
     pub context_tokens: u64,
     poisoned: bool,
@@ -335,6 +342,28 @@ impl Log {
         !self.header["forked_from"].is_null()
     }
 
+    /// The effective model may change in later committed records; adaptation
+    /// describes the frozen original system/profile, not those selections.
+    pub fn retained_profile(&self) -> Option<&str> {
+        let model = self.header["model"].as_str()?;
+        let profile = (!self.is_fork())
+            .then(|| self.header["profile"].as_str())
+            .flatten();
+        let Some(profile) = profile else {
+            return self
+                .origin_model
+                .as_deref()
+                .filter(|origin| *origin != model)
+                .map(|_| "unknown");
+        };
+        let family = context::Family::for_model(model);
+        (profile != family.profile()
+            || self.header["family"]
+                .as_str()
+                .is_some_and(|recorded| recorded != family.name()))
+        .then_some(profile)
+    }
+
     pub fn image_directory(&self) -> PathBuf {
         self.directory.join(format!("{}.images", self.id))
     }
@@ -452,6 +481,7 @@ impl Log {
             file,
             id,
             directory: directory.into(),
+            origin_model: header["model"].as_str().map(str::to_owned),
             header: header.clone(),
             ordinal: 0,
             context_tokens: context::estimate(messages),
@@ -515,7 +545,8 @@ impl Log {
             header["from"].is_null() || header["from"] == 0,
             "invalid Session header"
         );
-        let mut model = header["model"].as_str().unwrap_or("").to_owned();
+        let origin_model = header["model"].as_str().map(str::to_owned);
+        let mut model = origin_model.clone().unwrap_or_default();
         let mut history = decode_messages(&header["messages"], &header, &model)?;
         ensure!(valid_history(&history), "invalid Session header history");
         // The inherited prefix is not work performed by the child.
@@ -635,6 +666,7 @@ impl Log {
             id: id.into(),
             directory: directory.into(),
             header,
+            origin_model,
             ordinal,
             context_tokens,
             poisoned: false,
@@ -659,9 +691,16 @@ impl Log {
         Ok((log, history))
     }
 
-    pub fn latest(directory: &Path, cwd: &Path) -> Result<String> {
-        let mut latest = None;
-        for entry in fs::read_dir(directory).context("No Session for this directory")? {
+    /// Top-level Sessions started in this directory with a committed user
+    /// message. Like the pinned picker, inspect at most eight history rows.
+    pub fn list(directory: &Path, cwd: &Path) -> Result<Vec<SessionChoice>> {
+        let mut found = Vec::new();
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
             let entry = entry?;
             let path = entry.path();
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -673,14 +712,13 @@ impl Log {
             {
                 continue;
             }
-            let mut header = Vec::new();
+            let mut line = Vec::new();
             let file = File::open(&path)?;
-            if read_record(&mut BufReader::new(file), &mut header).is_err()
-                || !header.ends_with(b"\n")
-            {
+            let mut reader = BufReader::new(file);
+            if read_record(&mut reader, &mut line).is_err() || !line.ends_with(b"\n") {
                 continue;
             }
-            let Ok(header) = serde_json::from_slice::<Value>(&header) else {
+            let Ok(header) = serde_json::from_slice::<Value>(&line) else {
                 continue;
             };
             if header["cwd"].as_str() != cwd.to_str()
@@ -689,14 +727,75 @@ impl Log {
             {
                 continue;
             }
-            let modified = entry.metadata()?.modified()?;
-            if latest.as_ref().is_none_or(|(t, _)| modified > *t) {
-                latest = Some((modified, id.to_owned()));
+            let mut rows = 1;
+            while rows < 8 {
+                if read_record(&mut reader, &mut line).is_err() || !line.ends_with(b"\n") {
+                    break;
+                }
+                let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+                    rows += 1;
+                    continue;
+                };
+                if !record["diagnostic"].is_null() {
+                    continue;
+                }
+                rows += 1;
+                let Some(user) = record["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.iter().find(|message| message["role"] == "user"))
+                else {
+                    continue;
+                };
+                let preview = user["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .lines()
+                    .next()
+                    .unwrap_or("");
+                found.push(SessionChoice {
+                    id: id.to_owned(),
+                    preview: preview[..preview.floor_char_boundary(preview.len().min(60))].into(),
+                    modified: entry.metadata()?.modified()?,
+                });
+                break;
             }
         }
-        latest
-            .map(|(_, id)| id)
+        found.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
+        Ok(found)
+    }
+
+    pub fn latest(directory: &Path, cwd: &Path) -> Result<String> {
+        Self::list(directory, cwd)?
+            .into_iter()
+            .next()
+            .map(|choice| choice.id)
             .context("No Session for this directory")
+    }
+
+    pub fn resolve_id(directory: &Path, cwd: &Path, prefix: &str) -> Result<String> {
+        ensure!(
+            !prefix.is_empty()
+                && prefix.len() <= 32
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "Invalid Session ID"
+        );
+        if prefix.len() == 32 {
+            return Ok(prefix.to_owned());
+        }
+        let mut matches = Self::list(directory, cwd)?
+            .into_iter()
+            .filter(|choice| choice.id.starts_with(prefix));
+        let choice = matches
+            .next()
+            .context("No Session here starts with that ID")?;
+        ensure!(
+            matches.next().is_none(),
+            "Several Sessions start with that ID; type more of it"
+        );
+        Ok(choice.id)
     }
 
     // Only called on opt-in, and only for a Step with actual Runs.

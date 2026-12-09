@@ -130,6 +130,48 @@ class SessionCompatTest(unittest.TestCase):
         self.assertEqual(self.requests[-1][2]['messages'], header['messages'] + inherited + [message('user', 'child prompt')])
         self.assertEqual(path.read_bytes(), before)
 
+    def test_project_session_picker_prefix_and_latest_exclude_empty_and_children(self):
+        path, header = self.fixture({"from": 1, "messages": [
+            message("user", "first project prompt"), message("assistant", "first reply")]})
+        # Another committed project Session sharing the same prefix.
+        other = path.with_name("ab" + "b" * 30 + ".jsonl")
+        other.write_bytes(row(header) + row({"from": 1, "messages": [
+            message("user", "second project prompt"), message("assistant", "second reply")]}))
+        empty = path.with_name("c" * 32 + ".jsonl")
+        empty.write_bytes(row(header))
+        child = path.with_name("d" * 32 + ".jsonl")
+        child.write_bytes(row(dict(header, parent_session_id=path.stem)) + row({"from": 1, "messages": [
+            message("user", "child prompt"), message("assistant", "child reply")]}))
+        foreign = path.with_name("e" * 32 + ".jsonl")
+        foreign.write_bytes(row(dict(header, cwd=str(self.tmp / "other"))) + row({"from": 1, "messages": [
+            message("user", "foreign prompt"), message("assistant", "foreign reply")]}))
+        # Stable newest-first ordering independent of filesystem timestamp precision.
+        import os
+        os.utime(path, (100, 100))
+        os.utime(other, (200, 200))
+        original = {p: p.read_bytes() for p in [path, other, empty, child, foreign]}
+        self.replies.extend([answer("latest reply"), answer("resumed reply")])
+        result = self.invoke("-c", text="/resume\n/resume a\n/resume f\n/resume ../outside\n"
+                             "latest prompt\n/resume aa\nresumed prompt\n/quit\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Several Sessions start with that ID", result.stderr)
+        self.assertIn("No Session here starts with that ID", result.stderr)
+        self.assertIn("Invalid Session ID", result.stderr)
+        self.assertIn(other.stem + " · second project prompt", result.stderr)
+        self.assertIn(path.stem + " · first project prompt", result.stderr)
+        for ignored in (empty, child, foreign):
+            self.assertNotIn(ignored.stem, result.stderr)
+            self.assertEqual(ignored.read_bytes(), original[ignored])
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.requests[0][2]["messages"], header["messages"] + [
+            message("user", "second project prompt"), message("assistant", "second reply"),
+            message("user", "latest prompt")])
+        self.assertEqual(self.requests[1][2]["messages"], header["messages"] + [
+            message("user", "first project prompt"), message("assistant", "first reply"),
+            message("user", "resumed prompt")])
+        self.assertTrue(path.read_bytes().startswith(original[path]))
+        self.assertTrue(other.read_bytes().startswith(original[other]))
+
     def test_offline_fork_rejects_torn_parent_without_repair(self):
         path, _ = self.fixture()
         with path.open('ab') as stream:

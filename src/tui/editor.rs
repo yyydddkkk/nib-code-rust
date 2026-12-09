@@ -245,6 +245,14 @@ impl Editor {
         self.pastes = s.pastes;
         self.number = s.number;
     }
+    pub fn restore_history<'a>(&mut self, prompts: impl Iterator<Item = &'a str>) {
+        self.history.clear();
+        self.recalled = None;
+        self.draft = Snapshot::default();
+        for prompt in prompts {
+            self.remember(prompt);
+        }
+    }
     pub fn remember(&mut self, text: &str) {
         if !text.trim().is_empty() {
             let mut restored = Self::default();

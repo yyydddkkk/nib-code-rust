@@ -28,6 +28,15 @@ impl Family {
             _ => Self::Unknown,
         }
     }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gpt => "gpt",
+            Self::Deepseek => "deepseek",
+            Self::Claude => "claude",
+            Self::Gemini => "gemini",
+            Self::Unknown => "unknown",
+        }
+    }
     pub fn profile(self) -> &'static str {
         match self {
             Self::Gpt => "codex",

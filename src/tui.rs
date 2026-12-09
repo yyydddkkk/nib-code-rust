@@ -8,6 +8,7 @@ mod model;
 mod paths;
 mod selection;
 
+use crate::session::log::SessionChoice;
 use anyhow::Result;
 pub use catalog::argument as model_argument;
 use crossterm::{
@@ -24,12 +25,17 @@ use crossterm::{
 };
 use editor::{Editor, fit, wrap};
 use markdown::dim;
-pub use model::{Event, ModelSelection};
+pub use model::{Event, ModelSelection, SessionSelection};
 
 pub fn effort_argument(text: &str) -> Option<&str> {
     let rest = text.strip_prefix("/effort")?;
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
+pub fn resume_argument(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("/resume")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
 const EFFORTS: &[&str] = &[
     "default", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
 ];
@@ -63,6 +69,9 @@ pub enum Command {
         effort: String,
     },
     Cancel,
+    ListSessions,
+    Status,
+    Resume(String),
     Reset,
     Quit,
 }
@@ -130,6 +139,7 @@ impl Drop for ScreenGuard {
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/new", "New Session"),
+    ("/resume", "Resume a Session"),
     ("/compact", "Compact context, optionally with focus"),
     ("/quit", "Exit"),
     ("/simple", "Toggle Simple mode"),
@@ -148,6 +158,7 @@ enum Menu {
     },
     Slash(Vec<&'static str>),
     Models(Vec<catalog::Choice>),
+    Sessions(Vec<SessionChoice>),
     Efforts,
     Panel(Vec<String>),
     ModelDetails {
@@ -161,6 +172,7 @@ impl Menu {
             Self::Paths { hits, .. } => hits.len(),
             Self::Slash(h) => h.len(),
             Self::Models(h) => h.len(),
+            Self::Sessions(h) => h.len(),
             Self::Efforts => EFFORTS.len(),
             Self::Panel(h) | Self::ModelDetails { lines: h, .. } => h.len(),
         }
@@ -176,6 +188,7 @@ impl Menu {
             Self::Models(h) => h
                 .get(i)
                 .map_or_else(|| "No matching catalog models".into(), |c| c.qualified()),
+            Self::Sessions(h) => format!("{} · {}", &h[i].id[..8], model::safe_name(&h[i].preview)),
             Self::Efforts => format!("/effort {}", EFFORTS[i]),
             Self::Panel(h) | Self::ModelDetails { lines: h, .. } => h[i].clone(),
         }
@@ -199,7 +212,7 @@ struct Ui {
     dragging_thumb: bool,
     selection: selection::Selection,
     model_label: String,
-    selecting_model: bool,
+    selection_pending: bool,
     queued: std::collections::VecDeque<String>,
     images: Vec<PathBuf>,
     turn: u64,
@@ -225,7 +238,7 @@ impl Ui {
             dragging_thumb: false,
             selection: Default::default(),
             model_label: label,
-            selecting_model: false,
+            selection_pending: false,
             queued: Default::default(),
             images: vec![],
             turn: 0,
@@ -260,6 +273,27 @@ impl Ui {
             self.menu = None;
         }
     }
+    fn status_panel(&mut self, mut lines: Vec<String>) {
+        if self.model.steps == 0 && !self.model.active {
+            lines.push("No completed turn yet.".into());
+        } else {
+            lines.push(format!(
+                "{} steps · {} Runs",
+                self.model.steps, self.model.runs
+            ));
+            lines.push(format!(
+                "{} input · {} output tokens",
+                self.model.usage.prompt_tokens, self.model.usage.completion_tokens
+            ));
+        }
+        self.panel(
+            lines
+                .into_iter()
+                .map(|line| model::safe_name(&line))
+                .collect(),
+        );
+    }
+
     fn panel(&mut self, lines: Vec<String>) {
         self.menu = Some(Menu::Panel(lines));
         self.selected = 0;
@@ -275,7 +309,7 @@ impl Ui {
         self.selected = 0;
     }
     fn confirm_model(&mut self, qualified: String, tx: &impl Fn(Command)) {
-        if self.model.active || self.selecting_model {
+        if self.model.active || self.selection_pending {
             self.panel(vec![
                 "Turn running or model selection pending · retry when idle".into(),
             ]);
@@ -284,7 +318,7 @@ impl Ui {
         let Some((provider, model)) = qualified.split_once('/') else {
             return;
         };
-        self.selecting_model = true;
+        self.selection_pending = true;
         self.ghost = None;
         self.turn += 1; // invalidate old prediction generations
         tx(Command::SelectModel {
@@ -293,7 +327,7 @@ impl Ui {
         });
     }
     fn confirm_effort(&mut self, effort: &str, tx: &impl Fn(Command)) {
-        if self.model.active || self.selecting_model {
+        if self.model.active || self.selection_pending {
             self.panel(vec![
                 "Turn running or model selection pending · retry when idle".into(),
             ]);
@@ -305,7 +339,7 @@ impl Ui {
             ]);
             return;
         }
-        self.selecting_model = true;
+        self.selection_pending = true;
         self.ghost = None;
         self.turn += 1;
         tx(Command::SelectEffort {
@@ -313,7 +347,7 @@ impl Ui {
         });
     }
     fn model_selected(&mut self, result: Result<ModelSelection, String>) {
-        self.selecting_model = false;
+        self.selection_pending = false;
         match result {
             Ok(ModelSelection { label, fresh }) => {
                 if fresh {
@@ -340,6 +374,76 @@ impl Ui {
                 .consume(Event::Notice(format!("Could not select model: {error}"))),
         }
     }
+    fn confirm_resume(&mut self, id: String, tx: &impl Fn(Command)) {
+        if self.model.active || self.selection_pending {
+            self.panel(vec![
+                "Turn running or selection pending · retry when idle".into(),
+            ]);
+            return;
+        }
+        self.selection_pending = true;
+        self.ghost = None;
+        self.turn += 1;
+        tx(Command::Resume(id));
+    }
+
+    fn sessions_listed(&mut self, result: Result<Vec<SessionChoice>, String>) {
+        self.selection_pending = false;
+        match result {
+            Ok(choices) if choices.is_empty() => {
+                self.panel(vec!["No Sessions for this directory".into()])
+            }
+            Ok(choices) if self.editor.text.is_empty() => {
+                self.menu = Some(Menu::Sessions(choices));
+                self.selected = 0;
+            }
+            Ok(_) => {}
+            Err(error) => self
+                .model
+                .consume(Event::Notice(format!("Could not list Sessions: {error}"))),
+        }
+    }
+
+    fn session_selected(&mut self, result: Result<Option<SessionSelection>, String>) {
+        self.selection_pending = false;
+        match result {
+            Ok(Some(SessionSelection {
+                id,
+                label,
+                history,
+                resumed,
+            })) => {
+                self.model.clear();
+                self.model.restore(&history);
+                self.editor.restore_history(history.prompts());
+                self.images.clear();
+                self.selection = Default::default();
+                self.scroll_top = 0;
+                self.ghost = None;
+                self.queued.clear();
+                self.menu = None;
+                let project = self
+                    .root
+                    .file_name()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or(".");
+                self.model.title = format!("{project} · {label}");
+                self.model_label = label;
+                self.model.consume(Event::Notice(format!(
+                    "{} session {}",
+                    if resumed { "resumed" } else { "new" },
+                    &id[..8]
+                )));
+            }
+            Ok(None) => self
+                .model
+                .consume(Event::Notice("Already in this session".into())),
+            Err(error) => self
+                .model
+                .consume(Event::Notice(format!("Could not open session: {error}"))),
+        }
+    }
+
     fn start(&mut self, prompt: String, images: Vec<PathBuf>, tx: &impl Fn(Command)) {
         self.turn += 1;
         self.ghost = None;
@@ -358,7 +462,7 @@ impl Ui {
         }
     }
     fn submit(&mut self, tx: &impl Fn(Command)) -> bool {
-        if self.selecting_model {
+        if self.selection_pending {
             return true; // keep the draft; never send it with an uncertain identity
         }
         let text = self.editor.text.trim();
@@ -408,6 +512,19 @@ impl Ui {
             }
             return true;
         }
+        if let Some(id) = resume_argument(text) {
+            let id = id.to_owned();
+            self.editor.clear();
+            if self.model.active {
+                self.panel(vec!["Turn running · retry command when it ends".into()]);
+            } else if id.is_empty() {
+                self.selection_pending = true;
+                tx(Command::ListSessions);
+            } else {
+                self.confirm_resume(id, tx);
+            }
+            return true;
+        }
         // Selection is a local command, never inferred from paste, a mention,
         // history labels, or model output. The worker imports only on Send.
         if let Some(path) = text.strip_prefix("/image")
@@ -445,26 +562,31 @@ impl Ui {
             }
             "/quit" => return false,
             "/simple" => self.model.simple = !self.model.simple,
-            "/new" if !self.model.active => {
-                self.model.clear();
-                self.images.clear();
-                self.turn += 1;
-                self.ghost = None;
-                tx(Command::Reset);
+            "/new" => {
+                if self.model.active {
+                    self.panel(vec!["Turn running · retry command when it ends".into()]);
+                } else {
+                    self.selection_pending = true;
+                    self.turn += 1;
+                    self.ghost = None;
+                    tx(Command::Reset);
+                }
             }
             "/help" => self.panel(vec![
                 "Enter send · Shift+Enter newline".into(),
                 "Ctrl+O toggle Run · Ctrl+S toggle Simple mode".into(),
                 "PgUp/PgDn scroll · Esc cancel".into(),
                 "/image <path> select · /image-clear remove selections".into(),
+                "/resume <id or prefix> · /resume opens the Session picker".into(),
             ]),
-            "/status" => self.panel(vec![
-                format!("{} steps · {} Runs", self.model.steps, self.model.runs),
-                format!(
-                    "{} input · {} output tokens",
-                    self.model.usage.prompt_tokens, self.model.usage.completion_tokens
-                ),
-            ]),
+            "/status" => {
+                if self.model.active {
+                    self.status_panel(vec![self.model_label.clone()]);
+                } else {
+                    self.selection_pending = true;
+                    tx(Command::Status);
+                }
+            }
             _ if text.is_empty() => return true,
             _ if !self.images.is_empty()
                 && (text == "/compact"
@@ -605,6 +727,16 @@ impl Ui {
                             self.update_menu();
                         } else {
                             self.model_details(choice.qualified(), choice.details());
+                        }
+                        return true;
+                    }
+                    Menu::Sessions(hits) => {
+                        let id = hits[self.selected].id.clone();
+                        self.editor.clear();
+                        if k.code == KeyCode::Tab {
+                            self.editor.insert(&format!("/resume {id}"));
+                        } else {
+                            self.confirm_resume(id, tx);
                         }
                         return true;
                     }
@@ -778,8 +910,8 @@ impl Ui {
                     .min((h / 3).max(1));
                 self.editor.top = self.editor.top.min(cy).max((cy + 1).saturating_sub(edit_h));
                 let box_y = h - panel_h - edit_h - 2;
-                let mut status = if self.selecting_model {
-                    "Selecting model…".into()
+                let mut status = if self.selection_pending {
+                    "Selection pending…".into()
                 } else {
                     self.model.status()
                 };
@@ -848,6 +980,11 @@ impl Ui {
                 if matches!(self.menu, Some(Menu::Models(_))) {
                     frame = frame.title_top(Line::styled(
                         fit(" Local catalog · Enter for details ", w - 2),
+                        dim(),
+                    ));
+                } else if matches!(self.menu, Some(Menu::Sessions(_))) {
+                    frame = frame.title_top(Line::styled(
+                        fit(" Recent Sessions · Enter resume ", w - 2),
                         dim(),
                     ));
                 } else if !self.images.is_empty() {
@@ -943,9 +1080,7 @@ pub fn run(
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut ui = Ui::new(root, denied, label);
     ui.model.restore(&history);
-    for prompt in history.prompts() {
-        ui.editor.remember(prompt);
-    }
+    ui.editor.restore_history(history.prompts());
     let mut last = Instant::now();
     let mut dirty = true;
     loop {
@@ -963,6 +1098,19 @@ pub fn run(
                 }
                 Ok(Event::ModelSelected(result)) => {
                     ui.model_selected(result);
+                    dirty = true;
+                }
+                Ok(Event::Status(lines)) => {
+                    ui.selection_pending = false;
+                    ui.status_panel(lines);
+                    dirty = true;
+                }
+                Ok(Event::SessionsListed(result)) => {
+                    ui.sessions_listed(result);
+                    dirty = true;
+                }
+                Ok(Event::SessionSelected(result)) => {
+                    ui.session_selected(result);
                     dirty = true;
                 }
                 Ok(event) => {
@@ -1131,7 +1279,7 @@ mod tests {
             commands.borrow().as_slice(),
             [Command::SelectModel { provider, model }] if provider == "chat_completions" && model == "mock"
         ));
-        assert!(ui.selecting_model);
+        assert!(ui.selection_pending);
         assert_eq!(ui.model_label, "old");
         ui.editor.insert("unsent draft");
         ui.key(enter, &tx);
@@ -1140,13 +1288,41 @@ mod tests {
         assert!(ui.queued.is_empty());
         ui.model_selected(Err("unavailable".into()));
         assert_eq!(ui.model_label, "old");
-        assert!(!ui.selecting_model);
+        assert!(!ui.selection_pending);
         assert_eq!(ui.editor.text, "unsent draft");
         assert_eq!(commands.borrow().len(), 1);
         ui.key(enter, &tx);
         assert!(
             matches!(commands.borrow().last(), Some(Command::Submit { prompt, .. }) if prompt == "unsent draft")
         );
+    }
+
+    #[test]
+    fn session_commands_never_queue_and_switch_waits_for_ack() {
+        use std::cell::RefCell;
+        let mut ui = Ui::new(".".into(), vec![], "old".into());
+        let commands = RefCell::new(vec![]);
+        let tx = |command| commands.borrow_mut().push(command);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        ui.model.active = true;
+        for command in ["/new", "/resume", "/resume abc"] {
+            ui.editor.insert(command);
+            ui.key(enter, &tx);
+            assert!(commands.borrow().is_empty());
+            assert!(ui.queued.is_empty());
+        }
+        ui.model.active = false;
+        ui.editor.insert("/resume abc");
+        ui.key(enter, &tx);
+        assert!(matches!(commands.borrow().as_slice(), [Command::Resume(id)] if id == "abc"));
+        assert!(ui.selection_pending);
+        ui.editor.insert("unsent draft");
+        ui.key(enter, &tx);
+        assert_eq!(commands.borrow().len(), 1);
+        ui.session_selected(Err("locked".into()));
+        assert_eq!(ui.model_label, "old");
+        assert_eq!(ui.editor.text, "unsent draft");
+        assert!(!ui.selection_pending);
     }
 
     #[test]

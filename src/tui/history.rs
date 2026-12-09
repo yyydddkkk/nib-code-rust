@@ -21,20 +21,21 @@ impl History {
 
     fn read(mut reader: impl BufRead) -> Result<Self> {
         let mut line = Vec::new();
-        reader.read_until(b'\n', &mut line)?;
+        crate::session::log::read_record(&mut reader, &mut line)?;
         ensure!(line.ends_with(b"\n"), "incomplete Session header");
         let header: Value = serde_json::from_slice(&line)?;
         let initial = header["messages"]
             .as_array()
             .context("missing Session messages")?;
         ensure!(
-            header["from"] == 0 && valid(initial),
+            (header["from"].is_null() || header["from"] == 0) && valid(initial),
             "invalid Session header"
         );
         let mut messages = initial.clone();
         loop {
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+            if crate::session::log::read_record(&mut reader, &mut line)? == 0
+                || !line.ends_with(b"\n")
+            {
                 break;
             }
             let Ok(record) = serde_json::from_slice::<Value>(&line) else {

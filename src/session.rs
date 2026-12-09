@@ -49,6 +49,7 @@ pub struct Session<P> {
     compact_backoff: u64,
     effort: String,
     tuning: context::Tuning,
+    tune_spec: String,
     extensions: nib::extensions::Snapshot,
     context_source: Option<(PathBuf, PathBuf)>,
 }
@@ -144,6 +145,7 @@ impl<P: Provider> Session<P> {
             compact_backoff: 0,
             effort: "default".into(),
             tuning: context::Tuning::resolve(context::Family::Unknown, "").unwrap(),
+            tune_spec: String::new(),
             extensions: Default::default(),
             context_source: None,
         }
@@ -186,6 +188,7 @@ impl<P: Provider> Session<P> {
             compact_backoff: 0,
             effort: settings.effort,
             tuning,
+            tune_spec: settings.tune,
             extensions,
             context_source: Some((settings.home, settings.cwd)),
         })
@@ -211,6 +214,29 @@ impl<P: Provider> Session<P> {
 
     pub fn effort(&self) -> &str {
         &self.effort
+    }
+
+    pub fn status_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "Provider {} · {} · effort {} · context {}%",
+            self.provider_id(),
+            self.model(),
+            self.effort,
+            self.context_tokens.saturating_mul(100) / self.context_window.max(1)
+        )];
+        if let Some(profile) = self.log.as_ref().and_then(log::Log::retained_profile) {
+            lines.push(format!(
+                "{} · retained session Profile: {profile}",
+                self.model()
+            ));
+        }
+        lines.push(format!(
+            "Skills: {} on · {} found",
+            self.extensions.indexed.len(),
+            self.extensions.skills.len()
+        ));
+        lines.push("Sandbox: pure JavaScript · host capabilities unavailable".into());
+        lines
     }
 
     pub fn selected_effort(&self) -> Option<&str> {
@@ -253,6 +279,7 @@ impl<P: Provider> Session<P> {
         self.record_tools = settings.record_tools;
         self.run_output_bytes = settings.run_output_bytes;
         self.effort = settings.effort;
+        self.tune_spec = settings.tune;
         Ok(false)
     }
 
@@ -263,8 +290,12 @@ impl<P: Provider> Session<P> {
             for key in ["parent_session_id", "forked_from", "cache_key", "task_ids"] {
                 header.as_object_mut().unwrap().remove(key);
             }
-            header["tuning"] = serde_json::to_value(&self.tuning)?;
             if let Some((home, cwd)) = &self.context_source {
+                let family = context::Family::for_model(self.model());
+                let tuning = context::Tuning::resolve(family, &self.tune_spec)?;
+                header["family"] = json!(family);
+                header["profile"] = json!(family.profile());
+                header["tuning"] = serde_json::to_value(&tuning)?;
                 let (system, sha, extensions) =
                     context::system(home, cwd, self.explicit_cap.then_some(self.max_steps))?;
                 header["cwd"] = json!(cwd);
@@ -276,6 +307,7 @@ impl<P: Provider> Session<P> {
                 self.log = Some(next);
                 self.messages = messages;
                 self.extensions = extensions;
+                self.tuning = tuning;
             }
         }
         self.messages.truncate(1);

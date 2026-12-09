@@ -450,6 +450,150 @@ class TuiTest(unittest.TestCase):
             self.assertEqual(config.read_bytes(), config_before)
             self.assertEqual((home / "auth.json").read_bytes(), auth_before)
 
+    def test_resume_switches_live_service_and_restores_history_and_recall(self):
+        routes = []
+        with fixture([answer("First service answer"), answer("Second service answer"),
+                      answer("First continued"), answer("Second continued")],
+                     configured=True, routes=routes) as (t, _, requests):
+            home = Path(t.env["NIB_HOME"])
+            config = home / "config.toml"
+            base = re.search(r'base_url = "([^"]+)"', config.read_text())[1]
+            with config.open("a") as fp:
+                fp.write('\n[providers.second]\nprotocol = "chat_completions"\n'
+                         f'base_url = "{base}/second"\nmodel = "gpt-local"\n'
+                         'context_window = 128000\n')
+            auth = home / "auth.json"
+            auth.write_text(json.dumps({"keys": {"deepseek": "stored-test-only", "second": "other-test-only"}}))
+            config_before, auth_before = config.read_bytes(), auth.read_bytes()
+            old, = (home / "sessions").glob("*.jsonl")
+
+            def idle(answer_text):
+                t.expect(answer_text)
+                t.wait(lambda: not t.shown("Generating response") and not t.shown("Waiting for model"), "Turn ended")
+
+            t.send("First service prompt\r")
+            idle("First service answer")
+            t.send("/model second/gpt-local\r")
+            t.expect("Enter select")
+            t.send("\r")
+            t.expect("Selected model · second/gpt-local · low · new Session")
+            new, = set((home / "sessions").glob("*.jsonl")) - {old}
+            t.send("Second service prompt\r")
+            idle("Second service answer")
+            old_before, new_before = old.read_bytes(), new.read_bytes()
+
+            with old.open() as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                t.send(f"/resume {old.stem}\r")
+                t.expect("Could not open session")
+                t.expect("locked")
+                self.assertTrue(t.shown("Second service answer"))
+                self.assertTrue(t.shown("second/gpt-local · low"))
+            self.assertEqual((old.read_bytes(), new.read_bytes()), (old_before, new_before))
+            self.assertEqual(len(requests), 2)
+
+            t.send("/resume\r")
+            t.expect("Recent Sessions · Enter resume")
+            t.expect(f"{new.stem[:8]} · Second service prompt")
+            t.expect(f"{old.stem[:8]} · First service prompt")
+            # Newest is the active Session; selecting it must be a no-op.
+            t.send("\r")
+            t.expect("Already in this session")
+            self.assertEqual(len(requests), 2)
+            t.send(f"/resume {old.stem[:8]}\r")
+            t.expect(f"resumed session {old.stem[:8]}")
+            t.expect("First service answer")
+            self.assertFalse(t.shown("Second service answer"))
+            t.expect("deepseek/deepseek-flash · low")
+            t.send("\x1b[A")
+            t.expect("First service prompt")
+            t.send("\x15First followup\r")
+            idle("First continued")
+            self.assertEqual(requests[2]["model"], "deepseek-flash")
+            self.assertIn("First service prompt", json.dumps(requests[2]))
+            self.assertNotIn("Second service prompt", json.dumps(requests[2]))
+            self.assertEqual(new.read_bytes(), new_before)
+
+            t.send(f"/resume {new.stem}\r")
+            t.expect(f"resumed session {new.stem[:8]}")
+            t.expect("Second service answer")
+            self.assertFalse(t.shown("First continued"))
+            t.send("Second followup\r")
+            idle("Second continued")
+            self.assertEqual(requests[3]["model"], "gpt-local")
+            self.assertIn("Second service prompt", json.dumps(requests[3]))
+            self.assertNotIn("First service prompt", json.dumps(requests[3]))
+            self.assertEqual(routes, [("/v1/chat/completions", "Bearer stored-test-only"),
+                                      ("/v1/second/chat/completions", "Bearer other-test-only"),
+                                      ("/v1/chat/completions", "Bearer stored-test-only"),
+                                      ("/v1/second/chat/completions", "Bearer other-test-only")])
+            self.assertEqual(config.read_bytes(), config_before)
+            self.assertEqual(auth.read_bytes(), auth_before)
+            self.assertTrue(old.read_bytes().startswith(old_before))
+            self.assertTrue(new.read_bytes().startswith(new_before))
+            self.assertEqual(set((home / "sessions").glob("*.jsonl")), {old, new})
+            t.send("\x04")
+            self.assert_restored_terminal(t)
+
+    def test_resume_status_retains_origin_profile_until_new_session(self):
+        with fixture([answer("Origin answer"), answer("Switched answer")], vision=False) as (t, _, requests):
+            home = Path(t.env["NIB_HOME"])
+            old, = (home / "sessions").glob("*.jsonl")
+            origin = json.loads(old.read_bytes().splitlines()[0])
+            self.assertEqual((origin["family"], origin["profile"]), ("unknown", "default"))
+            t.send("Origin prompt\r")
+            t.expect("Origin answer")
+            t.wait(lambda: not t.shown("Generating response") and not t.shown("Waiting for model"), "Turn ended")
+            t.send("/model site/gpt-local\r")
+            t.expect("Enter select")
+            t.send("\r")
+            t.expect("Selected model · site/gpt-local")
+            t.send("/status\r")
+            t.expect("gpt-local · retained session Profile: default")
+            t.send("\x1b")
+            t.wait(lambda: not t.shown("retained session Profile"), "status dismissed")
+            t.send("Switched prompt\r")
+            t.expect("Switched answer")
+            t.wait(lambda: not t.shown("Generating response") and not t.shown("Waiting for model"), "Turn ended")
+            self.assertEqual(requests[1]["messages"][0], origin["messages"][0])
+            before = old.read_bytes()
+            t.send("/new\r")
+            t.expect("new session")
+            new, = set((home / "sessions").glob("*.jsonl")) - {old}
+            self.assertEqual(old.read_bytes(), before)
+            new_header = json.loads(new.read_bytes().splitlines()[0])
+            self.assertEqual((new_header["family"], new_header["profile"]), ("gpt", "codex"))
+            t.send("/status\r")
+            t.expect("No completed turn yet.")
+            self.assertFalse(t.shown("retained session Profile"))
+            t.send("\x1b")
+            t.wait(lambda: not t.shown("No completed turn yet."), "status dismissed")
+            t.send(f"/resume {old.stem}\r")
+            t.expect(f"resumed session {old.stem[:8]}")
+            t.send("/status\r")
+            t.expect("gpt-local · retained session Profile: default")
+            t.expect("No completed turn yet.")
+            t.send("\x1b")
+            t.wait(lambda: not t.shown("No completed turn yet."), "status dismissed")
+            # A legacy header with no profile/family retains the original model,
+            # rather than mistaking the latest effective model for the origin.
+            legacy = old.with_name("1" * 32 + ".jsonl")
+            rows = [json.loads(line) for line in before.splitlines()]
+            rows[0].pop("profile")
+            rows[0].pop("family")
+            legacy.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            t.send(f"/resume {legacy.stem}\r")
+            t.expect(f"resumed session {legacy.stem[:8]}")
+            t.send("/status\r")
+            t.expect("gpt-local · retained session Profile: unknown")
+            t.expect("No completed turn yet.")
+            t.send("\x1b")
+            t.wait(lambda: not t.shown("No completed turn yet."), "status dismissed")
+            self.assertEqual(len(requests), 2)
+            self.assertEqual(old.read_bytes(), before)
+            t.send("\x04")
+            self.assert_restored_terminal(t)
+
     def test_effort_selection_is_local_durable_and_startup_overrides_win(self):
         with fixture([answer("First answer"), answer("Xhigh answer"), answer("CLI answer"),
                       answer("Saved answer")], configured=True) as (t, _, requests):

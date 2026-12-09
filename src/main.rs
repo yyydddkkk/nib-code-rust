@@ -361,6 +361,7 @@ fn interactive_tui(
             .join(format!("{}.jsonl", session.id())),
     )?;
     let worker_cancel = cancel.clone();
+    let worker_root = root.clone();
     let worker = std::thread::spawn(move || {
         for command in work {
             match command {
@@ -436,9 +437,43 @@ fn interactive_tui(
                         break;
                     }
                 }
+                tui::Command::Status => {
+                    if events
+                        .send(tui::Event::Status(session.status_lines()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                tui::Command::ListSessions => {
+                    let result = session::log::Log::list(&home.join("sessions"), &worker_root)
+                        .map_err(|error| format!("{error:#}"));
+                    if events.send(tui::Event::SessionsListed(result)).is_err() {
+                        break;
+                    }
+                }
+                tui::Command::Resume(id) => {
+                    let result =
+                        resume_session(&mut session, &runtime_env, effort_override.as_deref(), &id)
+                            .map_err(|error| format!("{error:#}"));
+                    if events.send(tui::Event::SessionSelected(result)).is_err() {
+                        break;
+                    }
+                }
                 tui::Command::Reset => {
-                    if let Err(error) = session.reset() {
-                        let _ = events.send(tui::Event::End(Err(error.to_string())));
+                    let result = session
+                        .reset()
+                        .map(|()| {
+                            Some(tui::SessionSelection {
+                                id: session.id().into(),
+                                label: session_label(&session),
+                                history: tui::History::default(),
+                                resumed: false,
+                            })
+                        })
+                        .map_err(|error| format!("{error:#}"));
+                    if events.send(tui::Event::SessionSelected(result)).is_err() {
+                        break;
                     }
                 }
                 tui::Command::Quit => break,
@@ -469,6 +504,41 @@ fn interactive_tui(
         .join()
         .map_err(|_| anyhow::anyhow!("Session worker panicked"))?;
     result
+}
+
+fn session_label(session: &Session<ChatCompletions>) -> String {
+    format!(
+        "{}/{} · {}",
+        session.provider_id(),
+        session.model(),
+        session.effort()
+    )
+}
+
+// Only swap after the new Session is locked, resolved and its presentation
+// history is available. Retain the old Session (including its provider) on
+// any failure; a same-ID request never attempts to acquire its own lock.
+fn resume_session(
+    current: &mut Session<ChatCompletions>,
+    env: &Env,
+    effort: Option<&str>,
+    prefix: &str,
+) -> Result<Option<tui::SessionSelection>> {
+    let directory = config::home(env)?.join("sessions");
+    let id = session::log::Log::resolve_id(&directory, &env::current_dir()?, prefix)?;
+    if id == current.id() {
+        return Ok(None);
+    }
+    let (next, _) = connect(env, effort, Some(&Resume::Id(id.clone())))?;
+    let history = tui::History::load(&directory.join(format!("{id}.jsonl")))?;
+    let label = session_label(&next);
+    *current = next;
+    Ok(Some(tui::SessionSelection {
+        id,
+        label,
+        history,
+        resumed: true,
+    }))
 }
 
 // Only interactive, user-originated commands reach this function. Resolve
@@ -538,8 +608,39 @@ fn interactive(
         cancel.store(false, Ordering::Release);
         match line.trim_end_matches(['\r', '\n']) {
             "/quit" => break,
-            "/new" => session.reset()?,
+            "/status" => {
+                for line in session.status_lines() {
+                    eprintln!("{}", terminal_text(&line));
+                }
+            }
+            "/new" => match session.reset() {
+                Ok(()) => eprintln!("new session {}", &session.id()[..8]),
+                Err(error) => eprintln!("Could not open session: {error:#}"),
+            },
             s if s.trim().is_empty() => {}
+            s if tui::resume_argument(s.trim()).is_some() => {
+                let prefix = tui::resume_argument(s.trim()).unwrap();
+                if prefix.is_empty() {
+                    let directory = config::home(&env)?.join("sessions");
+                    match session::log::Log::list(&directory, &env::current_dir()?) {
+                        Ok(choices) if choices.is_empty() => {
+                            eprintln!("No Sessions for this directory")
+                        }
+                        Ok(choices) => {
+                            for choice in choices {
+                                eprintln!("{} · {}", choice.id, terminal_text(&choice.preview));
+                            }
+                        }
+                        Err(error) => eprintln!("Could not list Sessions: {error:#}"),
+                    }
+                } else {
+                    match resume_session(&mut session, &env, startup_effort.as_deref(), prefix) {
+                        Ok(Some(selection)) => eprintln!("resumed session {}", &selection.id[..8]),
+                        Ok(None) => eprintln!("Already in this session"),
+                        Err(error) => eprintln!("Could not open session: {error:#}"),
+                    }
+                }
+            }
             s if tui::model_argument(s.trim()).is_some()
                 || tui::effort_argument(s.trim()).is_some() =>
             {
