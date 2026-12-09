@@ -415,6 +415,16 @@ fn prepare_provider(
             patches_off: env.get("NIB_PATCHES_OFF").cloned().unwrap_or_default(),
             record_tools: cfg.record_tools,
             run_output_bytes: usize::try_from(cfg.limits.run_output_bytes)?,
+            sandbox: cfg.sandbox,
+            hooks: cfg.hooks,
+            user_home: env
+                .get("HOME")
+                .or_else(|| env.get("USERPROFILE"))
+                .map(std::path::PathBuf::from),
+            codex_home: config::codex_home(env).ok(),
+            local_rust_toolchain: env
+                .get("NIB_LOCAL_RUST_TOOLCHAIN")
+                .map(std::path::PathBuf::from),
         },
     ))
 }

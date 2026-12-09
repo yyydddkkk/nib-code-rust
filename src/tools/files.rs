@@ -63,10 +63,15 @@ impl Workspace {
             !root.canonicalize()?.starts_with(&state),
             "state directory contains workspace"
         );
-        Self::with_locks(root, &state.join("locks"), &denied)
+        Self::with_locks(root, &state.join("locks"), &denied, &[])
     }
 
-    pub fn with_locks(root: &Path, locks: &Path, denied: &[PathBuf]) -> Result<Arc<Self>> {
+    pub fn with_locks(
+        root: &Path,
+        locks: &Path,
+        denied: &[PathBuf],
+        extra: &[PathBuf],
+    ) -> Result<Arc<Self>> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -93,7 +98,7 @@ impl Workspace {
         let locks = resolved;
         let mut denied = denied.to_vec();
         denied.push(locks.clone());
-        let paths = WorkspacePaths::new(root, &denied)?;
+        let paths = WorkspacePaths::with_roots(root, &denied, extra)?;
         Ok(Arc::new(Self {
             paths,
             locks,

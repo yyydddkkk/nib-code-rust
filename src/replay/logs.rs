@@ -18,6 +18,7 @@ pub(super) struct Run {
     pub code: String,
     pub expected: Option<String>,
     pub summary: Option<String>,
+    pub hook_payload: Option<String>,
     pub source_reference: bool,
     pub remaining_steps: Option<u64>,
     pub recording_id: Option<String>,
@@ -181,6 +182,7 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
                     code,
                     expected: None,
                     summary: None,
+                    hook_payload: None,
                     source_reference: source.is_some_and(|s| s.1),
                     remaining_steps: None,
                     recording_id: None,
@@ -193,6 +195,7 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
                 {
                     run.background = string(result, "background_id");
                     run.summary = string(result, "completion_summary");
+                    run.hook_payload = string(result, "hook_payload");
                     run.remaining_steps = result["remaining_steps"].as_u64();
                     run.recording_id = string(result, "rust_recording_id");
                     run.full_output = string(result, "full_output");
@@ -252,6 +255,7 @@ pub(super) struct Recording {
     pub entries: Vec<Entry>,
     pub pure: Option<PureRecording>,
     pub recording_id: Option<String>,
+    pub process_tools: bool,
 }
 pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
     let mut records = Vec::<Recording>::new();
@@ -276,6 +280,7 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
                 entries: vec![],
                 pure: None,
                 recording_id: None,
+                process_tools: false,
             });
             records.len() - 1
         });
@@ -292,6 +297,7 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
             );
             r.end = Some(end.into());
             r.recording_id = string(meta, "rust_recording_id");
+            r.process_tools = meta["rust_process_tools"] == true;
             r.incomplete |= matches!(end, "timeout" | "cancelled");
             if let Some(v) = meta.get("incomplete") {
                 r.incomplete |= v.as_bool().context("InvalidReplayLog")?;

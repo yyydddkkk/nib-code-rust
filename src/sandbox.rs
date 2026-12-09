@@ -1,7 +1,7 @@
 pub mod benchmark;
 mod diagnostics;
 mod file_host;
-pub use file_host::{FileRun, completion_summary, run_files};
+pub use file_host::{FileRun, RunAccess, completion_summary, run_files};
 mod output;
 pub mod record;
 pub(crate) mod redaction;
@@ -156,6 +156,8 @@ pub struct RunRecord {
     elapsed_ms: u128,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     file_tools: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    process_tools: bool,
 }
 
 // Exact pure computation result, independent of the preview and timing.
@@ -170,6 +172,8 @@ pub struct PureResult {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file_tools: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub process_tools: bool,
 }
 
 impl RunRecord {
@@ -190,7 +194,11 @@ impl RunRecord {
             calls: Default::default(),
             elapsed_ms: 0,
             file_tools: true,
+            process_tools: false,
         }
+    }
+    pub fn process_tools(&self) -> bool {
+        self.process_tools
     }
     pub fn created_calls(&self) -> usize {
         self.calls.created
@@ -215,6 +223,36 @@ impl RunRecord {
             .collect()
     }
 
+    pub fn process_completion_summary(&self) -> Option<String> {
+        if self.calls.bash_failed == 0 {
+            return None;
+        }
+        let mut text = format!(
+            "Bash: {} {} completed; ",
+            self.calls.bash_completed,
+            if self.calls.bash_completed == 1 {
+                "command"
+            } else {
+                "commands"
+            }
+        );
+        for (i, (index, code, timed)) in self.calls.bash_failures.iter().enumerate() {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            if *timed {
+                text.push_str(&format!("bash #{index} timed out"));
+            } else {
+                text.push_str(&format!("bash #{index} exit {}", code.unwrap_or(1)));
+            }
+        }
+        let omitted = self.calls.bash_failed - self.calls.bash_failures.len();
+        if omitted > 0 {
+            text.push_str(&format!(", {omitted} more"));
+        }
+        text.push('.');
+        Some(text)
+    }
     pub fn tool_summary(&self, limit: usize) -> serde_json::Value {
         use serde_json::json;
         let mut counts: Vec<(&str, usize)> = Vec::new();
@@ -235,9 +273,23 @@ impl RunRecord {
             }
             failures += usize::from(!call.ok);
             let mut operation = json!({"name":call.name,"duration_ms":call.end_ms.saturating_sub(call.start_ms),"failed":!call.ok,"truncated":false,"timed_out":false});
-            if let Some(detail) = call.detail.edit_path.as_ref().or(call.detail.path.as_ref()) {
+            if let Some(detail) = call
+                .detail
+                .command
+                .as_ref()
+                .or(call.detail.edit_path.as_ref())
+                .or(call.detail.path.as_ref())
+            {
                 operation["detail"] = json!(detail);
             }
+            if let Some(code) = call.detail.bash_exit {
+                operation["exit_code"] = json!(code);
+            }
+            if let Some(output) = &call.detail.bash_output {
+                operation["output"] = json!(output);
+            }
+            operation["timed_out"] = json!(call.detail.bash_timed_out);
+            operation["truncated"] = json!(call.detail.bash_output_truncated);
             if let Some(query) = &call.detail.search_query {
                 operation["query"] = json!(query);
             }
@@ -286,6 +338,7 @@ impl RunRecord {
             value: self.value,
             error: self.error,
             file_tools: self.file_tools,
+            process_tools: self.process_tools,
         })
     }
 
@@ -469,10 +522,16 @@ impl Capabilities for NoCapabilities {
     }
 }
 
-struct VirtualFileNames;
+struct VirtualFileNames {
+    process_tools: bool,
+}
 impl Capabilities for VirtualFileNames {
     fn names(&self) -> &[&str] {
-        file_host::FILE_NAMES
+        if self.process_tools {
+            file_host::PROCESS_NAMES
+        } else {
+            file_host::FILE_NAMES
+        }
     }
     fn timers_enabled(&self) -> bool {
         false
@@ -495,6 +554,16 @@ struct CallDetail {
     edit_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     search_query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bash_exit: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bash_output: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    bash_timed_out: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    bash_output_truncated: bool,
 }
 #[derive(Debug, Serialize)]
 struct CallRecord {
@@ -519,6 +588,14 @@ struct CallRecords {
     entries: Vec<CallRecord>,
     #[serde(skip_serializing_if = "String::is_empty")]
     stopped: String,
+    #[serde(skip)]
+    bash_completed: usize,
+    #[serde(skip)]
+    bash_failed: usize,
+    #[serde(skip)]
+    bash_failures: Vec<(usize, Option<i32>, bool)>,
+    #[serde(skip)]
+    bash_preview_bytes: usize,
 }
 
 impl CallRecords {
@@ -547,6 +624,34 @@ impl CallRecords {
         }
     }
 
+    fn process_result(&mut self, index: usize, name: &str, text: &str) {
+        if name != "bash" {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return;
+        };
+        self.bash_completed += 1;
+        let code = value["exit_code"].as_i64().map(|n| n as i32);
+        let timed = value["timed_out"].as_bool() == Some(true);
+        if timed || code != Some(0) {
+            self.bash_failed += 1;
+            self.bash_failures.push((index, code, timed));
+            self.bash_failures.sort_by_key(|failure| failure.0);
+            self.bash_failures.truncate(4);
+        }
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.detail.bash_exit = code;
+            entry.detail.bash_timed_out = timed;
+            if let Some(output) = value["output"].as_str() {
+                let cap = 8192usize.min(32768usize.saturating_sub(self.bash_preview_bytes));
+                let n = output.floor_char_boundary(output.len().min(cap));
+                self.bash_preview_bytes += n;
+                entry.detail.bash_output = Some(output[..n].to_owned());
+                entry.detail.bash_output_truncated = n < output.len();
+            }
+        }
+    }
     fn delivered(&mut self, index: usize, ok: bool, bytes: usize, ms: u64) {
         let seq = self.count;
         self.count += 1;
@@ -580,6 +685,7 @@ pub fn replay(
     start_ms: i64,
     legacy_diagnostics: bool,
     file_tools: bool,
+    process_tools: bool,
 ) -> (RunRecord, bool, bool) {
     let clock = ReplayClock {
         start_ms,
@@ -591,7 +697,7 @@ pub fn replay(
         Arc::new(AtomicBool::new(false)),
         Limits::default(),
         if file_tools {
-            Arc::new(VirtualFileNames)
+            Arc::new(VirtualFileNames { process_tools })
         } else {
             Arc::new(NoCapabilities)
         },
@@ -619,7 +725,8 @@ fn run_inner(
     probe: Option<Arc<benchmark::Probe>>,
 ) -> RunRecord {
     let started = Instant::now();
-    let file_tools = capabilities.names() == file_host::FILE_NAMES;
+    let file_tools = capabilities.names().contains(&"read");
+    let process_tools = capabilities.names().contains(&"bash");
     let budget = Budget::new(started, limits.time, cancel.clone());
     let console = Rc::new(RefCell::new(Capture::default()));
     let calls = Rc::new(RefCell::new(CallRecords::default()));
@@ -672,6 +779,7 @@ fn run_inner(
         calls: std::mem::take(&mut *calls.borrow_mut()),
         elapsed_ms: started.elapsed().as_millis(),
         file_tools,
+        process_tools,
     }
 }
 

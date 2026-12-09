@@ -30,11 +30,13 @@ The migration ledger, not this handoff, records acceptance.
 - The explicit capability interface remains private. Standalone diagnostic
   JS installs an empty frozen tools object. Session Runs now bind the
   caller's explicit workspace scope and expose read/write/edit/glob/grep
-  plus the independent sleep timer. Isolated mock tests and opt-in
-  benchmarks supply their own capabilities. No ambient shell, network,
+  plus the independent sleep timer. Explicit workspace mode on Linux
+  may also expose approved direct local developer commands through the
+  isolated process adapter. Isolated mock tests and opt-in benchmarks
+  supply their own capabilities. No unrestricted shell, ambient network,
   credential, module-loading or benchmark bridge is exposed to Session JS.
-  File calls use canonical path authority, per-path locks and owned
-  results; the later platform-process slice owns OS isolation.
+  File calls use canonical path authority, per-path locks and owned results.
+  User-configured hooks run separately inside the native isolation boundary.
 - Call observations retain the first 200 creation indices, dispatch status,
   settlement sequence, relative timings, success/error and bytes. The total
   byte tally includes full delivered data and admitted rejections, not
@@ -119,9 +121,13 @@ files/platform-process owners.
   intentionally narrower than the reference's configurable OS policy.
   Current-Session content-addressed output artifacts have a separate narrow
   read-only authority; no broader state directory access is granted.
-- **Platform/process:** enforce OS/user-control and cleanup outside QuickJS.
-  Workers must observe cancellation and never outlive their scope. Derive
-  completion summaries from actual process/file effects, not source text.
+- **Platform/process (integrated on Linux):** native bubblewrap isolation
+  confines approved direct commands and user-configured hooks to explicit
+  roots, private temp, trusted executables and no ambient network or secrets.
+  Nonzero exit/timeout and bounded merged output are actual process data;
+  process completion summaries use creation indices, not source text.
+  Unsupported native platforms fail closed pending their own review.
+  Maintainer-approved safety differences are recorded in the platform review.
 - **Background:** move owned Run/job state and delivery independently of UI,
   preserve task IDs/cancellation, account for actual child/wait observations,
   handle concurrent recording ownership and auto-background thresholds.

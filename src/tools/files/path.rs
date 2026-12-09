@@ -46,12 +46,24 @@ pub(super) fn canonical(path: &Path) -> Result<PathBuf> {
 #[derive(Clone, Debug)]
 pub struct WorkspacePaths {
     root: PathBuf,
+    roots: Vec<PathBuf>,
     denied: Vec<PathBuf>,
 }
 impl WorkspacePaths {
     pub fn new(root: &Path, denied: &[PathBuf]) -> Result<Self> {
+        Self::with_roots(root, denied, &[])
+    }
+    pub fn with_roots(root: &Path, denied: &[PathBuf], extra: &[PathBuf]) -> Result<Self> {
         let root = root.canonicalize()?;
         ensure!(root.is_dir(), "workspace must be a directory");
+        let mut roots = vec![root.clone()];
+        for path in extra {
+            let path = path.canonicalize()?;
+            ensure!(path.is_dir(), "writable root must be a directory");
+            if !roots.contains(&path) {
+                roots.push(path);
+            }
+        }
         let mut exclusions = Vec::new();
         for path in denied {
             let full = root.join(path);
@@ -60,11 +72,18 @@ impl WorkspacePaths {
         }
         Ok(Self {
             root,
+            roots,
             denied: exclusions,
         })
     }
     pub fn root(&self) -> &Path {
         &self.root
+    }
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+    pub fn denied(&self) -> &[PathBuf] {
+        &self.denied
     }
     pub fn resolve(&self, cwd: &Path, path: &Path) -> Result<PathBuf> {
         ensure!(!path.as_os_str().is_empty(), "invalid path");
@@ -75,7 +94,9 @@ impl WorkspacePaths {
         Ok(resolved)
     }
     fn check(&self, path: &Path) -> Result<()> {
-        if !path.starts_with(&self.root) || self.denied.iter().any(|p| path.starts_with(p)) {
+        if !self.roots.iter().any(|root| path.starts_with(root))
+            || self.denied.iter().any(|p| path.starts_with(p))
+        {
             bail!(
                 "path outside authorized workspace or denied: {}",
                 path.display()

@@ -119,6 +119,7 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
             rec.start,
             rec.policy != 3,
             pure.result.file_tools,
+            pure.result.process_tools,
         );
         report.uses_time = time;
         report.uses_random = random;
@@ -186,7 +187,15 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
         .as_deref()
         .filter(|s| script.is_none() && s.len() <= rec.budget / 3);
     let mut text = if let Some(record) = eval.record.as_ref() {
-        let budget = rec.budget - summary.map_or(0, |s| s.len() + 1);
+        let budget = rec
+            .budget
+            .saturating_sub(summary.map_or(0, |s| s.len() + 1))
+            .saturating_sub(
+                run.hook_payload
+                    .as_ref()
+                    .filter(|_| script.is_none())
+                    .map_or(0, |s| s.len() + 1),
+            );
         let reference = run.full_output.as_deref().filter(|_| script.is_none());
         let Some(preview) = record.session_preview(budget, reference) else {
             return report;
@@ -200,6 +209,12 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
         && summary.len() <= rec.budget / 3
     {
         text = format!("{summary}\n{text}");
+    }
+    if script.is_none()
+        && let Some(payload) = &run.hook_payload
+    {
+        text.push('\n');
+        text.push_str(payload);
     }
     if run.source_reference {
         text.push_str(&format!(

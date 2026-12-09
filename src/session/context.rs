@@ -127,6 +127,7 @@ pub fn system(
     run_output_bytes: usize,
     tuning: &Tuning,
     patch_spec: &str,
+    process_enabled: bool,
 ) -> Result<(String, String, Snapshot)> {
     let mut text = format!("{SYSTEM}\n\nWorking directory: {}", cwd.display());
     text.push_str(r#"
@@ -137,6 +138,13 @@ Available tools in a Run:
 - await tools.glob({pattern,path?,limit?}) and tools.grep({pattern,path?,glob?,ignore_case?,literal?,context?,limit?}) search the workspace.
 - await tools.sleep(ms) is an independent timer.
 File paths resolve relative to the Run cwd within the authorized workspace. Tool data inside JavaScript remains complete; return only the needed excerpts."#);
+    if process_enabled {
+        text.push_str("\n- await tools.bash({command,cwd?,timeout_ms?}) executes approved direct local developer commands in the isolated workspace. Examples: cargo check, cargo test, git status, printf, pwd. Use separate calls for dependent commands; no shell expansion, network, privileged commands or detached execution. Nonzero exit is returned data.");
+    } else {
+        text.push_str(
+            "\nLocal process execution is disabled unless explicitly configured in workspace mode.",
+        );
+    }
     let budget = if run_output_bytes.is_multiple_of(1024) {
         format!("{} KiB", run_output_bytes / 1024)
     } else {

@@ -33,8 +33,8 @@ impl HookEvent {
     }
 }
 
-/// Opaque user configuration, not an executable capability.
-/// Serialization is for explicit configuration handling only, not diagnostics.
+/// Explicit user-owned configuration. Execution is confined to the isolated hook adapter.
+/// Serialization is for configuration handling only, not diagnostics.
 #[derive(Clone, Default, Serialize)]
 pub struct Hooks {
     after_edit: Vec<String>,
@@ -84,7 +84,7 @@ impl Hooks {
     }
 
     /// Ordered opaque command text, only for a trusted configuration consumer.
-    /// There is no executor for this text in the platform module.
+    /// Never forward this text to a model as an executable capability.
     pub fn commands(&self, event: HookEvent) -> &[String] {
         match event {
             HookEvent::AfterEdit => &self.after_edit,
@@ -105,6 +105,121 @@ impl Hooks {
         replay: bool,
     ) -> bool {
         root_session && interactive_or_ask && !replay && self.count(HookEvent::TurnEnd) != 0
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct HookFailure {
+    pub command: String,
+    pub exit_code: i32,
+    pub output: String,
+}
+#[derive(Debug, Serialize)]
+pub struct HookObservation {
+    pub event: String,
+    pub command: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+}
+#[derive(Default)]
+pub struct HookReport {
+    pub observations: Vec<HookObservation>,
+    pub failure: Option<HookFailure>,
+}
+
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+fn mask(text: &str) -> String {
+    crate::sandbox::redaction::mask(text, crate::sandbox::redaction::Text::Plain).into_owned()
+}
+
+impl Hooks {
+    /// Only user-supplied configuration is executable here. Model-controlled
+    /// changed paths are values and are shell-quoted before template expansion.
+    pub fn execute(
+        &self,
+        paths: &crate::tools::files::WorkspacePaths,
+        user_home: Option<&std::path::Path>,
+        event: HookEvent,
+        files: &[std::path::PathBuf],
+        status: Option<TurnStatus>,
+        configured_toolchain: Option<&std::path::Path>,
+    ) -> HookReport {
+        use std::{
+            sync::atomic::AtomicBool,
+            time::{Duration, Instant},
+        };
+        let commands = self.commands(event);
+        let files = files
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>();
+        let quoted = files.iter().map(|p| quote(p)).collect::<Vec<_>>().join(" ");
+        let listed = files.join("\n");
+        let env = [
+            ("NIB_EVENT", event.as_str()),
+            ("NIB_FILES", listed.as_str()),
+            ("NIB_TURN_STATUS", status.map_or("", TurnStatus::as_str)),
+        ];
+        let started = Instant::now();
+        let limit = Duration::from_secs(30);
+        let mut report = HookReport::default();
+        for template in commands {
+            let command = template.replace("{files}", &quoted);
+            let remaining = if event == HookEvent::TurnEnd {
+                limit.saturating_sub(started.elapsed())
+            } else {
+                limit
+            };
+            let began = Instant::now();
+            let result = if remaining.is_zero() {
+                super::isolated::Output {
+                    code: 124,
+                    text: "timed out".into(),
+                    timed_out: true,
+                    elapsed_ms: 0,
+                }
+            } else {
+                let toolchain = configured_toolchain
+                    .map(|path| super::local_command::validated_toolchain(paths, user_home, path))
+                    .transpose();
+                toolchain
+                    .and_then(|toolchain| {
+                        super::isolated::run(
+                            paths,
+                            user_home,
+                            &command,
+                            &env,
+                            remaining,
+                            &AtomicBool::new(false),
+                            toolchain.as_deref(),
+                        )
+                    })
+                    .unwrap_or_else(|_| super::isolated::Output {
+                        code: 1,
+                        text: "Isolated hook unavailable".into(),
+                        timed_out: false,
+                        elapsed_ms: 0,
+                    })
+            };
+            let command = mask(&command);
+            report.observations.push(HookObservation {
+                event: event.as_str().into(),
+                command: command.clone(),
+                exit_code: result.code,
+                duration_ms: began.elapsed().as_millis() as u64,
+            });
+            if result.code != 0 {
+                report.failure = Some(HookFailure {
+                    command,
+                    exit_code: result.code,
+                    output: mask(&result.text),
+                });
+                break;
+            }
+        }
+        report
     }
 }
 

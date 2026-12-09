@@ -1941,8 +1941,21 @@
       "reference": "tests/test_codex.py",
       "owner": "provider-protocols",
       "due": "platform-process",
-      "tests": [],
-      "note": "Harmless local isolation/cleanup assertions."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_codex_synthetic_store_remains_inaccessible_to_files_and_local_process"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_turn_end_status_and_ambient_credentials_are_not_inherited"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_configured_hook_has_no_ambient_loopback_network"
+        }
+      ],
+      "note": "Actual Codex synthetic credential store denied through file and local process paths, scrubbed env, native private network namespace."
     },
     {
       "id": "codex-ws.native-memory",
@@ -3316,88 +3329,181 @@
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "platform-process",
-      "tests": [],
-      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_ordinary_local_build_uses_no_external_dependencies"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_ordinary_rust_build_with_explicit_readonly_toolchain"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_external_write_is_denied_by_native_isolation"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_explicit_generated_roots_do_not_widen_cwd_or_protected_stores"
+        }
+      ],
+      "note": "Real project build/writes and actual native isolated external-write denial. The user-approved local process interface is direct approved developer argv, not unrestricted model shell.",
+      "disposition": "maintainer-approved-safety-divergence"
     },
     {
       "id": "sandbox.test_bash_cwd_is_per_call_and_does_not_add_a_writable_root",
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "platform-process",
-      "tests": [],
-      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_approved_direct_developer_commands_and_dangerous_operation_denial"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_scoped_cwd_uses_only_explicit_roots_for_files_and_local_process"
+        }
+      ],
+      "note": "Actual per-call cwd for approved direct local process, root authorization fixed independently; no shell expansion."
     },
     {
       "id": "sandbox.test_run_cwd_aligns_file_search_and_bash_in_a_sibling_worktree",
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "platform-process",
-      "tests": [],
-      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_scoped_cwd_uses_only_explicit_roots_for_files_and_local_process"
+        }
+      ],
+      "note": "Actual read/glob/pwd agree in a separately explicitly authorized root. Automatic sibling-worktree unrestricted access is intentionally not reproduced; user approval required through writable roots.",
+      "disposition": "maintainer-approved-safety-divergence"
     },
     {
       "id": "sandbox.test_run_cwd_never_adds_writable_roots",
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "platform-process",
-      "tests": [],
-      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_scoped_cwd_uses_only_explicit_roots_for_files_and_local_process"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_explicit_generated_roots_do_not_widen_cwd_or_protected_stores"
+        }
+      ],
+      "note": "Actual unauthorized Run cwd rejected before execution; allowed root does not grant neighboring directory."
     },
     {
       "id": "sandbox.test_temp_dirs_and_devices_stay_writable",
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "platform-process",
-      "tests": [],
-      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_private_temporary_space_and_explicit_cache_roots"
+        }
+      ],
+      "note": "Native isolated private TMPDIR and safe device writes, not ambient host temp/device authority; user-approved stronger isolation.",
+      "disposition": "maintainer-approved-safety-divergence"
     },
     {
       "id": "sandbox.test_default_allows_external_writes_without_notice",
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "platform-process",
-      "tests": [],
-      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_legacy_off_mode_does_not_grant_unrestricted_process_or_file_access"
+        }
+      ],
+      "note": "Original default/off unrestricted external-write assertion intentionally NOT reproduced. Maintainer accepted no unrestricted model shell; actual default/off file write outside workspace is denied and process tool disabled.",
+      "disposition": "maintainer-approved-safety-divergence"
     },
     {
       "id": "sandbox.test_executable_directories_are_not_caches",
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "platform-process",
-      "tests": [],
-      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_private_temporary_space_and_explicit_cache_roots"
+        },
+        {
+          "path": "src/platform/policy.rs",
+          "symbol": "explicit_roots_are_canonical_existing_and_never_broad"
+        }
+      ],
+      "note": "Executable directories are not automatically writable; system paths reject as explicit roots; safe synthetic unapproved directory fixture."
     },
     {
       "id": "sandbox.test_caches_stay_writable",
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "platform-process",
-      "tests": [],
-      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_private_temporary_space_and_explicit_cache_roots"
+        }
+      ],
+      "note": "Explicitly authorized existing cache directory is actually writable; no implicit ambient home cache grant. User-approved deliberate safety difference.",
+      "disposition": "maintainer-approved-safety-divergence"
     },
     {
       "id": "sandbox.test_symlink_out_of_project_is_denied_for_bash_and_file_tools",
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "platform-process",
-      "tests": [],
-      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_symlink_outside_cannot_be_written_by_file_or_configured_hook"
+        }
+      ],
+      "note": "Actual file tool and native trusted configured process through synthetic symlink cannot modify external fixture; host contents remain unchanged."
     },
     {
       "id": "sandbox.test_off_by_environment_and_config",
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "platform-process",
-      "tests": [],
-      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_legacy_off_mode_does_not_grant_unrestricted_process_or_file_access"
+        }
+      ],
+      "note": "Original unsafe off behavior intentionally NOT reproduced. Explicit environment override revokes extra roots and model process availability, retains workspace boundary. Maintainer-approved safety decision.",
+      "disposition": "maintainer-approved-safety-divergence"
     },
     {
       "id": "sandbox.test_configured_writable_roots",
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "platform-process",
-      "tests": [],
-      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_explicit_generated_roots_do_not_widen_cwd_or_protected_stores"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_private_temporary_space_and_explicit_cache_roots"
+        },
+        {
+          "path": "src/platform/policy.rs",
+          "symbol": "explicit_roots_are_canonical_existing_and_never_broad"
+        }
+      ],
+      "note": "Actual configured existing roots only, canonical dedup, relative/broad/system/credential roots fail closed."
     },
     {
       "id": "sandbox.test_edit_and_write_outside_project_return_errors",
@@ -3474,8 +3580,17 @@
       "reference": "src/session/prompt.zig",
       "owner": "session-context",
       "due": "platform-process",
-      "tests": [],
-      "note": "Real process capability descriptions, no-shell-search patch and scope boundary only once implemented."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_approved_direct_developer_commands_and_dangerous_operation_denial"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_legacy_off_mode_does_not_grant_unrestricted_process_or_file_access"
+        }
+      ],
+      "note": "Actual prompt advertises approved direct local developer commands only with workspace opt-in and native isolation. No-shell-search patch remains truthful; no unrestricted shell or detached process guidance."
     },
     {
       "id": "files.read-pagination-and-size",
@@ -3628,8 +3743,13 @@
       "reference": "tests/test_files.py",
       "owner": "files",
       "due": "platform-process",
-      "tests": [],
-      "note": "Original stale write after same-size Bash mutation requires actual process capability; current separate nib mutation validates same file-state contract without shell."
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_same_size_process_modification_invalidates_file_observation"
+        }
+      ],
+      "note": "Actual trusted isolated local process hook changes a previously observed file to same-size new bytes; stale model write is refused. No unrestricted model shell required."
     },
     {
       "id": "files.credential-and-scope",
@@ -3855,6 +3975,189 @@
       "due": "final-parity",
       "tests": [],
       "note": "Pinned hot/cold 20 repetitions per binary and offset with matched full Release binaries and native disk residency checks."
+    },
+    {
+      "id": "platform.safe-command-policy",
+      "reference": "src/tools/policy.zig",
+      "owner": "platform-process",
+      "due": "platform-process",
+      "tests": [
+        {
+          "path": "src/platform/local_command.rs",
+          "symbol": "direct_developer_commands_allow_ordinary_argv_and_deny_dangerous_commands"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_approved_direct_developer_commands_and_dangerous_operation_denial"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_ordinary_local_build_uses_no_external_dependencies"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_ordinary_rust_build_with_explicit_readonly_toolchain"
+        }
+      ],
+      "note": "Approved direct ordinary developer commands execute under actual OS isolation; destructive/privileged/unsupported operations refused before dispatch. Original unrestricted shell grammar/lexical mistake guard intentionally not copied. No bypass or dangerous command execution fixtures.",
+      "disposition": "maintainer-approved-safety-divergence"
+    },
+    {
+      "id": "platform.native-ownership-output-cleanup",
+      "reference": "src/tools/process.zig",
+      "owner": "platform-process",
+      "due": "platform-process",
+      "tests": [
+        {
+          "path": "src/platform/isolated.rs",
+          "symbol": "actual_isolated_owned_process_merges_output_and_preserves_exit_status"
+        },
+        {
+          "path": "src/platform/isolated.rs",
+          "symbol": "isolation_reaps_descendants_on_normal_exit_timeout_and_cancel"
+        },
+        {
+          "path": "src/platform/process.rs",
+          "symbol": "completion_timeout_cancel_stop_and_drop_reap_owned_child"
+        },
+        {
+          "path": "src/platform/process.rs",
+          "symbol": "canonical_directory_and_actual_child_cwd"
+        }
+      ],
+      "note": "Actual merged bounded stdout/stderr, exit status, normal exit/timeout/cancel and delayed descendant fixture markers do not survive; fixed leaf owner separately tested."
+    },
+    {
+      "id": "platform.executable-and-toolchain",
+      "reference": "src/tools/executable.zig",
+      "owner": "platform-process",
+      "due": "platform-process",
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_ordinary_local_build_uses_no_external_dependencies"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_ordinary_rust_build_with_explicit_readonly_toolchain"
+        }
+      ],
+      "note": "Actual canonical trusted system executable symlink resolution, installed Rust toolchain explicitly mounted readonly; no ambient credential/cache directory exposure."
+    },
+    {
+      "id": "platform.environment-and-native-authority",
+      "reference": "src/tools/secrets.zig",
+      "owner": "platform-process",
+      "due": "platform-process",
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_turn_end_status_and_ambient_credentials_are_not_inherited"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_codex_synthetic_store_remains_inaccessible_to_files_and_local_process"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_configured_hook_has_no_ambient_loopback_network"
+        },
+        {
+          "path": "src/platform/policy.rs",
+          "symbol": "explicit_roots_are_canonical_existing_and_never_broad"
+        }
+      ],
+      "note": "Actual environment clear including arbitrary synthetic key names, protected files/roots, no host loopback network, no real credentials/endpoints."
+    },
+    {
+      "id": "platform.hooks-batch-failure-and-eligibility",
+      "reference": "tests/test_hooks.py",
+      "owner": "platform-process",
+      "due": "platform-process",
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_batch_and_silent_success_with_quoted_paths"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_failure_payload_and_ordered_stop_without_replaying_hook"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_unconfigured_hooks_do_not_execute_on_actual_file_changes"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_external_write_is_denied_by_native_isolation"
+        },
+        {
+          "path": "src/platform/hooks.rs",
+          "symbol": "default_off_and_event_eligibility"
+        },
+        {
+          "path": "src/platform/hooks.rs",
+          "symbol": "validates_without_echoing_configuration"
+        }
+      ],
+      "note": "Actual user-configured ordered isolated hooks, quoted paths/batch once/silent success, first failure payload/notice and log, disabled/unconfigured no execution, replay no hook."
+    },
+    {
+      "id": "platform.hooks-turn-status",
+      "reference": "tests/test_hooks.py",
+      "owner": "platform-process",
+      "due": "platform-process",
+      "tests": [
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_turn_end_status_and_ambient_credentials_are_not_inherited"
+        },
+        {
+          "path": "tests/parity/test_platform_process.py",
+          "symbol": "test_cancelled_turn_runs_configured_status_hook_once"
+        }
+      ],
+      "note": "Actual completed/failed/cancelled root Turn hooks and logs. Synchronous owned finalization instead of detached hook jobs; native TUI/child cases separately mapped."
+    },
+    {
+      "id": "platform.hooks-child-delivery",
+      "reference": "tests/test_hooks.py",
+      "owner": "platform-process",
+      "due": "background",
+      "tests": [],
+      "note": "Actual child after_edit once and root-only turn_end requires child Session integration; existing hook eligibility tested."
+    },
+    {
+      "id": "platform.hooks-native-pty",
+      "reference": "tests/test_hooks.py",
+      "owner": "platform-process",
+      "due": "tui",
+      "tests": [],
+      "note": "Pinned canceled TUI hook status and TUI notices/status menu; actual line/ask behavior now tested, native PTY remains."
+    },
+    {
+      "id": "platform.local-process-background",
+      "reference": "src/tools/bash/registry.zig",
+      "owner": "platform-process",
+      "due": "background",
+      "tests": [],
+      "note": "Existing safe approved local process lifecycle can integrate owned background job registry and stop/wait; arbitrary detached shell not within user-approved safety boundary."
+    },
+    {
+      "id": "platform.native-windows-job-exclusion",
+      "reference": "tests/windows_bash_jobs.py",
+      "owner": "platform-process",
+      "due": "final-parity",
+      "tests": [],
+      "note": "Original arbitrary Windows shell Job Object assertions are not claimed as passing. Windows model process fails closed until equivalent native isolation/cleanup is implemented or explicitly excluded by maintainer at final review."
+    },
+    {
+      "id": "platform.native-macos-isolation",
+      "reference": "src/tools/bash/jail.zig",
+      "owner": "platform-process",
+      "due": "final-parity",
+      "tests": [],
+      "note": "Linux native bwrap verified. macOS local command/hook unavailable rather than unvalidated sandbox fallback; native runner or maintainer-reviewed exclusion required at final review."
     }
   ]
 }

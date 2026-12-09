@@ -24,7 +24,7 @@ use std::{
     time::Instant,
 };
 
-const SYSTEM: &str = "You are nib, a focused coding assistant. Use run with fresh JavaScript and top-level await. Workspace files are available only through the named tools. No shell or network capability is installed. Use rerun with a completed Run's source reference and optional exact edits to run it again from the beginning. Do not claim unperformed changes or tests. Answer directly when no Run is needed.";
+const SYSTEM: &str = "You are nib, a focused coding assistant. Use run with fresh JavaScript and top-level await. External effects are available only through explicitly named capabilities. No ambient host or network access. Use rerun with a completed Run's source reference and optional exact edits to run it again from the beginning. Do not claim unperformed changes or tests. Answer directly when no Run is needed.";
 
 pub fn validate_tuning(spec: &str) -> Result<()> {
     context::Tuning::resolve(context::Family::Unknown, spec).map(|_| ())
@@ -47,6 +47,7 @@ fn initial_history(
         settings.run_output_bytes,
         &tuning,
         &settings.patches_off,
+        process_enabled(settings),
     )?;
     let messages = vec![Message::System { content: system }];
     let mut header = json!({"cwd":settings.cwd,"provider":settings.provider,"model":settings.model,"family":family,"profile":family.profile(),"tuning":tuning,"system_sha":system_sha,"nib_version":env!("CARGO_PKG_VERSION"),"selected_effort":settings.selected_effort});
@@ -59,36 +60,65 @@ fn initial_history(
     Ok((header, messages, tuning, extensions))
 }
 
-fn workspace_for(home: &std::path::Path, cwd: &std::path::Path) -> Result<Arc<Workspace>> {
+fn process_enabled(settings: &Settings) -> bool {
+    matches!(settings.sandbox.mode, nib::config::SandboxMode::Workspace)
+        && settings.user_home.is_some()
+        && nib::platform::local_process_available()
+}
+fn workspace_for(settings: &Settings) -> Result<Arc<Workspace>> {
+    let home = &settings.home;
+    let cwd = &settings.cwd;
     let home = std::path::absolute(home)?;
     let root = cwd.canonicalize()?;
+    ensure!(
+        nib::platform::workspace_root_allowed(&root),
+        "A dedicated non-system workspace is required"
+    );
+    let extra = if matches!(settings.sandbox.mode, nib::config::SandboxMode::Workspace) {
+        nib::platform::explicit_roots(
+            &root,
+            &settings.sandbox.writable,
+            settings.user_home.as_deref(),
+            &home,
+        )?
+    } else {
+        Vec::new()
+    };
+    let authorized = |path: &std::path::Path| {
+        path.starts_with(&root)
+            || root.starts_with(path)
+            || extra
+                .iter()
+                .any(|root| path.starts_with(root) || root.starts_with(path))
+    };
     let mut denied = vec![
         home.join("auth.json"),
         home.join("config.toml"),
         home.join("sessions"),
         home.join("locks"),
     ];
-    if let Some(user) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let user = PathBuf::from(user);
-        denied.push(user.join(".nib"));
-        denied.push(user.join(".codex").join("auth.json"));
+    if home != root && authorized(&home) {
+        denied.push(home.clone());
     }
-    if let Some(codex) = std::env::var_os("CODEX_HOME") {
-        denied.push(PathBuf::from(codex).join("auth.json"));
+    if let Some(user) = &settings.user_home {
+        for name in [".nib", ".codex", ".ssh", ".gnupg", ".aws"] {
+            denied.push(user.join(name));
+        }
+    }
+    if let Some(codex) = &settings.codex_home {
+        denied.push(codex.join("auth.json"));
     }
     denied = denied
         .into_iter()
         .filter_map(|path| {
-            if path.starts_with(&root) {
+            if authorized(&path) {
                 Some(path)
             } else {
-                path.canonicalize()
-                    .ok()
-                    .filter(|path| path.starts_with(&root))
+                path.canonicalize().ok().filter(|path| authorized(path))
             }
         })
         .collect();
-    Workspace::with_locks(&root, &home.join("locks"), &denied)
+    Workspace::with_locks(&root, &home.join("locks"), &denied, &extra)
 }
 
 pub struct Settings {
@@ -105,6 +135,11 @@ pub struct Settings {
     pub patches_off: String,
     pub record_tools: bool,
     pub run_output_bytes: usize,
+    pub sandbox: nib::config::Sandbox,
+    pub hooks: nib::platform::Hooks,
+    pub user_home: Option<PathBuf>,
+    pub codex_home: Option<PathBuf>,
+    pub local_rust_toolchain: Option<PathBuf>,
 }
 
 pub struct Session<P> {
@@ -125,6 +160,10 @@ pub struct Session<P> {
     context_source: Option<(PathBuf, PathBuf)>,
     workspace: Option<Arc<Workspace>>,
     undo: UndoHistory,
+    hooks: nib::platform::Hooks,
+    user_home: Option<PathBuf>,
+    process_enabled: bool,
+    local_rust_toolchain: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -264,6 +303,10 @@ impl<P: Provider> Session<P> {
             context_source: None,
             workspace: None,
             undo: UndoHistory::default(),
+            hooks: Default::default(),
+            user_home: None,
+            process_enabled: false,
+            local_rust_toolchain: None,
         }
     }
 
@@ -272,7 +315,8 @@ impl<P: Provider> Session<P> {
         settings: Settings,
         resumed: Option<(log::Log, Vec<Message>)>,
     ) -> Result<Self> {
-        let workspace = workspace_for(&settings.home, &settings.cwd)?;
+        let workspace = workspace_for(&settings)?;
+        let process_enabled = process_enabled(&settings);
         let (log, mut messages, tuning, extensions) = if let Some((log, messages)) = resumed {
             let tuning = context::Tuning::from_log(&log.header["tuning"]);
             let extensions = context::restore_extensions(&log.header)?;
@@ -303,6 +347,10 @@ impl<P: Provider> Session<P> {
             context_source: Some((settings.home, settings.cwd)),
             workspace: Some(workspace),
             undo: UndoHistory::default(),
+            hooks: settings.hooks,
+            user_home: settings.user_home,
+            process_enabled,
+            local_rust_toolchain: settings.local_rust_toolchain,
         })
     }
 
@@ -347,7 +395,18 @@ impl<P: Provider> Session<P> {
             self.extensions.indexed.len(),
             self.extensions.skills.len()
         ));
-        lines.push("Sandbox: workspace file tools · process and network unavailable".into());
+        lines.push(format!(
+            "Sandbox: explicit workspace and {} extra roots · approved local commands {} · no unrestricted shell",
+            self.workspace
+                .as_ref()
+                .map_or(0, |w| w.paths().roots().len().saturating_sub(1)),
+            if self.process_enabled {"enabled"} else {"disabled"}
+        ));
+        lines.push(format!(
+            "Hooks: after_edit {} · turn_end {}",
+            self.hooks.count(nib::platform::HookEvent::AfterEdit),
+            self.hooks.count(nib::platform::HookEvent::TurnEnd)
+        ));
         lines
     }
 
@@ -369,6 +428,11 @@ impl<P: Provider> Session<P> {
             let next = Self::open(provider, settings, None)?;
             *self = next;
             return Ok(true);
+        }
+        let workspace = workspace_for(&settings)?;
+        let process_enabled = process_enabled(&settings);
+        if let Some(previous) = &self.workspace {
+            workspace.import_observations(previous.export_observations());
         }
         // Same service: retain the frozen system, tuning, origin-tagged
         // continuations and Step ordinals, including across process resume.
@@ -411,6 +475,11 @@ impl<P: Provider> Session<P> {
         self.effort = settings.effort;
         self.tune_spec = settings.tune;
         self.patch_spec = settings.patches_off;
+        self.workspace = Some(workspace);
+        self.hooks = settings.hooks;
+        self.user_home = settings.user_home;
+        self.process_enabled = process_enabled;
+        self.local_rust_toolchain = settings.local_rust_toolchain;
         Ok(false)
     }
 
@@ -434,6 +503,7 @@ impl<P: Provider> Session<P> {
                     self.run_output_bytes,
                     &tuning,
                     &self.patch_spec,
+                    self.process_enabled,
                 )?;
                 let disabled = context::disabled_patches(&self.patch_spec);
                 header.as_object_mut().unwrap().remove("patches_off");
@@ -497,6 +567,46 @@ impl<P: Provider> Session<P> {
         }
         self.commit_undo_message(text.clone())?;
         Ok(text)
+    }
+
+    fn run_hooks(
+        &mut self,
+        event: nib::platform::HookEvent,
+        paths: &[PathBuf],
+        status: Option<nib::platform::TurnStatus>,
+        on_event: &mut impl FnMut(SessionEvent<'_>),
+    ) -> Result<Option<nib::platform::HookFailure>> {
+        let Some(workspace) = &self.workspace else {
+            return Ok(None);
+        };
+        if self.hooks.count(event) == 0 {
+            return Ok(None);
+        }
+        let report = self.hooks.execute(
+            workspace.paths(),
+            self.user_home.as_deref(),
+            event,
+            paths,
+            status,
+            self.local_rust_toolchain.as_deref(),
+        );
+        if let Some(log) = &mut self.log {
+            for observation in report.observations {
+                log.append(json!({"hook":observation}))?;
+            }
+        }
+        if let Some(failure) = &report.failure {
+            let label = if event == nib::platform::HookEvent::TurnEnd {
+                "turn_end"
+            } else {
+                &failure.command
+            };
+            on_event(SessionEvent::Notice(&format!(
+                "hook {label} · exit {}",
+                failure.exit_code
+            )));
+        }
+        Ok(report.failure)
     }
 
     fn commit_undo_message(&mut self, content: String) -> Result<()> {
@@ -668,6 +778,28 @@ impl<P: Provider> Session<P> {
             );
         }
         stats.timing.wall_ms = elapsed(start);
+        if self.hooks.turn_end_pending(
+            self.log
+                .as_ref()
+                .is_none_or(|log| log.header["parent_session_id"].is_null()),
+            true,
+            false,
+        ) {
+            use nib::platform::{HookEvent, TurnStatus};
+            let status = if cancel.load(Ordering::Acquire) {
+                TurnStatus::Cancelled
+            } else if result.is_ok() {
+                TurnStatus::Completed
+            } else {
+                TurnStatus::Failed
+            };
+            if let Err(error) = self.run_hooks(HookEvent::TurnEnd, &[], Some(status), &mut on_event)
+            {
+                on_event(SessionEvent::Notice(&format!(
+                    "hook turn_end recording failed: {error}"
+                )));
+            }
+        }
         result
     }
 
@@ -1059,7 +1191,14 @@ impl<P: Provider> Session<P> {
                             std::path::Path::new(run.cwd.as_deref().unwrap_or(".")),
                             undo.cloned(),
                             run_recorder.clone(),
-                            output_directory,
+                            sandbox::RunAccess {
+                                output_directory,
+                                local_process_home: self
+                                    .user_home
+                                    .clone()
+                                    .filter(|_| self.process_enabled),
+                                local_rust_toolchain: self.local_rust_toolchain.clone(),
+                            },
                         )?;
                         let preview = files
                             .record
@@ -1077,10 +1216,28 @@ impl<P: Provider> Session<P> {
                         );
                         (result, owned, Vec::new())
                     };
-                let completion_summary = if result.ok {
+                let hook_payload = if self.hooks.after_edit_pending(changes.len(), false) {
+                    let paths = changes
+                        .iter()
+                        .map(|change| change.path.clone())
+                        .collect::<Vec<_>>();
+                    self.run_hooks(nib::platform::HookEvent::AfterEdit, &paths, None, on_event)?
+                        .map(|failure| bounded_hook_payload(failure, self.run_output_bytes / 2))
+                } else {
+                    None
+                };
+                let process_summary = owned
+                    .as_ref()
+                    .and_then(sandbox::RunRecord::process_completion_summary);
+                let file_summary = if result.ok {
                     None
                 } else {
                     sandbox::completion_summary(&changes)
+                };
+                let completion_summary = match (process_summary, file_summary) {
+                    (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+                    (Some(text), None) | (None, Some(text)) => Some(text),
+                    (None, None) => None,
                 }
                 .filter(|text| text.len() <= self.run_output_bytes / 3);
                 for change in &changes {
@@ -1089,8 +1246,9 @@ impl<P: Provider> Session<P> {
                     }
                 }
                 let preview_budget = self.run_output_bytes
-                    - completion_summary.as_ref().map_or(0, |text| text.len() + 1);
-                if completion_summary.is_some()
+                    - completion_summary.as_ref().map_or(0, |text| text.len() + 1)
+                    - hook_payload.as_ref().map_or(0, |text| text.len() + 1);
+                if (completion_summary.is_some() || hook_payload.is_some())
                     && let Some(owned) = &owned
                 {
                     result = owned
@@ -1131,6 +1289,10 @@ impl<P: Provider> Session<P> {
                 let mut content = result.session_display(owned.is_some() && !result.ok);
                 if let Some(summary) = &completion_summary {
                     content = format!("{summary}\n{content}");
+                }
+                if let Some(payload) = &hook_payload {
+                    content.push('\n');
+                    content.push_str(payload);
                 }
                 if let (Some(log), Some(source)) = (&mut self.log, &mut source) {
                     source["failed"] = json!(failed);
@@ -1176,6 +1338,9 @@ impl<P: Provider> Session<P> {
                 if let Some(summary) = completion_summary {
                     record["completion_summary"] = json!(summary);
                 }
+                if let Some(payload) = hook_payload {
+                    record["hook_payload"] = json!(payload);
+                }
                 if let Ok(run) = &resolved {
                     if run.base.is_some() {
                         record["executed_source"] = json!(run.code);
@@ -1203,6 +1368,7 @@ impl<P: Provider> Session<P> {
                                 start_ms,
                                 self.run_output_bytes,
                                 Some(id),
+                                owned.process_tools(),
                             );
                             ensure!(
                                 recorder.enabled()
@@ -1290,6 +1456,23 @@ impl<P: Provider> Session<P> {
             self.max_steps.unwrap_or(usize::MAX)
         )
     }
+}
+
+fn bounded_hook_payload(mut failure: nib::platform::HookFailure, budget: usize) -> String {
+    let clip = |text: &mut String, cap: usize| {
+        if text.len() > cap {
+            text.truncate(text.floor_char_boundary(cap.saturating_sub("…".len())));
+            text.push('…');
+        }
+    };
+    clip(&mut failure.command, budget / 8);
+    let mut payload = json!({"hook":failure}).to_string();
+    while payload.len() > budget {
+        let cap = failure.output.len() / 2;
+        clip(&mut failure.output, cap);
+        payload = json!({"hook":failure}).to_string();
+    }
+    payload
 }
 
 struct ResolvedRun {
@@ -1541,6 +1724,11 @@ mod tests {
             patches_off: String::new(),
             record_tools: false,
             run_output_bytes: sandbox::OUTPUT_BYTES,
+            sandbox: Default::default(),
+            hooks: Default::default(),
+            user_home: None,
+            codex_home: None,
+            local_rust_toolchain: None,
         };
         let mut session = Session::open(
             Mock {
@@ -1593,6 +1781,11 @@ mod tests {
             patches_off: String::new(),
             record_tools: false,
             run_output_bytes: sandbox::OUTPUT_BYTES,
+            sandbox: Default::default(),
+            hooks: Default::default(),
+            user_home: None,
+            codex_home: None,
+            local_rust_toolchain: None,
         };
         let mut session = Session::open(
             Mock {
@@ -1645,6 +1838,11 @@ mod tests {
             patches_off: String::new(),
             record_tools: true,
             run_output_bytes: sandbox::OUTPUT_BYTES,
+            sandbox: Default::default(),
+            hooks: Default::default(),
+            user_home: None,
+            codex_home: None,
+            local_rust_toolchain: None,
         };
         let mut reply = call("first");
         if let Message::Assistant { tool_calls, .. } = &mut reply.message {

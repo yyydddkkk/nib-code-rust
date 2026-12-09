@@ -55,6 +55,7 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
             ctx.globals().set("__start", rec.start as f64)?;
             ctx.globals().set("__script", script)?;
             ctx.globals().set("__nativeFileTools",canonical)?;
+            ctx.globals().set("__nativeProcessTools",rec.process_tools)?;
             let driver: Object = ctx.eval(PRELUDE)?;
             let settle: Function = driver.get("settle")?;
             let status: Function = driver.get("status")?;

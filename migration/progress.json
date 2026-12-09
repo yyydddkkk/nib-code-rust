@@ -32,6 +32,10 @@
     "files": {
       "review": "Maintainer delegated conditional acceptance. Audited 18 due file assertion groups with actual scoped Session JS file/search/timer capabilities, bounded concurrent workers and versioned coverage, atomic file effects, actual diff/bytes, Turn undo and conflict/cancellation, protected artifact reads, real committed host capture/replay and native read benchmark smoke. Full cumulative gate; downstream OS/process, child/PTY and complete host replay cases explicitly mapped in files-review.md.",
       "accepted_at": "2026-12-09T08:46:38.330021+00:00"
+    },
+    "platform-process": {
+      "review": "Maintainer explicitly approved safety-first difference and requested ordinary developer operations with dangerous operations constrained. Reviewed 20 due groups: actual native isolated approved direct local commands, C/Rust builds, process output/descendant ownership/cancel/timeout, explicit writable roots, protected synthetic credentials, private network, real user-configured hooks and recorded failure replay. Unrestricted off/shell/cache behavior intentionally not reproduced and identified in cases; native macOS/Windows review and other downstream tests remain explicit. Full cumulative gate.",
+      "accepted_at": "2026-12-09T09:25:04.183994+00:00"
     }
   }
 }

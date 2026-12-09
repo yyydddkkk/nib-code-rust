@@ -277,7 +277,20 @@ Run python3 scripts/migrate.py check. Report changed files, tests and remaining 
                 # not a potentially oversized debug executable.
                 gate_binary = (binary.parent.parent / "release" / binary.name
                                if gate == release_gate else binary)
-                self.command([sys.executable, gate], dict(env, NIB_TEST_BIN=str(gate_binary)))
+                gate_env = dict(env, NIB_TEST_BIN=str(gate_binary))
+                if sys.platform == "linux" and gate == "tests/parity/test_platform_process.py":
+                    # Only the installed compiler directory, mounted read-only
+                    # by the isolated local-command fixture. No toolchain home
+                    # configuration, cache or ambient credentials enter the test.
+                    try:
+                        cargo = subprocess.check_output(["rustup","which","cargo"],cwd=self.root,env=build_env,
+                                                        text=True,stderr=subprocess.DEVNULL,timeout=10).strip()
+                        toolchain = Path(cargo).resolve(strict=True).parent.parent
+                        if (toolchain/"bin/rustc").is_file() and (toolchain/"lib/rustlib").is_dir():
+                            gate_env["NIB_TEST_LOCAL_RUST_TOOLCHAIN"] = str(toolchain)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                self.command([sys.executable, gate], gate_env)
         if task is None:
             print("Local checks passed for all accepted slices.")
         else:

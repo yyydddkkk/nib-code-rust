@@ -333,6 +333,11 @@ impl<'js> Scheduler<'js> {
         self.pending_bytes
             .set(self.pending_bytes.get() - pending.arg_bytes);
         let bytes = result.as_ref().map_or_else(|e| e.len(), |v| v.len());
+        if let Ok(text) = &result {
+            self.records
+                .borrow_mut()
+                .process_result(index, &pending.name, text);
+        }
         self.mark(index, "deliver");
         if let Some(recorder) = &self.recorder {
             self.mark(index, "record_begin");

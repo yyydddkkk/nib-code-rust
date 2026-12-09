@@ -192,7 +192,7 @@ impl Recorder {
         start_ms_epoch: u64,
         run_output_bytes: usize,
     ) {
-        self.finish_with_identity(created, end, start_ms_epoch, run_output_bytes, None)
+        self.finish_with_identity(created, end, start_ms_epoch, run_output_bytes, None, false)
     }
 
     pub fn finish_with_identity(
@@ -202,6 +202,7 @@ impl Recorder {
         start_ms_epoch: u64,
         run_output_bytes: usize,
         identity: Option<&str>,
+        process_tools: bool,
     ) {
         if !self.active {
             return;
@@ -213,6 +214,9 @@ impl Recorder {
         if let Some(identity) = identity {
             row["meta"]["rust_recording_id"] = json!(identity);
             row["meta"]["output_policy"] = json!(3);
+            if process_tools {
+                row["meta"]["rust_process_tools"] = json!(true);
+            }
         }
         let _ = self.line(row);
         self.active = false;
