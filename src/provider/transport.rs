@@ -822,6 +822,12 @@ impl Transport {
         }
     }
 
+    pub(super) fn clear_previous_response(&self) {
+        if let Some(socket) = self.websocket.borrow_mut().as_mut() {
+            socket.clear_previous_response();
+        }
+    }
+
     pub(super) async fn request_provider(
         &self,
         provider: &ChatCompletions,

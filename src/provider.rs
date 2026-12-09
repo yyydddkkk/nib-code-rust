@@ -74,6 +74,15 @@ pub struct Continuation {
     pub response_id: Option<String>,
 }
 
+impl Continuation {
+    pub(crate) fn compatible(&self, provider: &str, model: &str, protocol: Protocol) -> bool {
+        self.provider == provider
+            && self.protocol == protocol
+            && (protocol == Protocol::ChatCompletions
+                || (!self.model.is_empty() && self.model == model))
+    }
+}
+
 fn complete_output() -> bool {
     true
 }
@@ -176,6 +185,19 @@ pub trait Provider {
     fn set_cache_key(&mut self, _key: &str) {}
 
     fn begin_turn(&mut self) {}
+    fn clear_previous_response(&mut self) {}
+    fn context_identity(&self) -> Option<(&str, &str, Protocol)> {
+        None
+    }
+    fn advertised_tool_tokens(&self) -> u64 {
+        0
+    }
+    fn keeps_partial_reasoning(&self) -> bool {
+        false
+    }
+    fn partial_continuation(&self) -> Option<Continuation> {
+        None
+    }
 
     fn supports_images(&self) -> bool {
         false
@@ -533,10 +555,7 @@ impl ChatCompletions {
     }
 
     fn matches(&self, continuation: &Continuation) -> bool {
-        continuation.provider == self.wire.provider
-            && continuation.protocol == self.wire.protocol
-            && (self.wire.protocol == Protocol::ChatCompletions
-                || (!continuation.model.is_empty() && continuation.model == self.model))
+        continuation.compatible(&self.wire.provider, &self.model, self.wire.protocol)
     }
 
     fn continuation(&self, items: Vec<Value>) -> Continuation {
@@ -698,6 +717,32 @@ impl Provider for ChatCompletions {
 
     fn begin_turn(&mut self) {
         self.transport.clear_turn_state();
+    }
+
+    fn clear_previous_response(&mut self) {
+        self.transport.clear_previous_response();
+    }
+
+    fn context_identity(&self) -> Option<(&str, &str, Protocol)> {
+        Some((&self.wire.provider, &self.model, self.wire.protocol))
+    }
+
+    fn advertised_tool_tokens(&self) -> u64 {
+        self.body(&[])
+            .ok()
+            .and_then(|body| {
+                body.get("tools")
+                    .map(|tools| tools.to_string().len() as u64 / 3)
+            })
+            .unwrap_or(0)
+    }
+
+    fn keeps_partial_reasoning(&self) -> bool {
+        self.wire.protocol == Protocol::ChatCompletions && self.thinking != Some(false)
+    }
+    fn partial_continuation(&self) -> Option<Continuation> {
+        self.keeps_partial_reasoning()
+            .then(|| self.continuation(vec![]))
     }
 
     fn supports_images(&self) -> bool {

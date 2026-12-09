@@ -493,6 +493,25 @@ impl Log {
         Ok(log)
     }
 
+    pub(super) fn replace_initial(
+        &mut self,
+        mut header: Value,
+        messages: &[Message],
+    ) -> Result<()> {
+        ensure!(
+            self.ordinal == 0 && matches!(messages, [Message::System { .. }]),
+            "Cannot replace a started Session"
+        );
+        header["from"] = json!(0);
+        header["messages"] = messages_to_log(messages, header["model"].as_str().unwrap_or(""))?;
+        header["context_tokens"] = json!(context::estimate(messages));
+        header["at"] = json!(now_ms());
+        self.append(header.clone())?;
+        self.origin_model = header["model"].as_str().map(str::to_owned);
+        self.header = header;
+        Ok(())
+    }
+
     pub fn resume(directory: &Path, id: &str) -> Result<(Self, Vec<Message>)> {
         Self::open_history(directory, id, true)
     }
@@ -545,7 +564,7 @@ impl Log {
             header["from"].is_null() || header["from"] == 0,
             "invalid Session header"
         );
-        let origin_model = header["model"].as_str().map(str::to_owned);
+        let mut origin_model = header["model"].as_str().map(str::to_owned);
         let mut model = origin_model.clone().unwrap_or_default();
         let mut history = decode_messages(&header["messages"], &header, &model)?;
         ensure!(valid_history(&history), "invalid Session header history");
@@ -612,6 +631,35 @@ impl Log {
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
                 .context("Invalid Session log: missing or invalid from")?;
+            if from == 0 {
+                ensure!(
+                    ordinal == 0
+                        && header["forked_from"].is_null()
+                        && matches!(history.as_slice(), [Message::System { .. }]),
+                    "Invalid Session log: initial history replacement after a Step"
+                );
+                let next_model = record["model"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .context("Invalid Session log: missing initial model")?;
+                ensure!(
+                    record["provider"].is_string() && record["cwd"].is_string(),
+                    "Invalid Session log: incomplete initial replacement"
+                );
+                let replacement = decode_messages(&record["messages"], &record, next_model)?;
+                ensure!(
+                    matches!(replacement.as_slice(), [Message::System { .. }]),
+                    "Invalid Session log: invalid initial replacement"
+                );
+                model = next_model.to_owned();
+                origin_model = Some(model.clone());
+                context_tokens = record["context_tokens"]
+                    .as_u64()
+                    .unwrap_or_else(|| context::estimate(&replacement));
+                history = replacement;
+                header = record;
+                continue;
+            }
             ensure!(
                 from > 0 && from <= history.len(),
                 "Invalid Session log: invalid from"

@@ -607,9 +607,9 @@ class ProviderStreamingTests(StreamIdleTests, unittest.TestCase):
         self.assertEqual(len(requests), 1)
         self.assertGreater(requests[0]["length"], 3 * 1024 * 1024)
 
-    def cancel_on(self, prompt, predicate):
+    def cancel_on(self, prompt, predicate, sig=signal.SIGINT, *args):
         # Signal only after a flushed JSON event, not on a guessed startup delay.
-        process = subprocess.Popen(self.command(prompt), cwd=self.cwd, env=self.env,
+        process = subprocess.Popen(self.command(prompt,*args), cwd=self.cwd, env=self.env,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True)
         lines = queue.Queue()
@@ -636,7 +636,7 @@ class ProviderStreamingTests(StreamIdleTests, unittest.TestCase):
                 events.append(event)
                 if sent is None and predicate(event):
                     sent = time.monotonic()
-                    process.send_signal(signal.SIGINT)
+                    process.send_signal(sig)
                     wait_until = sent + 2
             process.wait(timeout=max(.01, wait_until - time.monotonic()))
             self.assertIsNotNone(sent, events)

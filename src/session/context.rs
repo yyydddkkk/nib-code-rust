@@ -1,5 +1,5 @@
 use super::SYSTEM;
-use crate::provider::Message;
+use crate::provider::{Message, Protocol, Provider};
 use anyhow::{Context, Result, bail, ensure};
 use nib::extensions::Snapshot;
 use ring::digest::{SHA256, digest};
@@ -108,14 +108,51 @@ impl Tuning {
     }
 }
 
+const PATCH_IDS: [&str; 3] = ["expected-continuation", "json-escape", "no-shell-search"];
+pub fn disabled_patches(spec: &str) -> Vec<&'static str> {
+    PATCH_IDS
+        .into_iter()
+        .filter(|id| {
+            spec.split(',')
+                .map(str::trim)
+                .any(|value| value == "all" || value == *id)
+        })
+        .collect()
+}
+
 pub fn system(
     home: &Path,
     cwd: &Path,
     max_steps: Option<usize>,
+    run_output_bytes: usize,
+    tuning: &Tuning,
+    patch_spec: &str,
 ) -> Result<(String, String, Snapshot)> {
     let mut text = format!("{SYSTEM}\n\nWorking directory: {}", cwd.display());
+    let budget = if run_output_bytes.is_multiple_of(1024) {
+        format!("{} KiB", run_output_bytes / 1024)
+    } else {
+        format!("{run_output_bytes} bytes")
+    };
+    text.push_str(&format!("\nThe last expression and console.log output share {budget} per Run; displayed output may be truncated with markers."));
+    match tuning.validation {
+        "single"=>text.push_str("\nWhen host checks are available: before full builds/tests, finish implementation, known regression tests, expected results/fixtures and formatting; aim for one full validation. On failure, fix the failures and revalidate. Keep all necessary checks."),
+        "existing-only"=>text.push_str("\nWhen host checks are available: run the project's existing tests or checks when they exist. Unless the user asks, do not write new test scripts or install toolchains only to verify your work."),
+        _=>{},
+    }
+    // The current Run API is pure JS: only render patches truthful for the
+    // available capabilities. Host search/command guidance comes with tools.
+    let disabled = disabled_patches(patch_spec);
+    if !disabled.contains(&"json-escape") {
+        text.push('\n');
+        text.push_str(r#"For text with backticks, ${ or backslashes, use JSON-escaped double-quoted strings, not template literals, e.g. "` ${x} \\path \"quoted\"\n"."#);
+    }
+    if !disabled.contains(&"expected-continuation") {
+        text.push_str(if tuning.continuation=="known-next" {"\nWhen the next pure computation is already known and only depends on this one, do it in the same Run. Do not invent checks to fill the Run."}else{"\nA Run can continue pure computations while results match expectations and return at the first unexpected result."});
+    }
     if let Some(n) = max_steps {
-        text.push_str(&format!("\nThis Turn may use at most {n} Steps; when they run out, the Turn stops without another model request."));
+        text.push('\n');
+        text.push_str(&step_limit_fact(n));
     }
     let hash = digest(&SHA256, text.as_bytes()).as_ref()[..6]
         .iter()
@@ -155,6 +192,28 @@ pub fn system(
     Ok((snapshot.append_index(&text), hash, snapshot))
 }
 
+fn step_limit_fact(limit: usize) -> String {
+    format!(
+        "This Turn may use at most {limit} Steps; when they run out, the Turn stops without another model request."
+    )
+}
+
+pub fn turn_budget_text(system: &str, max_steps: Option<usize>, user_text: &str) -> String {
+    if let Some(limit) = max_steps {
+        let fact = step_limit_fact(limit);
+        if !system.contains(&fact) {
+            return format!(
+                "[Current Turn budget; configuration changed since the system prompt was recorded]\n{fact}\n\n{user_text}"
+            );
+        }
+    } else if system.contains("This Turn may use at most ") {
+        return format!(
+            "[Current Turn budget: no Step limit; configuration changed since the system prompt was recorded]\n\n{user_text}"
+        );
+    }
+    user_text.to_owned()
+}
+
 /// Store the full metadata catalog for exact resume plus the reference summary
 /// and declaration fields. These fields are not messages or tool bindings.
 pub fn record_extensions(header: &mut Value, snapshot: &Snapshot) -> Result<()> {
@@ -181,40 +240,99 @@ pub fn restore_extensions(header: &Value) -> Result<Snapshot> {
     }
 }
 
-pub fn estimate(messages: &[Message]) -> u64 {
-    messages
-        .iter()
-        .map(|m| {
-            8 + match m {
-                Message::System { content } | Message::Tool { content, .. } => {
-                    content.len() as u64 / 3
-                }
-                Message::User { content, images } => {
-                    content.len() as u64 / 3 + images.len() as u64 * nib::image::ESTIMATED_TOKENS
-                }
-                Message::Assistant {
-                    content,
-                    reasoning_content,
-                    tool_calls,
-                    ..
-                } => {
-                    (content.as_ref().map_or(0, String::len) / 3
-                        + reasoning_content.as_ref().map_or(0, String::len) / 3)
-                        as u64
-                        + tool_calls
-                            .iter()
-                            .map(|c| {
-                                8 + (c.id.len()
-                                    + c.function.name.len()
-                                    + c.function.arguments.len())
-                                    as u64
-                                    / 3
+#[derive(Clone, Copy, Default)]
+pub struct Estimator<'a> {
+    identity: Option<(&'a str, &'a str, Protocol)>,
+}
+
+fn encoded_bytes(items: &[Value]) -> u64 {
+    struct Counter(u64);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, items).expect("JSON Value serialization");
+    counter.0
+}
+
+impl<'a> Estimator<'a> {
+    pub fn new(provider: &'a impl Provider) -> Self {
+        Self {
+            identity: provider.context_identity(),
+        }
+    }
+    pub fn estimate(self, messages: &[Message]) -> u64 {
+        messages
+            .iter()
+            .map(|m| {
+                8 + match m {
+                    Message::System { content } | Message::Tool { content, .. } => {
+                        content.len() as u64 / 3
+                    }
+                    Message::User { content, images } => {
+                        content.len() as u64 / 3
+                            + images.len() as u64 * nib::image::ESTIMATED_TOKENS
+                    }
+                    Message::Assistant {
+                        content,
+                        reasoning_content,
+                        tool_calls,
+                        continuation,
+                        ..
+                    } => {
+                        let matching = continuation.as_ref().filter(|c| {
+                            self.identity.is_none_or(|(provider, model, protocol)| {
+                                c.compatible(provider, model, protocol)
                             })
-                            .sum::<u64>()
+                        });
+                        let reasoning_bytes = if let Some(c) = matching {
+                            if c.protocol == Protocol::ChatCompletions {
+                                reasoning_content.as_ref().map_or(0, |s| s.len() as u64)
+                            } else if !c.items.is_empty() {
+                                let len = encoded_bytes(&c.items);
+                                if c.includes_output {
+                                    return 8 + len / 3;
+                                }
+                                len
+                            } else {
+                                0
+                            }
+                        } else if continuation.is_none()
+                            && self.identity.is_none_or(|(_, _, protocol)| {
+                                protocol == Protocol::ChatCompletions
+                            })
+                        {
+                            reasoning_content.as_ref().map_or(0, |s| s.len() as u64)
+                        } else {
+                            0
+                        };
+                        (content.as_ref().map_or(0, String::len) / 3) as u64
+                            + reasoning_bytes / 3
+                            + tool_calls
+                                .iter()
+                                .map(|c| {
+                                    8 + (c.id.len()
+                                        + c.function.name.len()
+                                        + c.function.arguments.len())
+                                        as u64
+                                        / 3
+                                })
+                                .sum::<u64>()
+                    }
                 }
-            }
-        })
-        .sum()
+            })
+            .sum()
+    }
+}
+
+pub fn estimate(messages: &[Message]) -> u64 {
+    Estimator::default().estimate(messages)
 }
 
 pub const SUMMARY_PREFIX: &str = "Earlier session summary:\n";
@@ -310,7 +428,10 @@ impl CompactPlan {
         pending: &[Message],
         window: u64,
         directory: Option<&Path>,
+        estimator: Estimator<'_>,
+        tool_tokens: u64,
     ) -> Plan {
+        let estimate = |messages: &[Message]| estimator.estimate(messages);
         let ends: Vec<_> = history
             .iter()
             .enumerate()
@@ -354,6 +475,7 @@ impl CompactPlan {
         let goal = window / 10;
         let fixed = fixed
             .saturating_add(summary_tokens)
+            .saturating_add(tool_tokens)
             .saturating_add(pending_tokens);
         let recent_target = if fixed < goal { goal - fixed } else { 2048 };
         let mut remaining = (available - summary_tokens).min(recent_target).min(16_384);
@@ -406,7 +528,9 @@ impl CompactPlan {
         history: &[Message],
         summary: &str,
         directory: Option<&Path>,
-    ) -> Result<Replacement> {
+        estimator: Estimator<'_>,
+    ) -> Result<Option<Replacement>> {
+        let estimate = |messages: &[Message]| estimator.estimate(messages);
         ensure!(!summary.trim().is_empty(), "empty compaction summary");
         let mut result = vec![
             history[0].clone(),
@@ -438,10 +562,9 @@ impl CompactPlan {
             }
         }
         let tokens = estimate(&result);
-        ensure!(
-            tokens <= self.limit,
-            "compaction summary exceeds context budget"
-        );
+        if tokens > self.limit {
+            return Ok(None);
+        }
         if self.cut == self.end
             && let Some(directory) = directory
         {
@@ -468,16 +591,193 @@ impl CompactPlan {
                 }
             }
         }
-        Ok(Replacement {
+        Ok(Some(Replacement {
             messages: result,
             evidence,
-        })
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_estimate_uses_only_model_compatible_opaque_continuation() {
+        use crate::provider::{Continuation, FunctionCall, ToolCall};
+        let mut message = Message::Assistant {
+            content: Some("visible".repeat(10)),
+            phase: None,
+            reasoning_content: Some("display".repeat(10)),
+            tool_calls: vec![ToolCall {
+                id: "c".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "run".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+            continuation: Some(Continuation {
+                provider: "codex".into(),
+                model: "m".into(),
+                protocol: Protocol::Responses,
+                items: vec![json!({"type":"reasoning","encrypted_content":"x".repeat(300)})],
+                includes_output: true,
+                effort: "high".into(),
+                response_id: None,
+            }),
+        };
+        let matching = Estimator {
+            identity: Some(("codex", "m", Protocol::Responses)),
+        };
+        let wrong = Estimator {
+            identity: Some(("codex", "other", Protocol::Responses)),
+        };
+        let base = 8 + 70 / 3 + 8 + 6 / 3;
+        assert_eq!(wrong.estimate(&[message.clone()]), base);
+        let bytes = if let Message::Assistant {
+            continuation: Some(c),
+            ..
+        } = &message
+        {
+            encoded_bytes(&c.items)
+        } else {
+            unreachable!()
+        };
+        assert_eq!(matching.estimate(&[message.clone()]), 8 + bytes / 3);
+        if let Message::Assistant {
+            continuation: Some(c),
+            ..
+        } = &mut message
+        {
+            c.includes_output = false;
+        }
+        assert_eq!(matching.estimate(&[message.clone()]), base + bytes / 3);
+        if let Message::Assistant {
+            continuation: Some(c),
+            ..
+        } = &mut message
+        {
+            c.protocol = Protocol::ChatCompletions;
+            c.provider = "chat_completions".into();
+            c.items.clear();
+        }
+        let chat = Estimator {
+            identity: Some(("chat_completions", "other", Protocol::ChatCompletions)),
+        };
+        assert_eq!(chat.estimate(&[message]), base + 70 / 3);
+    }
+
+    #[test]
+    fn summary_replaces_image_pixels_and_preserves_optional_focus() {
+        let image:nib::image::Image=serde_json::from_value(json!({"path":"fixture.png","name":"shot.png","media_type":"image/png","bytes":10,"width":1280,"height":720})).unwrap();
+        let original = Message::User {
+            content: "look".into(),
+            images: vec![image],
+        };
+        let plain = Message::User {
+            content: "look".into(),
+            images: vec![],
+        };
+        assert_eq!(
+            estimate(std::slice::from_ref(&original)),
+            estimate(&[plain]) + nib::image::ESTIMATED_TOKENS
+        );
+        let request = summary_request(&[original], " keep auth decisions ");
+        assert!(
+            matches!(&request[0],Message::User{content,images} if content=="look\n[image shot.png 1280×720 omitted]" && images.is_empty())
+        );
+        assert!(
+            matches!(&request[1],Message::User{content,..} if content.ends_with("\n\nAdditional focus from the user: keep auth decisions"))
+        );
+    }
+
+    #[test]
+    fn family_and_tuning_defaults_errors_and_future_log_variants() {
+        for (model, profile) in [
+            ("gpt-6.2-sol", "codex"),
+            ("gpt-6.2-astra", "codex"),
+            ("gpt-6.1-sol", "codex"),
+            ("gpt-6-luna", "codex"),
+            ("GPT-6.1-Terra", "codex"),
+            ("codex-mini", "codex"),
+            ("openai/gpt-6.1-sol", "codex"),
+            ("deepseek-flash", "deepseek"),
+            ("deepseek-pro", "deepseek"),
+            ("deepseek/deepseek-flash", "deepseek"),
+            ("claude-sonnet-5-5", "claude"),
+            ("anthropic/claude-haiku-5-5", "claude"),
+            ("mock-model", "default"),
+            ("qwen3-coder", "default"),
+            ("", "default"),
+            ("my-gpt-wrapper", "default"),
+            ("deepseek", "default"),
+        ] {
+            let family = Family::for_model(model);
+            assert_eq!(family.profile(), profile);
+            let tuning = Tuning::resolve(family, "").unwrap();
+            assert_eq!(
+                (tuning.delivery, tuning.validation),
+                if profile == "deepseek" {
+                    ("tool", "none")
+                } else {
+                    ("user", "single")
+                }
+            );
+        }
+        for (spec, message) in [
+            (
+                "nope=tool",
+                "NIB_TUNE: unknown tuning 'nope'; tunings: delivery, validation, continuation",
+            ),
+            (
+                "validation=huge",
+                "NIB_TUNE: validation has no variant 'huge'; variants: single, existing-only, none",
+            ),
+            (
+                "delivery=huge",
+                "NIB_TUNE: delivery has no variant 'huge'; variants: user, tool",
+            ),
+            (
+                "delivery",
+                "NIB_TUNE: expected <tuning>=<variant>, got 'delivery'",
+            ),
+        ] {
+            assert_eq!(
+                Tuning::resolve(Family::Unknown, spec)
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+        }
+        let future = Tuning::from_log(&json!({"delivery":"gone","other":"x"}));
+        assert_eq!(
+            (future.delivery, future.validation, future.continuation),
+            ("user", "single", "generic")
+        );
+        let resolved = Tuning::resolve(
+            Family::Deepseek,
+            " delivery = user , continuation=known-next,",
+        )
+        .unwrap();
+        let restored = Tuning::from_log(&serde_json::to_value(resolved).unwrap());
+        assert_eq!(
+            (
+                restored.delivery,
+                restored.validation,
+                restored.continuation
+            ),
+            ("user", "none", "known-next")
+        );
+        assert_eq!(
+            disabled_patches(
+                "unknown, no-shell-search, expected-continuation, json-escape, expected-continuation"
+            ),
+            PATCH_IDS
+        );
+        assert_eq!(disabled_patches("all"), PATCH_IDS);
+        assert!(disabled_patches("unknown").is_empty());
+    }
 
     #[test]
     fn handoff_references_only_three_recent_results_and_only_if_they_fit() {
@@ -500,7 +800,8 @@ mod tests {
             previews: vec![],
         };
         let with = plan(1024)
-            .replacement(&history, "summary", Some(directory))
+            .replacement(&history, "summary", Some(directory), Estimator::default())
+            .unwrap()
             .unwrap();
         assert_eq!(with.evidence, vec![5, 4, 3]);
         let Message::User { content, .. } = &with.messages[1] else {
@@ -509,7 +810,8 @@ mod tests {
         assert_eq!(content.matches("[recorded output: ").count(), 3);
         assert!(content.contains("Recent tool results (read as needed with tools.read):"));
         let without = plan(estimate(&with.messages) - 1)
-            .replacement(&history, "summary", Some(directory))
+            .replacement(&history, "summary", Some(directory), Estimator::default())
+            .unwrap()
             .unwrap();
         assert!(without.evidence.is_empty());
         assert!(
@@ -517,9 +819,91 @@ mod tests {
         );
         assert!(
             plan(estimate(&without.messages) - 1)
-                .replacement(&history, "summary", Some(directory))
-                .is_err()
+                .replacement(&history, "summary", Some(directory), Estimator::default())
+                .unwrap()
+                .is_none()
         );
+    }
+
+    #[test]
+    fn retention_keeps_whole_tool_groups_and_pending_prompt_budget() {
+        use crate::provider::{FunctionCall, ToolCall};
+        let assistant = |text: &str, calls: Vec<ToolCall>| Message::Assistant {
+            content: Some(text.into()),
+            phase: None,
+            reasoning_content: None,
+            continuation: None,
+            tool_calls: calls,
+        };
+        let user = |text: &str| Message::User {
+            content: text.into(),
+            images: vec![],
+        };
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "run".into(),
+                arguments: "{}".into(),
+            },
+        };
+        let body = "x".repeat(7168);
+        let history = vec![
+            Message::System {
+                content: "system".into(),
+            },
+            user("Earlier session summary:\ncheckpoint"),
+            user("exact user constraint"),
+            assistant("old Step", vec![]),
+            assistant("another Step", vec![]),
+            assistant("", vec![call("c"), call("d")]),
+            Message::Tool {
+                tool_call_id: "c".into(),
+                content: body.clone(),
+            },
+            Message::Tool {
+                tool_call_id: "d".into(),
+                content: "short result".into(),
+            },
+        ];
+        let Plan::Ready(plan) = CompactPlan::plan(
+            &history,
+            &[],
+            16384,
+            Some(Path::new("unused")),
+            Estimator::default(),
+            400,
+        ) else {
+            panic!("retention unavailable")
+        };
+        assert_eq!(plan.cut, 4);
+        assert_eq!(plan.pinned, Some(2));
+        assert_eq!(plan.end, history.len());
+        assert_eq!(plan.previews.len(), 1);
+        assert_eq!(plan.previews[0].0, 6);
+        assert!(plan.previews[0].1.contains("use tools.read"));
+        let replacement = plan
+            .replacement(
+                &history,
+                "handoff",
+                Some(Path::new("unused")),
+                Estimator::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(replacement.evidence, [6]);
+        assert!(
+            matches!(&replacement.messages[2],Message::User{content,..} if content=="exact user constraint")
+        );
+        assert!(
+            matches!(&replacement.messages[replacement.messages.len()-1],Message::Tool{content,..} if content=="short result")
+        );
+        assert!(matches!(&history[6],Message::Tool{content,..} if content==&body));
+        let pending = [user(&"x".repeat(48000))];
+        assert!(matches!(
+            CompactPlan::plan(&history, &pending, 16384, None, Estimator::default(), 400),
+            Plan::NoRoom
+        ));
     }
 
     #[test]

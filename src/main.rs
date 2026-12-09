@@ -172,7 +172,24 @@ fn cancellation() -> Result<Arc<AtomicBool>> {
     let cancel = Arc::new(AtomicBool::new(false));
     let signal = cancel.clone();
     ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
+    #[cfg(unix)]
+    {
+        let signal = cancel.clone();
+        // Signal callback performs only lock-free atomic stores, in this
+        // order so the committed interruption marker identifies SIGTERM.
+        unsafe {
+            signal_hook::low_level::register(signal_hook::consts::SIGTERM, move || {
+                PROCESS_TERMINATED.store(true, Ordering::Release);
+                signal.store(true, Ordering::Release);
+            })?;
+        }
+    }
     Ok(cancel)
+}
+
+static PROCESS_TERMINATED: AtomicBool = AtomicBool::new(false);
+pub(crate) fn process_terminated() -> bool {
+    PROCESS_TERMINATED.load(Ordering::Acquire)
 }
 
 // Resolve the development defaults only for commands that need a runtime home.
@@ -398,6 +415,7 @@ fn prepare_provider(
             context_window: cfg.context_window,
             max_steps: cfg.limits.max_steps.map(usize::try_from).transpose()?,
             tune: env.get("NIB_TUNE").cloned().unwrap_or_default(),
+            patches_off: env.get("NIB_PATCHES_OFF").cloned().unwrap_or_default(),
             record_tools: cfg.record_tools,
             run_output_bytes: usize::try_from(cfg.limits.run_output_bytes)?,
         },

@@ -498,7 +498,8 @@ class TuiTest(unittest.TestCase):
             header, checkpoint = log.read_bytes().splitlines()
             self.assertEqual(header, original.rstrip(b"\n"))
             row = json.loads(checkpoint)
-            self.assertEqual((row["from"], row["model"], row["messages"]), (1, "mock-selected", []))
+            self.assertEqual((row["from"], row["model"]), (0, "mock-selected"))
+            self.assertEqual([message["role"] for message in row["messages"]], ["system"])
             with t.resume("--resume", log.stem) as resumed:
                 resumed.expect("chat_completions/mock-selected")
                 resumed.send("Explicit first prompt\r")

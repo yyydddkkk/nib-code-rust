@@ -225,6 +225,10 @@ impl SessionSocket {
         self.turn_state = None;
     }
 
+    pub(super) fn clear_previous_response(&mut self) {
+        self.previous = None;
+    }
+
     pub(super) async fn new(io: Upgraded, turn_state: Option<String>) -> Self {
         let io = Observed {
             io: TokioIo::new(io),

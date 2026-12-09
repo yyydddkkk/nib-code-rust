@@ -18,11 +18,38 @@ use std::{
     time::Instant,
 };
 
-const MAX_STEPS: usize = 16;
 const SYSTEM: &str = "You are nib, a focused coding assistant. Help the user understand and improve code. You can use run for pure JavaScript computations; it has no access to the host. Do not claim to have read, changed or tested workspace files. Answer directly when no Run is needed.";
 
 pub fn validate_tuning(spec: &str) -> Result<()> {
     context::Tuning::resolve(context::Family::Unknown, spec).map(|_| ())
+}
+
+fn initial_history(
+    settings: &Settings,
+) -> Result<(
+    Value,
+    Vec<Message>,
+    context::Tuning,
+    nib::extensions::Snapshot,
+)> {
+    let family = context::Family::for_model(&settings.model);
+    let tuning = context::Tuning::resolve(family, &settings.tune)?;
+    let (system, system_sha, extensions) = context::system(
+        &settings.home,
+        &settings.cwd,
+        settings.max_steps,
+        settings.run_output_bytes,
+        &tuning,
+        &settings.patches_off,
+    )?;
+    let messages = vec![Message::System { content: system }];
+    let mut header = json!({"cwd":settings.cwd,"provider":settings.provider,"model":settings.model,"family":family,"profile":family.profile(),"tuning":tuning,"system_sha":system_sha,"nib_version":env!("CARGO_PKG_VERSION"),"selected_effort":settings.selected_effort});
+    let disabled = context::disabled_patches(&settings.patches_off);
+    if !disabled.is_empty() {
+        header["patches_off"] = json!(disabled);
+    }
+    context::record_extensions(&mut header, &extensions)?;
+    Ok((header, messages, tuning, extensions))
 }
 
 pub struct Settings {
@@ -36,6 +63,7 @@ pub struct Settings {
     pub context_window: u64,
     pub max_steps: Option<usize>,
     pub tune: String,
+    pub patches_off: String,
     pub record_tools: bool,
     pub run_output_bytes: usize,
 }
@@ -44,8 +72,7 @@ pub struct Session<P> {
     provider: P,
     messages: Vec<Message>,
     log: Option<log::Log>,
-    max_steps: usize,
-    explicit_cap: bool,
+    max_steps: Option<usize>,
     record_tools: bool,
     run_output_bytes: usize,
     context_window: u64,
@@ -54,6 +81,7 @@ pub struct Session<P> {
     effort: String,
     tuning: context::Tuning,
     tune_spec: String,
+    patch_spec: String,
     extensions: nib::extensions::Snapshot,
     context_source: Option<(PathBuf, PathBuf)>,
 }
@@ -140,8 +168,7 @@ impl<P: Provider> Session<P> {
                 content: SYSTEM.into(),
             }],
             log: None,
-            max_steps: MAX_STEPS,
-            explicit_cap: false,
+            max_steps: None,
             record_tools: false,
             run_output_bytes: sandbox::OUTPUT_BYTES,
             context_window: 128000,
@@ -150,6 +177,7 @@ impl<P: Provider> Session<P> {
             effort: "default".into(),
             tuning: context::Tuning::resolve(context::Family::Unknown, "").unwrap(),
             tune_spec: String::new(),
+            patch_spec: String::new(),
             extensions: Default::default(),
             context_source: None,
         }
@@ -165,15 +193,7 @@ impl<P: Provider> Session<P> {
             let extensions = context::restore_extensions(&log.header)?;
             (log, messages, tuning, extensions)
         } else {
-            let family = context::Family::for_model(&settings.model);
-            let tuning = context::Tuning::resolve(family, &settings.tune)?;
-            let (system, system_sha, extensions) =
-                context::system(&settings.home, &settings.cwd, settings.max_steps)?;
-            let messages = vec![Message::System { content: system }];
-            let mut header = json!({"cwd":settings.cwd,"provider":settings.provider,"model":settings.model,
-                "family":family,"profile":family.profile(),"tuning":tuning,"system_sha":system_sha,
-                "nib_version":env!("CARGO_PKG_VERSION"),"selected_effort":settings.selected_effort});
-            context::record_extensions(&mut header, &extensions)?;
+            let (header, messages, tuning, extensions) = initial_history(&settings)?;
             let log = log::Log::create(&settings.home.join("sessions"), header, &messages)?;
             (log, messages, tuning, extensions)
         };
@@ -183,8 +203,7 @@ impl<P: Provider> Session<P> {
             provider,
             messages,
             log: Some(log),
-            max_steps: settings.max_steps.unwrap_or(MAX_STEPS),
-            explicit_cap: settings.max_steps.is_some(),
+            max_steps: settings.max_steps,
             record_tools: settings.record_tools,
             run_output_bytes: settings.run_output_bytes,
             context_window: settings.context_window,
@@ -193,6 +212,7 @@ impl<P: Provider> Session<P> {
             effort: settings.effort,
             tuning,
             tune_spec: settings.tune,
+            patch_spec: settings.patches_off,
             extensions,
             context_source: Some((settings.home, settings.cwd)),
         })
@@ -252,7 +272,12 @@ impl<P: Provider> Session<P> {
     /// cached continuations or the old profile to another service.
     /// Return whether the UI must clear its transcript.
     pub fn switch_model(&mut self, mut provider: P, settings: Settings) -> Result<bool> {
-        if settings.provider != self.provider_id() {
+        let initial = self
+            .log
+            .as_ref()
+            .is_some_and(|log| log.ordinal == 0 && log.header["forked_from"].is_null())
+            && matches!(self.messages.as_slice(), [Message::System { .. }]);
+        if !initial && settings.provider != self.provider_id() {
             let next = Self::open(provider, settings, None)?;
             *self = next;
             return Ok(true);
@@ -263,27 +288,41 @@ impl<P: Provider> Session<P> {
             .log
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Missing Session log"))?;
-        let tokens = context::estimate(&self.messages);
-        log.append(json!({
+        let tokens = if initial {
+            let (header, messages, tuning, extensions) = initial_history(&settings)?;
+            log.replace_initial(header, &messages)?;
+            self.messages = messages;
+            self.tuning = tuning;
+            self.extensions = extensions;
+            self.context_source = Some((settings.home.clone(), settings.cwd.clone()));
+            self.compact_backoff = 0;
+            log.context_tokens
+        } else {
+            let tokens = context::Estimator::new(&provider).estimate(&self.messages);
+            log.append(json!({
             "from": self.messages.len(), "messages": [],
             "model": settings.model, "context_tokens": tokens,
             "selected_effort": settings.selected_effort,
-        }))?;
-        if self.context_window != settings.context_window || log.header["model"] != settings.model {
-            self.compact_backoff = 0;
-        }
-        log.header["model"] = json!(settings.model);
-        log.header["selected_effort"] = json!(settings.selected_effort);
+            }))?;
+            if self.context_window != settings.context_window
+                || log.header["model"] != settings.model
+            {
+                self.compact_backoff = 0;
+            }
+            log.header["model"] = json!(settings.model);
+            log.header["selected_effort"] = json!(settings.selected_effort);
+            tokens
+        };
         provider.set_cache_key(log.cache_key());
         self.provider = provider;
         self.context_window = settings.context_window;
         self.context_tokens = tokens;
-        self.max_steps = settings.max_steps.unwrap_or(MAX_STEPS);
-        self.explicit_cap = settings.max_steps.is_some();
+        self.max_steps = settings.max_steps;
         self.record_tools = settings.record_tools;
         self.run_output_bytes = settings.run_output_bytes;
         self.effort = settings.effort;
         self.tune_spec = settings.tune;
+        self.patch_spec = settings.patches_off;
         Ok(false)
     }
 
@@ -300,8 +339,19 @@ impl<P: Provider> Session<P> {
                 header["family"] = json!(family);
                 header["profile"] = json!(family.profile());
                 header["tuning"] = serde_json::to_value(&tuning)?;
-                let (system, sha, extensions) =
-                    context::system(home, cwd, self.explicit_cap.then_some(self.max_steps))?;
+                let (system, sha, extensions) = context::system(
+                    home,
+                    cwd,
+                    self.max_steps,
+                    self.run_output_bytes,
+                    &tuning,
+                    &self.patch_spec,
+                )?;
+                let disabled = context::disabled_patches(&self.patch_spec);
+                header.as_object_mut().unwrap().remove("patches_off");
+                if !disabled.is_empty() {
+                    header["patches_off"] = json!(disabled);
+                }
                 header["cwd"] = json!(cwd);
                 header["system_sha"] = json!(sha);
                 context::record_extensions(&mut header, &extensions)?;
@@ -316,7 +366,7 @@ impl<P: Provider> Session<P> {
         }
         self.messages.truncate(1);
         self.compact_backoff = 0;
-        self.context_tokens = context::estimate(&self.messages);
+        self.context_tokens = context::Estimator::new(&self.provider).estimate(&self.messages);
         Ok(())
     }
 
@@ -376,15 +426,27 @@ impl<P: Provider> Session<P> {
         self.provider.begin_turn();
         let start = Instant::now();
         let mut committed = self.messages.len();
+        let prompt = self.extensions.expand(&prompt);
+        let system = self
+            .messages
+            .iter()
+            .find_map(|m| {
+                if let Message::System { content } = m {
+                    Some(content.as_str())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or("");
         self.messages.push(Message::User {
-            content: self.extensions.expand(&prompt),
+            content: context::turn_budget_text(system, self.max_steps, &prompt),
             images,
         });
         let result = self.steps(cancel, stats, &mut committed, &mut on_event);
         if result.is_err() {
             self.messages.truncate(committed);
             self.context_tokens = self.log.as_ref().map_or_else(
-                || context::estimate(&self.messages),
+                || context::Estimator::new(&self.provider).estimate(&self.messages),
                 |log| log.context_tokens,
             );
         }
@@ -424,11 +486,9 @@ impl<P: Provider> Session<P> {
             return Ok(());
         }
         let pending = &self.messages[*committed..];
-        let before = context::estimate(&self.messages[..*committed]);
         let size = self
             .context_tokens
-            .max(before)
-            .saturating_add(context::estimate(pending));
+            .saturating_add(context::Estimator::new(&self.provider).estimate(pending));
         if size < self.context_window - self.context_window / 4 || size < self.compact_backoff {
             return Ok(());
         }
@@ -463,7 +523,9 @@ impl<P: Provider> Session<P> {
     ) -> Result<Compaction> {
         ensure!(!cancel.load(Ordering::Acquire), "Canceled");
         let history = &self.messages[..*committed];
-        let before = context::estimate(history);
+        let estimator = context::Estimator::new(&self.provider);
+        let before = estimator.estimate(history);
+        let old_count = history.len();
         let pending = &self.messages[*committed..];
         let directory = self
             .log
@@ -475,6 +537,8 @@ impl<P: Provider> Session<P> {
             pending,
             self.context_window,
             directory.as_deref(),
+            estimator,
+            self.provider.advertised_tool_tokens(),
         ) {
             context::Plan::Ready(plan) => plan,
             context::Plan::TooFewSteps => {
@@ -491,9 +555,11 @@ impl<P: Provider> Session<P> {
             }
         };
         let request = context::summary_request(&history[..plan.cut], focus);
+        self.provider.clear_previous_response();
         let summary = self
             .provider
             .summarize(&request, plan.summary_tokens, cancel);
+        self.provider.clear_previous_response();
         ensure!(!cancel.load(Ordering::Acquire), "Canceled");
         let summary = summary?;
         add_usage(&mut stats.usage, &summary.usage);
@@ -510,7 +576,18 @@ impl<P: Provider> Session<P> {
             tool_calls.is_empty() && summary.finish_reason == "stop",
             "invalid compaction summary"
         );
-        let replacement = plan.replacement(history, &text, directory.as_deref())?;
+        let Some(replacement) = plan.replacement(
+            history,
+            &text,
+            directory.as_deref(),
+            context::Estimator::new(&self.provider),
+        )?
+        else {
+            on_event(SessionEvent::Notice(
+                "compaction skipped: the summary would exceed the context budget",
+            ));
+            return Ok(Compaction::Ineffective);
+        };
         if let Some(log) = &self.log {
             for i in replacement.evidence {
                 ensure!(!cancel.load(Ordering::Acquire), "Canceled");
@@ -521,7 +598,8 @@ impl<P: Provider> Session<P> {
             }
         }
         let replacement = replacement.messages;
-        let after = context::estimate(&replacement);
+        let after = context::Estimator::new(&self.provider).estimate(&replacement);
+        let new_count = replacement.len();
         ensure!(!cancel.load(Ordering::Acquire), "Canceled");
         if let Some(log) = &mut self.log {
             log.append(json!({"from":1, "messages":log::messages_to_log(&replacement[1..], log.header["model"].as_str().unwrap_or(""))?,
@@ -535,24 +613,47 @@ impl<P: Provider> Session<P> {
         self.context_tokens = after;
         self.compact_backoff = 0;
         on_event(SessionEvent::Notice(&format!(
-            "compacted context: ~{before} → ~{after} tokens"
+            "compacted context: {old_count} → {new_count} messages, ~{before} → ~{after} tokens"
         )));
         Ok(Compaction::Compacted)
     }
 
-    fn commit_interrupted(&mut self, committed: &mut usize, text: String) -> Result<()> {
+    fn commit_interrupted(
+        &mut self,
+        committed: &mut usize,
+        text: String,
+        mut reasoning: String,
+    ) -> Result<()> {
+        let marker = if crate::process_terminated() {
+            "[interrupted: process terminated]"
+        } else {
+            "[interrupted by user]"
+        };
+        if self.provider.keeps_partial_reasoning() && reasoning.is_empty() {
+            let prior=self.provider.context_identity().is_some_and(|(service,model,protocol)|matches!(context::Family::for_model(model),context::Family::Deepseek) || self.messages.iter().any(|message| matches!(message,Message::Assistant{reasoning_content:Some(_),continuation:Some(c),..} if c.compatible(service,model,protocol))));
+            if prior {
+                reasoning = marker.into();
+            }
+        }
+        let reasoning_content =
+            (self.provider.keeps_partial_reasoning() && !reasoning.is_empty()).then_some(reasoning);
+        let continuation = reasoning_content
+            .as_ref()
+            .and_then(|_| self.provider.partial_continuation());
         self.messages.push(Message::Assistant {
             content: Some(if text.is_empty() {
-                "[interrupted by user]".into()
+                marker.into()
             } else {
-                format!("{text}\n\n[interrupted by user]")
+                format!("{text}\n\n{marker}")
             }),
             tool_calls: vec![],
             phase: None,
-            reasoning_content: None,
-            continuation: None,
+            reasoning_content,
+            continuation,
         });
-        self.context_tokens = context::estimate(&self.messages);
+        self.context_tokens = self.context_tokens.saturating_add(
+            context::Estimator::new(&self.provider).estimate(&self.messages[*committed..]),
+        );
         self.publish(*committed, json!({"deliveries":[]}))?;
         *committed = self.messages.len();
         // The replay locator counts all appended assistant messages, including
@@ -571,7 +672,7 @@ impl<P: Provider> Session<P> {
         on_event: &mut impl FnMut(SessionEvent<'_>),
     ) -> Result<String> {
         let mut seen = HashSet::new();
-        for n in 1..=self.max_steps {
+        for n in 1..=self.max_steps.unwrap_or(usize::MAX) {
             ensure!(!cancel.load(Ordering::Acquire), "Canceled");
             self.compact(committed, stats, cancel, on_event)?;
             let start = Instant::now();
@@ -579,6 +680,8 @@ impl<P: Provider> Session<P> {
             let mut reports: Vec<AttemptReport> = Vec::new();
             let mut attempts = 0;
             let mut partial = String::new();
+            let keep_reasoning = self.provider.keeps_partial_reasoning();
+            let mut partial_reasoning = String::new();
             let reply = self.provider.complete(
                 &self.messages,
                 &mut |event| {
@@ -586,10 +689,17 @@ impl<P: Provider> Session<P> {
                         StreamEvent::AttemptStarted => {
                             attempts += 1;
                             partial.clear();
+                            partial_reasoning.clear();
                         }
-                        StreamEvent::Retry { .. } => partial.clear(),
+                        StreamEvent::Retry { .. } => {
+                            partial.clear();
+                            partial_reasoning.clear();
+                        }
                         StreamEvent::AttemptFinished(report) => reports.push(report.clone()),
                         StreamEvent::Text(text) => partial.push_str(text),
+                        StreamEvent::Reasoning(text) if keep_reasoning => {
+                            partial_reasoning.push_str(text)
+                        }
                         _ => {}
                     }
                     on_event(SessionEvent::Stream(event));
@@ -598,7 +708,7 @@ impl<P: Provider> Session<P> {
             );
             let model_ms = elapsed(start);
             if cancel.load(Ordering::Acquire) {
-                self.commit_interrupted(committed, partial)?;
+                self.commit_interrupted(committed, partial, partial_reasoning)?;
                 bail!("Canceled");
             }
             let reply = match reply {
@@ -647,6 +757,7 @@ impl<P: Provider> Session<P> {
             let mut tools = Vec::new();
             let mut run_ms = 0;
             let mut output_bytes = 0;
+            let mut output_tokens = 0u64;
             let mut recording_id = if self.record_tools && !tool_calls.is_empty() {
                 self.log.as_mut().and_then(log::Log::recording_id)
             } else {
@@ -692,20 +803,25 @@ impl<P: Provider> Session<P> {
                     }
                 }
                 let mut content = serde_json::to_string(&result)?;
-                let remaining = self.max_steps - n;
-                // Preserve the prototype's JSON result; explicit limits add the reference hint.
-                if self.explicit_cap && remaining <= 3 {
-                    content.push_str(&format!("\n[{remaining} Steps left in this Turn]"));
+                let remaining = self.max_steps.map(|limit| limit - n);
+                let countdown = remaining
+                    .filter(|left| *left <= 3)
+                    .map(|left| format!("\n[{left} Steps left in this Turn]"));
+                if let Some(marker) = &countdown {
+                    content.push_str(marker);
                 }
                 let bytes = content.len() as u64;
                 let ms = elapsed(run_start);
-                let display = result.display();
+                let mut display = result.display();
+                if let Some(marker) = &countdown {
+                    display.push_str(marker);
+                }
                 on_event(SessionEvent::RunEnd {
                     result: &result,
                     output: &display,
                 });
                 let mut record = json!({"tool_call_id":call.id,"ok":result.ok,"run_ms":ms,"tool_bytes":0,"output_bytes":bytes,"calls_omitted":0});
-                if self.explicit_cap {
+                if let Some(remaining) = remaining {
                     record["remaining_steps"] = json!(remaining);
                 }
                 if let Some(reference) = &result.full_output {
@@ -735,6 +851,7 @@ impl<P: Provider> Session<P> {
                 results.push(record);
                 run_ms += ms;
                 output_bytes += bytes;
+                output_tokens = output_tokens.saturating_add(bytes / 3 + 1);
                 tools.push(Message::Tool {
                     tool_call_id: call.id.clone(),
                     content,
@@ -746,12 +863,11 @@ impl<P: Provider> Session<P> {
             let tokens = reply
                 .usage
                 .prompt_tokens
-                .saturating_add(reply.usage.completion_tokens)
-                .saturating_add(output_bytes / 3);
+                .saturating_add(reply.usage.completion_tokens);
             self.context_tokens = if tokens == 0 {
-                context::estimate(&self.messages)
+                context::Estimator::new(&self.provider).estimate(&self.messages)
             } else {
-                tokens
+                tokens.saturating_add(output_tokens)
             };
             let mut record = json!({"usage":reply.usage,"turn_step":n,"effort":self.effort,
                 "ms":elapsed(start),"model_ms":model_ms,"run_ms":run_ms,"attempts":attempts.max(1),
@@ -774,7 +890,10 @@ impl<P: Provider> Session<P> {
                 return Ok(answer);
             }
         }
-        bail!("Turn stopped after {} steps (Step limit)", self.max_steps)
+        bail!(
+            "Turn stopped after {} steps (Step limit)",
+            self.max_steps.unwrap_or(usize::MAX)
+        )
     }
 }
 
@@ -930,6 +1049,7 @@ mod tests {
             context_window: 128000,
             max_steps: None,
             tune: String::new(),
+            patches_off: String::new(),
             record_tools: false,
             run_output_bytes: sandbox::OUTPUT_BYTES,
         };
@@ -969,6 +1089,57 @@ mod tests {
     }
 
     #[test]
+    fn model_switch_before_first_step_reinitializes_same_session_and_resume() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = |service: &str, model: &str| Settings {
+            home: temp.path().join("home"),
+            cwd: temp.path().into(),
+            model: model.into(),
+            provider: service.into(),
+            effort: "default".into(),
+            selected_effort: None,
+            context_window: 128000,
+            max_steps: None,
+            tune: String::new(),
+            patches_off: String::new(),
+            record_tools: false,
+            run_output_bytes: sandbox::OUTPUT_BYTES,
+        };
+        let mut session = Session::open(
+            Mock {
+                replies: Default::default(),
+            },
+            settings("one", "gpt-fixture"),
+            None,
+        )
+        .unwrap();
+        let id = session.id().to_owned();
+        let original = session.log.as_ref().unwrap().header.clone();
+        assert!(
+            !session
+                .switch_model(
+                    Mock {
+                        replies: Default::default()
+                    },
+                    settings("two", "deepseek-fixture")
+                )
+                .unwrap()
+        );
+        assert_eq!(session.id(), id);
+        assert_eq!(session.provider_id(), "two");
+        let header = session.log.as_ref().unwrap().header.clone();
+        assert_eq!(header["profile"], "deepseek");
+        assert_eq!(header["tuning"]["delivery"], "tool");
+        assert_ne!(header["system_sha"], original["system_sha"]);
+        drop(session);
+        let (log, history) = log::Log::resume(&temp.path().join("home/sessions"), &id).unwrap();
+        assert_eq!(log.header["provider"], "two");
+        assert_eq!(log.header["profile"], "deepseek");
+        assert!(matches!(history.as_slice(), [Message::System { .. }]));
+        assert_eq!(log.ordinal, 0);
+    }
+
+    #[test]
     fn recording_obeys_completed_step_boundary() {
         let temp = tempfile::tempdir().unwrap();
         let settings = || Settings {
@@ -981,6 +1152,7 @@ mod tests {
             context_window: 128000,
             max_steps: None,
             tune: String::new(),
+            patches_off: String::new(),
             record_tools: true,
             run_output_bytes: sandbox::OUTPUT_BYTES,
         };
@@ -1247,6 +1419,37 @@ mod tests {
     }
 
     #[test]
+    fn oversized_summary_skips_without_mutating_committed_history() {
+        let (_temp, mut session) = compaction_session();
+        session.provider.replies = [answer(&"oversize".repeat(10000))].into();
+        let before = session.messages.clone();
+        let path = session
+            .log
+            .as_ref()
+            .unwrap()
+            .directory
+            .join(format!("{}.jsonl", session.id()));
+        let bytes = std::fs::read(&path).unwrap();
+        let mut notices = Vec::new();
+        session
+            .compact_manual("", &AtomicBool::new(false), |event| {
+                if let SessionEvent::Notice(message) = event {
+                    notices.push(message.to_owned())
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            notices,
+            ["compaction skipped: the summary would exceed the context budget"]
+        );
+        assert_eq!(
+            serde_json::to_value(&session.messages).unwrap(),
+            serde_json::to_value(before).unwrap()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
     fn compaction_no_room_backs_off_but_short_history_does_not() {
         let mut session = Session::new(Mock { replies: [].into() });
         session.context_window = 100;
@@ -1262,6 +1465,7 @@ mod tests {
             .unwrap();
         assert_eq!(session.compact_backoff, 0);
         session.messages = compaction_history();
+        session.context_tokens = context::estimate(&session.messages);
         committed = session.messages.len();
         session
             .compact(
@@ -1279,9 +1483,11 @@ mod tests {
 
     #[test]
     fn step_limit() {
+        const MAX_STEPS: usize = 16;
         let mut session = Session::new(Mock {
             replies: (0..MAX_STEPS).map(|i| call(&format!("r{i}"))).collect(),
         });
+        session.max_steps = Some(MAX_STEPS);
         assert!(
             turn(&mut session, "loop", |_| {})
                 .unwrap_err()

@@ -16,6 +16,10 @@
     "config-auth": {
       "review": "Maintainer explicitly approved config-auth and delegated subsequent qualifying slice acceptances. All 19 current case groups mapped and original assertion categories reviewed; cumulative gate passed on corrected state, including pinned Chat thinking tri-state and effective effort mapping, typed TOML diagnostics with source lines, limits/model/atomic CRLF Fast edits, isolated credential order and keyless HTTPS, actual mock model-path Codex expiry/401 reread and refresh on SSE and WS, store mode and concurrent field preservation, browser/device local flows and cancellation. Native production HTTPS issuer is restricted and verified; no real credentials/endpoints were tested. Frozen resume tuning regression fixed; affected Session/TUI suites passed. Idle-partial prior WS fixture now deterministically queues its half-frame (reference used a 300ms Run); unchanged assertion passed 60/60 pressure repetitions. Explicit downstream UI/global selection, record/profile/Run and native platform evidence remains mapped. See migration/config-auth-handoff.md.",
       "accepted_at": "2026-12-09T06:51:19.127903+00:00"
+    },
+    "session-context": {
+      "review": "Maintainer delegated qualifying sequential acceptances. All 19 current Session/context case groups audited and mapped; complete cumulative gate passed: 60 Steps/59 Runs both protocols, explicit limit countdown and changed frozen budget, six-Step effective effort, profile/tuning/AGENTS/patch hash, pre-first model/service switch same Session and append-only effective header, compatible opaque estimates and actual usage trigger, whole group/pending/evidence/oversize/update compaction and silent summary replay, actual SIGINT/SIGTERM Chat reasoning retention and safe resume, actual offline prompt fixtures. Additional TUI/log/compat regression passed. Exact host tool guidance/output and record/background/extension/native measurement depend on named later slices. See migration/session-context-review.md.",
+      "accepted_at": "2026-12-09T07:14:58.682709+00:00"
     }
   }
 }

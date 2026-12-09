@@ -36,14 +36,14 @@ def event(kind, **kw):
     return dict(type=kind, **kw)
 
 
-def responses(tool, custom=False):
+def responses(tool, custom=False, call_id="call_1", code=CODE):
     reasoning = dict(type="reasoning", id="rs_1", summary=[], encrypted_content="opaque-response")
     message = dict(type="message", role="assistant", phase="commentary" if tool else "final_answer",
                    content=[dict(type="output_text", text="working" if tool else "mock answer")])
     items = [reasoning, message]
     if tool:
-        items.append(dict(type="custom_tool_call" if custom else "function_call", call_id="call_1", name="run",
-                          **({"input": CODE} if custom else {"arguments": ARGS})))
+        items.append(dict(type="custom_tool_call" if custom else "function_call", call_id=call_id, name="run",
+                          **({"input": code} if custom else {"arguments": json.dumps({"code":code})})))
     result = [event("response.created", response={"id": "r1", "status": "in_progress"})]
     for i, item in enumerate(items):
         result.append(event("response.output_item.added", output_index=i, item=item))
@@ -51,7 +51,7 @@ def responses(tool, custom=False):
             result.append(event("response.output_text.delta", output_index=i, delta=item["content"][0]["text"]))
         if i == 2:
             kind = "response.custom_tool_call_input.delta" if custom else "response.function_call_arguments.delta"
-            args = CODE if custom else ARGS
+            args = code if custom else json.dumps({"code":code})
             result.extend(event(kind, output_index=i, delta=part) for part in (args[:3], args[3:]))
         result.append(event("response.output_item.done", output_index=i, item=item))
     result.append(event("response.completed", response=dict(id="r1" if tool else "r2", status="completed",
@@ -114,6 +114,7 @@ class Mock(http.server.ThreadingHTTPServer):
         self.provider, self.mode, self.custom = provider, mode, custom
         self.posts, self.handshakes, self.frames, self.errors = [], [], [], []
         self.pongs = 0
+        self.step_codes = None
         self.stopping = threading.Event()
         self.stall_started = threading.Event()
         self.socket_closed = threading.Event()
@@ -159,7 +160,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_status(503)
             if mock.provider=="chat":
                 tool=not any(m["role"]=="tool" for m in body["messages"])
-                delta={"tool_calls":[{"index":0,"id":"call_1","function":{"name":"run","arguments":ARGS}}]} if tool else {"content":"mock answer"}
+                call_id,code="call_1",CODE
+                if mock.step_codes is not None:
+                    n=len(mock.posts)-1;tool=n<len(mock.step_codes);call_id=f"call_{n}";code=mock.step_codes[n] if tool else CODE
+                delta={"tool_calls":[{"index":0,"id":call_id,"function":{"name":"run","arguments":json.dumps({"code":code})}}]} if tool else {"content":"mock answer"}
                 payload=("data: "+json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if tool else "stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_cache_hit_tokens":8}})+"\n\ndata: [DONE]\n\n").encode()
                 self.send_response(200)
                 self.send_header("Content-Type","text/event-stream")
@@ -172,7 +176,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 events = messages(tool)
             else:
                 tool = not any(m.get("type", "").endswith("_call_output") for m in body["input"])
-                events = responses(tool, mock.custom)
+                if mock.step_codes is not None:
+                    n=len(mock.posts)-1;tool=n<len(mock.step_codes)
+                    events=responses(tool,mock.custom,f"call_{n}",mock.step_codes[n] if tool else CODE)
+                else:events = responses(tool, mock.custom)
             if mock.mode in ("byte-stall", "content-stall"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")

@@ -21,15 +21,15 @@ PENDING = "pending " + "z" * 500
 BUDGET = 3 * (8 + 5 // 3 + 8 + 1400 // 3) // 8
 
 
-def stream(protocol, text, complete=True):
+def stream(protocol, text, complete=True, prompt_tokens=9):
     if protocol == "chat":
         events = [{"choices": [{"delta": {"content": text}}]}]
         if complete:
             events += [{"choices": [{"delta": {}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 9, "completion_tokens": 3}}, "[DONE]"]
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 3}}, "[DONE]"]
     elif protocol == "anthropic":
         events = [
-            {"type": "message_start", "message": {"usage": {"input_tokens": 9}}},
+            {"type": "message_start", "message": {"usage": {"input_tokens": prompt_tokens}}},
             {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
             {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
         ]
@@ -50,7 +50,7 @@ def stream(protocol, text, complete=True):
             events += [
                 {"type": "response.output_item.done", "output_index": 0, "item": item},
                 {"type": "response.completed", "response": {"status": "completed", "id": "synthetic-response",
-                                                           "usage": {"input_tokens": 9, "output_tokens": 3}}},
+                                                           "usage": {"input_tokens": prompt_tokens, "output_tokens": 3}}},
             ]
     return "".join("data: " + (e if isinstance(e, str) else json.dumps(e)) + "\n\n" for e in events).encode()
 
@@ -60,7 +60,8 @@ def fixture(provider, model, protocol, failure="partial", reasoning_summary="off
     requests = []
     received_at = []
     stop = threading.Event()
-    replies = [stream(protocol, "x" * 1400)] * 3
+    # Meaningful reported context growth, as in the reference provider mock.
+    replies = [stream(protocol, "x" * 1400,prompt_tokens=n) for n in (400,900,1400)]
     if failure in ("partial", "idle"):
         replies += [stream(protocol, FAILED, complete=False), stream(protocol, SUMMARY)]
     elif failure == "terminal":
@@ -178,7 +179,9 @@ class ProviderSummary(unittest.TestCase):
             self.assertNotIn("max_output_tokens", summary)
             self.assertNotIn("max_tokens", summary)
             self.assertEqual(summary["input"][-1]["role"], "user")
-            self.assertTrue(summary["input"][-1]["content"].endswith(f"\nKeep the summary within {BUDGET} tokens."))
+            opaque=[{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"x"*1400}]}]
+            budget=3*(8+5//3+8+len(json.dumps(opaque,separators=(",",":"),ensure_ascii=False).encode())//3)//8
+            self.assertTrue(summary["input"][-1]["content"].endswith(f"\nKeep the summary within {budget} tokens."))
             self.assertNotIn("Keep the summary within", json.dumps(summary["input"][:-1]))
             self.assertEqual(continued["input"][-1]["content"], PENDING)
             expected = {} if provider == "xai" else {"effort": "low" if model == "gpt-6.2-sol" else "none"}
@@ -271,6 +274,23 @@ class ProviderSummary(unittest.TestCase):
             self.assertEqual(sum(m.get("content") == "x" * 1400 for r in records for m in r["messages"]), 3)
             self.assertEqual(requests[4][1]["messages"][-1]["content"], PENDING)
             self.assertEqual(events[-1]["end"]["text"], FINAL)
+
+    def test_second_compaction_updates_existing_summary(self):
+        with fixture("chat_completions","mock","chat") as (home,cwd,env,requests,replies,_):
+            events,records=self.seed_and_compact(home,cwd,env)
+            self.assertIn("Earlier session summary:\\n"+SUMMARY,json.dumps(records))
+            replies.extend(stream("chat","new"*450,prompt_tokens=n) for n in (400,900,1400))
+            replies.extend([stream("chat","updated handoff"),stream("chat",FINAL)])
+            for _ in range(3):self.ask(cwd,env,"-c","newer history")
+            events=self.ask(cwd,env,"-c",PENDING)
+            self.assertFalse(replies)
+            summary,continued=[body for _,body in requests[-2:]]
+            self.assertNotIn("tools",summary)
+            self.assertIn("Earlier session summary:\\n"+SUMMARY,json.dumps(summary))
+            self.assertIn("If an Earlier session summary is present, update it",json.dumps(summary))
+            self.assertIn("Earlier session summary:\\nupdated handoff",json.dumps(continued))
+            self.assertNotIn("Earlier session summary:\\n"+SUMMARY,json.dumps(continued))
+            self.assertEqual(events[-1]["end"]["text"],FINAL)
 
 
 if __name__ == "__main__":
