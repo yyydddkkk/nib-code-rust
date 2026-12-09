@@ -31,7 +31,7 @@ class SessionContextTest(unittest.TestCase):
 
     def log(self, events):
         path = Path(self.env["NIB_HOME"]) / "sessions" / (events[0]["start"]["session_id"]+".jsonl")
-        return [json.loads(line) for line in path.read_text().splitlines()]
+        return [row for line in path.read_text().splitlines() if "source" not in (row := json.loads(line))]
 
     def test_instructions_profiles_and_frozen_resume(self):
         home = Path(self.env["NIB_HOME"])
@@ -142,7 +142,7 @@ class SessionContextTest(unittest.TestCase):
         for step, left in zip(steps, (1, 0)):
             self.assertEqual(step["run_results"][0]["remaining_steps"], left)
             self.assertTrue(step["messages"][-1]["content"].endswith(f"[{left} Steps left in this Turn]"))
-        self.assertEqual(self.requests[1][2]["messages"][-1], steps[0]["messages"][-1])
+        self.assertEqual(self.requests[1][2]["messages"][-1], test_loop.chat_wire(steps[0]["messages"])[-1])
 
     def test_compaction_preserves_pending_user_and_replays_replacement(self):
         self.env["NIB_CONTEXT_WINDOW"] = "2000"
@@ -220,19 +220,31 @@ class SessionLimits(unittest.TestCase):
 
     def test_countdown_is_outside_pure_run_payload_budget(self):
         for provider in ("chat","codex"):
-            with self.subTest(provider=provider):
-                mock,cwd,env=self.fixture(provider,["console.log('x'.repeat(50000))"]*5)
-                env.update(NIB_MAX_STEPS="5",NIB_RUN_OUTPUT_BYTES="16384")
-                events=self.ask(mock,cwd,env,"large output",ok=False)
-                self.assertEqual(events[-1]["error"]["steps"],5)
-                sid=events[0]["start"]["session_id"]
-                rows=[json.loads(line) for line in (Path(env["NIB_HOME"])/"sessions"/(sid+".jsonl")).read_text().splitlines()]
-                outputs=[m["content"] for row in rows for m in row.get("messages",[]) if m["role"]=="tool"]
-                self.assertEqual(len(outputs),5)
-                for output,left in zip(outputs[1:],(3,2,1,0)):
-                    self.assertEqual(output.removesuffix(f"\n[{left} Steps left in this Turn]"),outputs[0])
-                self.assertIn("omitted",outputs[0])
-                self.assertIn("share 16 KiB per Run",rows[0]["messages"][0]["content"])
+            for budget in (16384,32768):
+                with self.subTest(provider=provider,budget=budget):
+                    mock,cwd,env=self.fixture(provider,["console.log('x'.repeat(50000))"]*5)
+                    env.update(NIB_MAX_STEPS="5",NIB_RUN_OUTPUT_BYTES=str(budget),NIB_RECORD="on")
+                    events=self.ask(mock,cwd,env,"large output",ok=False)
+                    self.assertEqual(events[-1]["error"]["steps"],5)
+                    sid=events[0]["start"]["session_id"]
+                    rows=[json.loads(line) for line in (Path(env["NIB_HOME"])/"sessions"/(sid+".jsonl")).read_text().splitlines()]
+                    outputs=[m["content"] for row in rows for m in row.get("messages",[]) if m["role"]=="tool"]
+                    self.assertEqual(len(outputs),5)
+                    for output,left in zip(outputs[1:],(3,2,1,0)):
+                        self.assertEqual(output.removesuffix(f"\n[{left} Steps left in this Turn]"),outputs[0])
+                        self.assertGreater(len(output.encode()),budget)
+                    self.assertIn("bytes omitted",outputs[0])
+                    self.assertGreater(len(outputs[0].encode()),budget-1024)
+                    self.assertLessEqual(len(outputs[0].encode()),budget)
+                    self.assertEqual(outputs,[e["run_end"]["output"] for e in events if "run_end" in e])
+                    for (_,_,body),prior in zip(mock.posts[1:],outputs):
+                        messages=body.get("messages",body.get("input",[]))
+                        results=[m.get("output",m.get("content")) for m in messages if m.get("role")=="tool" or m.get("type")=="function_call_output"]
+                        self.assertEqual(results[-1],prior)
+                    self.assertIn(f"share {budget//1024} KiB per Run",rows[0]["messages"][0]["content"])
+                    replay=subprocess.run([str(protocols.BIN),"replay",sid,"--all","--json"],cwd=cwd,env=env,capture_output=True,text=True,timeout=20)
+                    self.assertEqual(replay.returncode,0,replay.stderr)
+                    self.assertEqual(json.loads(replay.stdout)["matched"],5)
 
     def test_effort_constant_across_six_steps(self):
         for provider in ("chat","codex"):

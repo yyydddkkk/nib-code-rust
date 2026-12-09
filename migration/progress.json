@@ -24,6 +24,10 @@
     "session-log": {
       "review": "Maintainer delegated qualifying sequential acceptances. All 22 Session-log case groups audited, cumulative check passed including 125 log/compat/metrics/stats cases and actual Chat/Codex persisted deadlines, canonical Zig reasoning single payload and custom header identity, native older Rust/legacy custom and historical effort resume, full from0 snapshot/ordinal/lock/repair, actual WS incremental/input bytes/full reason and fallback separately persisted/sticky, real stats DB consumption. Exact pinned 73+11 statistics tests and scripts remain byte-identical. Full host source/Runs, background lifecycle, recorder/image and build/native artifacts remain mapped to their later owners. See migration/session-log-review.md.",
       "accepted_at": "2026-12-09T07:41:00.073315+00:00"
+    },
+    "sandbox-run": {
+      "review": "Maintainer delegated conditional acceptance. Audited 17 due assertion groups; actual fresh QuickJS lifecycle, 8-slot owned mock worker scheduler, timers, admission/cancellation, source/rerun, canonical byte-bounded Run text, real call summaries and Recorder, native benchmark smoke artifacts. Cumulative gates and isolated replay verification; downstream host boundaries explicitly mapped in sandbox-run-review.md.",
+      "accepted_at": "2026-12-09T08:12:01.512577+00:00"
     }
   }
 }

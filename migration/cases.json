@@ -520,7 +520,17 @@
       "reference": "tests/test_effort.py",
       "owner": "provider-streaming",
       "due": "sandbox-run",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_legacy_run_comment_and_model_preview"
+        },
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_legacy_run_and_rerun_on_both_codex_tool_forms"
+        }
+      ],
+      "note": "Chat and Codex custom/function legacy arguments/comments are inert; five actual Runs, six unchanged effort Steps."
     },
     {
       "id": "effort.legacy-resume",
@@ -1918,8 +1928,13 @@
       "reference": "tests/test_codex.py",
       "owner": "provider-protocols",
       "due": "sandbox-run",
-      "tests": [],
-      "note": "Advertised rerun capability, legacy Run outcomes, typed Run lifecycle."
+      "tests": [
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_legacy_run_and_rerun_on_both_codex_tool_forms"
+        }
+      ],
+      "note": "Both Codex tool forms advertise rerun as a normal function, edit failed source, preserve effort, and return actual output."
     },
     {
       "id": "codex.host-isolation",
@@ -2362,8 +2377,17 @@
       "reference": "src/session/prompt.zig",
       "owner": "session-context",
       "due": "sandbox-run",
-      "tests": [],
-      "note": "The original tool API descriptions, no-shell-search/known-next host patches, concurrency and rerun schemas only when capabilities actually exist."
+      "tests": [
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_legacy_run_and_rerun_on_both_codex_tool_forms"
+        },
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_fresh_runtime_and_no_host_capabilities"
+        }
+      ],
+      "note": "The available pure Run and rerun schemas and prompt reflect only real capabilities. Host-specific descriptions and patches split into files/platform/background cases below."
     },
     {
       "id": "session.prompt-background-delivery",
@@ -2440,8 +2464,25 @@
       "reference": "tests/test_limits.py",
       "owner": "session-context",
       "due": "sandbox-run",
-      "tests": [],
-      "note": "Exact 16/32 KiB Run text, omission/recording replay, RunEnd/model payload equality and countdown outside cap."
+      "tests": [
+        {
+          "path": "tests/parity/test_session_context.py",
+          "symbol": "test_countdown_is_outside_pure_run_payload_budget"
+        },
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_legacy_run_comment_and_model_preview"
+        },
+        {
+          "path": "src/sandbox/output_tests.rs",
+          "symbol": "configured_display_budget_leaves_js_data_and_record_intact"
+        },
+        {
+          "path": "src/sandbox/output_tests.rs",
+          "symbol": "exact_byte_boundaries_for_console_result_and_error"
+        }
+      ],
+      "note": "Actual Chat/Codex 16/32 KiB pure Run text (near cap), countdown outside cap, identical model/event/log, replay matches; host full-value fixture owned by files."
     },
     {
       "id": "session.limits-child-inheritance",
@@ -2681,8 +2722,29 @@
       "reference": "tests/test_session.py",
       "owner": "session-context",
       "due": "sandbox-run",
-      "tests": [],
-      "note": "Actual Run summary, drain, multi-Run accounting, JS full results vs user preview, legacy execution semantics."
+      "tests": [
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "mock_tools_route_and_count_full_data"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "call_summary_uses_dispatched_calls_not_source_text_or_settlement_order"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "mock_scheduler_records_only_bounded_delivery_metadata"
+        },
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_legacy_run_comment_and_model_preview"
+        },
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_failed_source_rerun_resume_and_validation"
+        }
+      ],
+      "note": "Actual fresh runtime, worker-delivered full values, bounded display, call summary and bytes. Real file/process operation observation remains in its owning slice."
     },
     {
       "id": "session.file-edit-diff-and-byte-collection",
@@ -2896,8 +2958,25 @@
       "reference": "src/session/log.zig",
       "owner": "session-log",
       "due": "sandbox-run",
-      "tests": [],
-      "note": "Actual Run source rows, failed source matching, rerun canonical fields and host Run summary/ok, not fabricated on pure output."
+      "tests": [
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_failed_source_rerun_resume_and_validation"
+        },
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_cwd_is_validated_before_run_and_rerun_preserves_resolved_directory"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "call_summary_uses_dispatched_calls_not_source_text_or_settlement_order"
+        },
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_uncommitted_source_and_overlapping_edits_are_not_executed"
+        }
+      ],
+      "note": "Canonical start/end source rows, committed-success/script-failed matching, local edits, exact executed source and run_ok only in log, real mock summaries."
     },
     {
       "id": "log.recorded-images-and-call-sidecar",
@@ -2920,8 +2999,25 @@
       "reference": "scripts/bench-record.zig",
       "owner": "session-log",
       "due": "sandbox-run",
-      "tests": [],
-      "note": "Recorder capture benchmark requires canonical Run host Recorder and actual capture bytes/allocation/resize/hash; native Rust equivalent then measured."
+      "tests": [
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_native_recorder_benchmark_measures_real_capture"
+        },
+        {
+          "path": "src/sandbox/record.rs",
+          "symbol": "captures_settlement_order_full_hash_and_aliases"
+        },
+        {
+          "path": "src/sandbox/record.rs",
+          "symbol": "disabled_and_failed_capture_never_publish_partial_rows"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "scheduler_records_actual_owned_results_in_delivery_order"
+        }
+      ],
+      "note": "Native example measures actual allocator operations, bytes and hashes for all sixteen configurations using the same canonical capture code as the mock scheduler. Smoke gate; matched Release measurements remain final-parity."
     },
     {
       "id": "log.recorder-host-workload-benchmark",
@@ -2930,6 +3026,408 @@
       "due": "final-parity",
       "tests": [],
       "note": "Exact read workloads, record on/off and canonical calls sidecar equality once files/Recorder/replay are implemented."
+    },
+    {
+      "id": "sandbox.pure-eval-limits-errors",
+      "reference": "src/sandbox.zig",
+      "owner": "sandbox-run",
+      "due": "sandbox-run",
+      "tests": [
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "fresh_runtime_and_logs"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "no_host_capabilities"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "promises_and_errors"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "limits_and_conversion_interrupt"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "cancellation_and_recovery"
+        }
+      ],
+      "note": "Fresh QuickJS, JSON values, await, conversion, timeout/cancellation, production limits and no benchmark bridge."
+    },
+    {
+      "id": "sandbox.diagnostics-redaction",
+      "reference": "src/sandbox.zig",
+      "owner": "sandbox-run",
+      "due": "sandbox-run",
+      "tests": [
+        {
+          "path": "src/sandbox/diagnostics.rs",
+          "symbol": "clips_utf8_and_places_a_parser_caret"
+        },
+        {
+          "path": "src/sandbox/diagnostics.rs",
+          "symbol": "preserves_location_and_masks_before_clipping"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "runtime_errors_retain_stack_and_source_excerpt"
+        },
+        {
+          "path": "src/sandbox/redaction.rs",
+          "symbol": "families_and_exact_boundaries"
+        },
+        {
+          "path": "src/sandbox/redaction.rs",
+          "symbol": "rendered_escapes_are_boundaries_but_plain_escapes_are_not"
+        },
+        {
+          "path": "src/sandbox/output_tests.rs",
+          "symbol": "masks_before_capture_and_budget_without_changing_raw_record"
+        }
+      ],
+      "note": "Bounded UTF-8 parser excerpts, actual stack, masking before clipping, no source excerpt for invalid locations; Rust native old pure policy kept."
+    },
+    {
+      "id": "sandbox.capture-boundaries",
+      "reference": "src/sandbox/console.zig",
+      "owner": "sandbox-run",
+      "due": "sandbox-run",
+      "tests": [
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "bounded_output_and_full_record"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "capture_cap_and_line_ranges"
+        },
+        {
+          "path": "src/sandbox/output_tests.rs",
+          "symbol": "labeled_console_entries_keep_true_tail_and_exact_omissions"
+        },
+        {
+          "path": "src/sandbox/output_tests.rs",
+          "symbol": "many_calls_keep_numbering_and_completion_at_minimum_configured_budget"
+        },
+        {
+          "path": "src/sandbox/output_tests.rs",
+          "symbol": "utf8_full_capture_stops_at_prefix_without_resuming_and_keeps_tail"
+        }
+      ],
+      "note": "Actual separate capture and preview, head/tail bytes, omission markers, entry numbering, full capture prefix."
+    },
+    {
+      "id": "sandbox.scheduler-settlement",
+      "reference": "src/sandbox.zig",
+      "owner": "sandbox-run",
+      "due": "sandbox-run",
+      "tests": [
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "capability_ownership_is_released_at_every_exit"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "mock_tools_route_and_count_full_data"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "mock_scheduler_bounds_concurrency_and_preserves_settlement_order"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "mock_scheduler_cancel_joins_all_workers_and_drops_queued_results"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "stopped_facts_preserve_creation_indices_and_bound_queued_call_lists"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "rejected_admission_counts_only_returned_error_bytes_and_never_dispatches"
+        }
+      ],
+      "note": "Owned mock workers, dispatch and settlement indices, bounded concurrency, denied admission, stop facts, full results versus display. Platform worker integration later."
+    },
+    {
+      "id": "sandbox.timer-budget-and-order",
+      "reference": "src/sandbox/timer_test.zig",
+      "owner": "sandbox-run",
+      "due": "sandbox-run",
+      "tests": [
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "timers_validate_and_exclude_waits_from_js_budget"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "timers_do_not_take_worker_slots_and_rejected_scripts_discard_them"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "zero_sleep_does_not_starve_ready_workers_and_overdue_sleeps_use_deadline_order"
+        }
+      ],
+      "note": "Isolated sleep capability: validate milliseconds, accumulated JS budget, cancellation, independent slots, fairness and deadline order."
+    },
+    {
+      "id": "sandbox.call-timing-summary",
+      "reference": "src/sandbox/timing.zig",
+      "owner": "sandbox-run",
+      "due": "sandbox-run",
+      "tests": [
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "mock_scheduler_records_only_bounded_delivery_metadata"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "call_summary_uses_dispatched_calls_not_source_text_or_settlement_order"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "rejected_admission_counts_only_returned_error_bytes_and_never_dispatches"
+        }
+      ],
+      "note": "Actual creation-ordered bounded observations, settlement indices, failures and tool byte accounting; wait/delegation observations belong to actual tools in background."
+    },
+    {
+      "id": "sandbox.recorder-capture",
+      "reference": "src/sandbox/record.zig",
+      "owner": "sandbox-run",
+      "due": "sandbox-run",
+      "tests": [
+        {
+          "path": "src/sandbox/record.rs",
+          "symbol": "captures_settlement_order_full_hash_and_aliases"
+        },
+        {
+          "path": "src/sandbox/record.rs",
+          "symbol": "disabled_and_failed_capture_never_publish_partial_rows"
+        },
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "scheduler_records_actual_owned_results_in_delivery_order"
+        },
+        {
+          "path": "src/sandbox/record.rs",
+          "symbol": "bounded_recording_failure_does_not_change_delivered_js_value"
+        }
+      ],
+      "note": "Canonical JSONL capture from actual owned mock deliveries, full hashes, UTF-8 truncation, aliases, incomplete footer, disabled and malformed capture. Durable host append/recovery belongs replay-images."
+    },
+    {
+      "id": "sandbox.recorder-durable-host-recovery",
+      "reference": "src/sandbox/record.zig",
+      "owner": "sandbox-run",
+      "due": "replay-images",
+      "tests": [],
+      "note": "Durable host recording after actual file/process/extension capabilities: restore only committed hashes, incomplete tails, failure rollback, virtual replay against real recorded data."
+    },
+    {
+      "id": "sandbox.recorder-concurrent-host-flush",
+      "reference": "src/sandbox/record.zig",
+      "owner": "sandbox-run",
+      "due": "background",
+      "tests": [],
+      "note": "Actual simultaneous background Run recording flush, recorder ownership and committed order; cannot be evidenced by sequential pure footer."
+    },
+    {
+      "id": "sandbox.virtual-replay-contract",
+      "reference": "src/sandbox/replay.zig",
+      "owner": "sandbox-run",
+      "due": "replay-images",
+      "tests": [],
+      "note": "Recorded race, creation disagreement, changed script lookup, virtual Date/random, admission rejects and timeout/incomplete replay."
+    },
+    {
+      "id": "sandbox.scheduler-trace-artifact",
+      "reference": "scripts/bench_scheduler.zig",
+      "owner": "sandbox-run",
+      "due": "sandbox-run",
+      "tests": [
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_native_scheduler_benchmark_emits_validated_trace"
+        }
+      ],
+      "note": "Actual native trace producer using four workloads x recorded/unrecorded x traced/untraced, stage assertions and aggregator; full calibration/Release comparisons final-parity."
+    },
+    {
+      "id": "sandbox.scheduler-statistics",
+      "reference": "tests/test_bench_scheduler.py",
+      "owner": "sandbox-run",
+      "due": "sandbox-run",
+      "tests": [
+        {
+          "path": "tests/test_bench_scheduler.py",
+          "symbol": "BenchmarkStatistics"
+        },
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_native_scheduler_benchmark_emits_validated_trace"
+        }
+      ],
+      "note": "Unchanged pinned statistic tests plus validated actual trace."
+    },
+    {
+      "id": "sandbox.run-cwd-validation",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "sandbox-run",
+      "tests": [
+        {
+          "path": "tests/parity/test_sandbox_run.py",
+          "symbol": "test_cwd_is_validated_before_run_and_rerun_preserves_resolved_directory"
+        }
+      ],
+      "note": "Invalid cwd fails before Run start/source; pure cwd metadata and resolved-directory reuse, no host file/process access."
+    },
+    {
+      "id": "sandbox.test_project_writes_work_and_outside_writes_are_denied",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+    },
+    {
+      "id": "sandbox.test_bash_cwd_is_per_call_and_does_not_add_a_writable_root",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+    },
+    {
+      "id": "sandbox.test_run_cwd_aligns_file_search_and_bash_in_a_sibling_worktree",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+    },
+    {
+      "id": "sandbox.test_run_cwd_never_adds_writable_roots",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+    },
+    {
+      "id": "sandbox.test_temp_dirs_and_devices_stay_writable",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+    },
+    {
+      "id": "sandbox.test_default_allows_external_writes_without_notice",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+    },
+    {
+      "id": "sandbox.test_executable_directories_are_not_caches",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+    },
+    {
+      "id": "sandbox.test_caches_stay_writable",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+    },
+    {
+      "id": "sandbox.test_symlink_out_of_project_is_denied_for_bash_and_file_tools",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+    },
+    {
+      "id": "sandbox.test_off_by_environment_and_config",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+    },
+    {
+      "id": "sandbox.test_configured_writable_roots",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Original isolated native workspace/process permission and cwd assertions; require actual platform/process capability, not simulated by pure Run."
+    },
+    {
+      "id": "sandbox.test_edit_and_write_outside_project_return_errors",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "files",
+      "tests": [],
+      "note": "Original file tool scope/errors and denied outside writes."
+    },
+    {
+      "id": "sandbox.test_background_bash_is_sandboxed",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "background",
+      "tests": [],
+      "note": "Actual background ownership/inherited isolation, with isolated fixtures."
+    },
+    {
+      "id": "sandbox.test_subagent_inherits_the_sandbox",
+      "reference": "tests/test_sandbox.py",
+      "owner": "sandbox-run",
+      "due": "background",
+      "tests": [],
+      "note": "Actual background ownership/inherited isolation, with isolated fixtures."
+    },
+    {
+      "id": "sandbox.run-image-handoff",
+      "reference": "src/session/run.zig",
+      "owner": "sandbox-run",
+      "due": "replay-images",
+      "tests": [],
+      "note": "Actual image attachment allocation/transfer ownership at Run handoff."
+    },
+    {
+      "id": "sandbox.auto-background-threshold",
+      "reference": "src/session/run.zig",
+      "owner": "sandbox-run",
+      "due": "background",
+      "tests": [],
+      "note": "Actual pending-tool threshold and job transition, requires background runtime."
+    },
+    {
+      "id": "session.prompt-file-tools-guidance",
+      "reference": "src/session/prompt.zig",
+      "owner": "session-context",
+      "due": "files",
+      "tests": [],
+      "note": "Advertise real file/search API descriptions and read/write guidance, full values remain in JS."
+    },
+    {
+      "id": "session.prompt-process-tools-guidance",
+      "reference": "src/session/prompt.zig",
+      "owner": "session-context",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Real process capability descriptions, no-shell-search patch and scope boundary only once implemented."
     }
   ]
 }

@@ -37,13 +37,17 @@ def event(kind, **kw):
 
 
 def responses(tool, custom=False, call_id="call_1", code=CODE):
+    name = "rerun" if isinstance(code, dict) and "base" in code else "run"
+    if isinstance(code, dict):
+        custom = False
+    arguments = code if custom else json.dumps(code if isinstance(code, dict) else {"code":code})
     reasoning = dict(type="reasoning", id="rs_1", summary=[], encrypted_content="opaque-response")
     message = dict(type="message", role="assistant", phase="commentary" if tool else "final_answer",
                    content=[dict(type="output_text", text="working" if tool else "mock answer")])
     items = [reasoning, message]
     if tool:
-        items.append(dict(type="custom_tool_call" if custom else "function_call", call_id=call_id, name="run",
-                          **({"input": code} if custom else {"arguments": json.dumps({"code":code})})))
+        items.append(dict(type="custom_tool_call" if custom else "function_call", call_id=call_id, name=name,
+                          **({"input": arguments} if custom else {"arguments": arguments})))
     result = [event("response.created", response={"id": "r1", "status": "in_progress"})]
     for i, item in enumerate(items):
         result.append(event("response.output_item.added", output_index=i, item=item))
@@ -51,7 +55,7 @@ def responses(tool, custom=False, call_id="call_1", code=CODE):
             result.append(event("response.output_text.delta", output_index=i, delta=item["content"][0]["text"]))
         if i == 2:
             kind = "response.custom_tool_call_input.delta" if custom else "response.function_call_arguments.delta"
-            args = code if custom else json.dumps({"code":code})
+            args = arguments
             result.extend(event(kind, output_index=i, delta=part) for part in (args[:3], args[3:]))
         result.append(event("response.output_item.done", output_index=i, item=item))
     result.append(event("response.completed", response=dict(id="r1" if tool else "r2", status="completed",

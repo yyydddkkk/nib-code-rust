@@ -264,7 +264,7 @@ class SessionExtensions(unittest.TestCase):
         session = events[0]["start"]["session_id"]
         records = [json.loads(line) for line in self.path(session).read_text().splitlines()]
         request = self.requests[-1][2]
-        self.assertEqual([t["function"]["name"] for t in request["tools"]], ["run"])
+        self.assertEqual([t["function"]["name"] for t in request["tools"]], ["run", "rerun"])
         return request["messages"], records, session
 
     def path(self, session):

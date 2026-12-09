@@ -39,7 +39,9 @@ class SessionLogTest(unittest.TestCase):
         result = []
         for line in path.read_text().splitlines():
             try:
-                result.append(json.loads(line))
+                row = json.loads(line)
+                if "source" not in row:
+                    result.append(row)
             except ValueError:
                 pass
         return result
@@ -59,12 +61,11 @@ class SessionLogTest(unittest.TestCase):
         self.assertEqual(events[-1]["error"]["steps"], 1)
         self.assertEqual(step["run_results"][0]["tool_call_id"], "run-1")
         self.assertEqual(step["output_bytes"], len(step["messages"][-1]["content"].encode()))
-        # The runtime presents a bounded human-readable preview, while the
-        # model history and durable record retain the exact structured result.
-        recorded = json.loads(step["messages"][-1]["content"])
-        self.assertTrue(recorded["ok"])
-        self.assertEqual(recorded["value"], "42")
-        self.assertEqual(next(e["run_end"]["output"] for e in events if "run_end" in e), "result: 42")
+        # The same bounded text reaches the model, record, and RunEnd.
+        recorded = step["messages"][-1]["content"]
+        self.assertTrue(step["run_results"][0]["ok"])
+        self.assertEqual(recorded, "result: 42")
+        self.assertEqual(next(e["run_end"]["output"] for e in events if "run_end" in e), recorded)
         self.assertEqual(events[-1]["error"]["timing"]["output_bytes"], step["output_bytes"])
         self.assertEqual(events[-1]["error"]["usage"]["prompt_tokens"], 100)
         safe = path.read_bytes()

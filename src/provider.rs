@@ -500,12 +500,17 @@ impl ChatCompletions {
             "description": "Evaluate JavaScript in a fresh isolated runtime. Only pure computation and console.log are available; no host files, shell, or network. Return the last expression or log results.",
             "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"], "additionalProperties": false}
         });
+        let rerun = json!({
+            "name":"rerun",
+            "description":"Execute a previously completed Run in this Session from the beginning, with optional ordered exact source edits. Prior effects may repeat. Each old_text must match exactly once.",
+            "parameters":{"type":"object","properties":{"base":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"],"additionalProperties":false}}},"required":["base"],"additionalProperties":false}
+        });
         if self.wire.protocol != Protocol::ChatCompletions {
-            return wire::body(self, messages, &tool, mode);
+            return wire::body(self, messages, &tool, &rerun, mode);
         }
-        let tools = summary_tokens
-            .is_none()
-            .then(|| json!([{"type":"function","function":tool}]));
+        let tools = summary_tokens.is_none().then(
+            || json!([{"type":"function","function":tool},{"type":"function","function":rerun}]),
+        );
         let thinking = if summary_tokens.is_some() {
             Some(false)
         } else {

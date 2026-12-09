@@ -179,7 +179,8 @@ fn utf8_full_capture_stops_at_prefix_without_resuming_and_keeps_tail() {
     assert_eq!(c.full, prefix);
     assert!(c.full_truncated);
     assert_eq!(c.bytes, FULL_BYTES - 1 + "😀taillast\n".len());
-    let (logs, value, truncated) = c.preview(Some(("result", "done")), configured(FULL_BYTES));
+    let (logs, value, truncated) =
+        c.preview(Some(("result", "done")), configured(FULL_BYTES), false);
     assert!(truncated);
     assert!(logs.ends_with("last\n"));
     assert!(logs.contains("😀tail"));
@@ -217,7 +218,7 @@ fn tiny_internal_budgets_and_utf8_cuts_are_bounded() {
         let mut c = Capture::default();
         c.append(&text.repeat(100));
         for budget in 0..400 {
-            let (logs, completion, _) = c.preview(Some(("result", &text)), budget);
+            let (logs, completion, _) = c.preview(Some(("result", &text)), budget, false);
             assert!(logs.len() + completion.map_or(0, |v| v.len() + 8) <= budget);
         }
     }

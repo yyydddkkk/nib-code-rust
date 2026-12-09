@@ -114,11 +114,17 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
         if run.recording_id.as_ref() != Some(&pure.id) {
             return report;
         }
-        let (record, time, random) = crate::sandbox::replay(script.unwrap_or(&run.code), rec.start);
+        let (record, time, random) =
+            crate::sandbox::replay(script.unwrap_or(&run.code), rec.start, rec.policy != 3);
         report.uses_time = time;
         report.uses_random = random;
-        let preview = if let Some(reference) = run.full_output.as_ref().filter(|_| script.is_none())
-        {
+        let reference = run.full_output.as_deref().filter(|_| script.is_none());
+        let preview = if rec.policy == 3 {
+            let Some(preview) = record.session_preview(rec.budget, reference) else {
+                return report;
+            };
+            preview
+        } else if let Some(reference) = reference {
             let Some(preview) = record.preview_with_reference(rec.budget, reference) else {
                 return report;
             };
@@ -132,9 +138,22 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
         } else {
             preview
         };
-        let mut content = serde_json::to_string(&comparison).expect("serialize Run preview");
+        let mut content = if rec.policy == 3 {
+            comparison.session_display(*record.end() != crate::sandbox::End::Ok)
+        } else {
+            serde_json::to_string(&comparison).expect("serialize Run preview")
+        };
+        if rec.policy == 3 && run.source_reference && script.is_none() {
+            content.push_str(&format!(
+                "\nSource: {} (rerun executes from the beginning; prior effects may repeat)",
+                rec.key
+            ));
+        }
         if let Some(left) = run.remaining_steps.filter(|n| *n <= 3) {
             content.push_str(&format!("\n[{left} Steps left in this Turn]"));
+        }
+        if rec.policy == 3 {
+            report.output = engine::mask(&content);
         }
         report.incomplete = rec.incomplete || record.incomplete() || run.expected.is_none();
         let end_equal = Some(record.end().as_str()) == rec.end.as_deref();

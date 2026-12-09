@@ -242,10 +242,11 @@ class Replay(unittest.TestCase):
         events, messages = self.ask(mock, codes, "on", NIB_MAX_STEPS="3")
         tool_outputs = [msg["content"] for msg in messages if msg["role"] == "tool"]
         self.assertEqual(len(tool_outputs), 4)
-        previews = [json.loads(text.split("\n[2 Steps left")[0]) for text in tool_outputs]
-        self.assertEqual(previews[0], {"ok": True, "logs": "计算 42\n", "value": '{"n":42}', "truncated": False})
-        self.assertFalse(previews[1]["ok"])
-        self.assertTrue(previews[3]["truncated"])
+        previews = [text.removesuffix("\n[2 Steps left in this Turn]") for text in tool_outputs]
+        self.assertEqual(previews[0], '计算 42\nresult: {"n":42}')
+        self.assertIn("Error: fixture", previews[1])
+        self.assertIn("[Run script failed.", previews[1])
+        self.assertIn("bytes omitted", previews[3])
         rows = [json.loads(line) for line in self.calls.read_text().splitlines()]
         self.assertEqual([(r["step"], r["run"]) for r in rows], [(1, i) for i in range(4)])
         self.assertEqual(self.calls.stat().st_mode & 0o777, 0o600)
@@ -258,20 +259,21 @@ class Replay(unittest.TestCase):
         self.assertEqual(exact["value"], '{"n":42}')
         self.assertEqual(exact["console_bytes"], len(exact["console"].encode()))
         self.assertEqual(rows[1]["meta"]["end"], "error")
-        self.assertEqual(rows[1]["meta"]["rust_pure"]["result"]["error"], previews[1]["error"])
+        self.assertIn(rows[1]["meta"]["rust_pure"]["result"]["error"], previews[1])
         self.assertEqual(rows[3]["meta"]["rust_pure"]["result"]["console"], "x" * 40000 + "\n")
         self.assertEqual(rows[3]["meta"]["rust_pure"]["result"]["value"], "7")
         # Offline process is not given a base URL, model or key.
         report = self.native_replay("--all")
         self.assertEqual((report["total"], report["matched"], report["undetermined"]), (4, 4, 0), report)
-        self.assertEqual(report["reports"][0]["output"], '计算 42\nresult: {"n":42}')
-        self.assertEqual(report["reports"][2]["output"], "only\n")
-        self.assertEqual(report["reports"][3]["output"], previews[3]["logs"] + "result: " + previews[3]["value"] + "\n" + previews[3]["full_output"])
-        reference = previews[3]["full_output"]
+        self.assertEqual(report["reports"][0]["output"], tool_outputs[0])
+        self.assertEqual(previews[2], "only")
+        self.assertEqual(report["reports"][2]["output"], tool_outputs[2])
+        self.assertEqual(report["reports"][3]["output"], tool_outputs[3])
+        reference = previews[3].splitlines()[-1]
         self.assertTrue(reference.startswith("[full output: "))
         archive = Path(reference[len("[full output: "):-1])
         self.assertEqual(archive.parent, self.sessions / (self.id + ".outputs"))
-        self.assertEqual(archive.read_text(), "x" * 40000 + "\nresult: 7")
+        self.assertEqual(archive.read_text(), "x" * 40000 + "\nresult: 7\n")
         self.assertEqual([event["run_end"]["output"] for event in events if "run_end" in event],
                          [r["output"] for r in report["reports"]])
         self.assertEqual(self.native_replay("--run", "1:0"), report["reports"][0])
@@ -281,7 +283,7 @@ class Replay(unittest.TestCase):
         self.assertIsNone(diagnostic["match"])
         self.assertTrue(diagnostic["uses_time"])
         self.assertTrue(diagnostic["uses_random"])
-        self.assertTrue(diagnostic["output"].endswith(" []\nresult: 5"))
+        self.assertIn(" []\nresult: 5", diagnostic["output"])
         self.assertEqual(len(mock[1]), 2)
 
     def test_live_masking_and_native_policy_compatibility(self):
@@ -299,7 +301,7 @@ class Replay(unittest.TestCase):
             self.assertNotIn(token, text)
             self.assertNotIn("sk-proj-" + "b" * 24, text)
         rows = [json.loads(line) for line in self.calls.read_text().splitlines()]
-        self.assertEqual([r["meta"]["output_policy"] for r in rows], [2, 2])
+        self.assertEqual([r["meta"]["output_policy"] for r in rows], [3, 3])
         self.assertEqual(rows[0]["meta"]["rust_pure"]["result"]["console"], token + "\n")
         self.assertIn("sk-proj-" + "b" * 24, rows[1]["meta"]["rust_pure"]["result"]["error"])
         report = self.native_replay("--all")
@@ -312,9 +314,9 @@ class Replay(unittest.TestCase):
         for row in main:
             for msg in row.get("messages", []):
                 if msg.get("role") == "tool" and msg["tool_call_id"] == "r0":
-                    result = json.loads(msg["content"])
-                    result["logs"] = token + "\n"
-                    result["value"] = json.dumps({"key": "\n" + token}, separators=(",", ":"))
+                    result = {"ok": True, "logs": token + "\n",
+                              "value": json.dumps({"key": "\n" + token}, separators=(",", ":")),
+                              "truncated": False}
                     msg["content"] = json.dumps(result, separators=(",", ":"), ensure_ascii=False)
         rows[0]["meta"]["output_policy"] = 0
         self.write(main, rows)
@@ -364,7 +366,8 @@ class Replay(unittest.TestCase):
             NIB_RUN_OUTPUT_BYTES="16384")
         preview = next(e["run_end"]["output"] for e in events if "run_end" in e)
         self.assertLessEqual(len(preview.encode()), 16384)
-        self.assertTrue(json.loads(messages[-1]["content"])["truncated"])
+        self.assertIn("bytes omitted", messages[-1]["content"])
+        self.assertEqual(messages[-1]["content"], preview)
         row = json.loads(self.calls.read_text())
         self.assertEqual(row["meta"]["run_output_bytes"], 16384)
         self.assertGreater(row["meta"]["rust_pure"]["result"]["console_bytes"], 16384)
@@ -377,19 +380,21 @@ class Replay(unittest.TestCase):
         code = "console.log('ghp_'+'a'.repeat(36), 'x'.repeat(40000)); 42"
         events, messages = self.ask(mock, [code, code], "off")
         self.assertFalse(self.calls.exists())
-        results = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+        results = [m["content"] for m in messages if m["role"] == "tool"]
         self.assertEqual(len(results), 2)
-        self.assertEqual(results[0]["full_output"], results[1]["full_output"])
-        path = Path(results[0]["full_output"][len("[full output: "):-1])
+        self.assertEqual(results[0], results[1])
+        reference = results[0].splitlines()[-1]
+        self.assertTrue(reference.startswith("[full output: "))
+        path = Path(reference[len("[full output: "):-1])
         self.assertEqual(path.parent, self.sessions / (self.id + ".outputs"))
-        self.assertEqual(path.read_text(), "[REDACTED] " + "x" * 40000 + "\nresult: 42")
+        self.assertEqual(path.read_text(), "[REDACTED] " + "x" * 40000 + "\nresult: 42\n")
         self.assertEqual(list(path.parent.iterdir()), [path])
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         for event in events:
             if "run_end" in event:
                 output = event["run_end"]["output"]
-                self.assertIn(results[0]["full_output"], output)
+                self.assertEqual(results[0], output)
                 self.assertNotIn("ghp_" + "a"*36, output)
                 self.assertLessEqual(len(output.encode()), 32768)
         # When the output directory is not usable, the model Step still commits
@@ -398,9 +403,9 @@ class Replay(unittest.TestCase):
         path.parent.rmdir()
         path.parent.write_text("fixture obstruction")
         events, messages = self.ask(mock, [code], "on", resume=True)
-        latest = json.loads(messages[-1]["content"])
-        self.assertNotIn("full_output", latest)
-        self.assertTrue(latest["truncated"])
+        latest = messages[-1]["content"]
+        self.assertNotIn("[full output:", latest)
+        self.assertIn("bytes omitted", latest)
         self.assertEqual(path.parent.read_text(), "fixture obstruction")
         self.assertTrue(self.native_replay("--run", "3:0")["match"])
 
@@ -410,7 +415,7 @@ class Replay(unittest.TestCase):
         self.calls.mkdir()
         _, messages = self.ask(mock, ['console.log("arithmetic"); 11+1'], "on", resume=True)
         self.assertTrue(self.calls.is_dir())
-        self.assertEqual(json.loads(messages[-1]["content"])["value"], "12")
+        self.assertEqual(messages[-1]["content"], "arithmetic\nresult: 12")
 
     def test_native_recording_incomplete_and_output_divergence(self):
         mock = self.mock()

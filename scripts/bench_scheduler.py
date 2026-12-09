@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate scheduler timestamp JSONL offline. A Rust trace producer is not yet implemented.
+"""Aggregate scheduler timestamp JSONL produced by examples/bench_scheduler.rs.
 
 The raw schema and aggregation follow pinned nib 0.34.0.
 """

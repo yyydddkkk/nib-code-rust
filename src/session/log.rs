@@ -94,7 +94,7 @@ pub fn encode_pure_run(
             end,
             elapsed_ms,
             run_output_bytes,
-            output_policy: 2,
+            output_policy: 3,
             incomplete,
             rust_pure: Pure { id, result },
         },
@@ -205,6 +205,11 @@ pub struct SessionChoice {
     pub id: String,
     pub preview: String,
     modified: SystemTime,
+}
+
+pub(super) struct Source {
+    pub code: String,
+    pub cwd: Option<String>,
 }
 
 pub struct Log {
@@ -477,6 +482,120 @@ fn valid_history(messages: &[Message]) -> bool {
 }
 
 impl Log {
+    /// Only a source associated with a committed successful or script-failed
+    /// Run in this Session is reusable. A start row alone is not evidence.
+    pub(super) fn find_source(&self, reference: &str) -> Result<Option<Source>> {
+        let mut reader = BufReader::new(File::open(
+            self.directory.join(format!("{}.jsonl", self.id)),
+        )?);
+        let mut line = Vec::new();
+        let (mut len, mut ordinal) = (0usize, 0usize);
+        let mut candidate: Option<Value> = None;
+        while read_record(&mut reader, &mut line)? != 0 && line.ends_with(b"\n") {
+            let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            if let Some(source) = row.get("source") {
+                if let (Some(step), Some(run)) = (source["step"].as_u64(), source["run"].as_u64())
+                    && reference == format!("{step}:{run}")
+                {
+                    candidate = Some(source.clone());
+                }
+                continue;
+            }
+            if row["repair"] == true
+                || [
+                    "diagnostic",
+                    "hook",
+                    "background",
+                    "bash",
+                    "task_stop",
+                    "agent_session",
+                    "sandbox_unavailable",
+                    "transport_fallback",
+                ]
+                .iter()
+                .any(|key| !row[*key].is_null())
+            {
+                continue;
+            }
+            let Some(messages) = row["messages"].as_array() else {
+                continue;
+            };
+            let Some(from) = row["from"].as_u64().and_then(|n| usize::try_from(n).ok()) else {
+                continue;
+            };
+            let appended = from == len && row["forked_from"].is_null();
+            len = from.saturating_add(messages.len());
+            if !appended {
+                continue;
+            }
+            for (position, message) in messages.iter().enumerate() {
+                if message["role"] != "assistant" {
+                    continue;
+                }
+                ordinal += 1;
+                let Some(source) = candidate
+                    .as_ref()
+                    .filter(|s| s["step"].as_u64() == Some(ordinal as u64))
+                else {
+                    continue;
+                };
+                let Some(index) = source["run"].as_u64().and_then(|n| usize::try_from(n).ok())
+                else {
+                    continue;
+                };
+                let Some(call) = message["tool_calls"]
+                    .as_array()
+                    .and_then(|calls| calls.get(index))
+                else {
+                    return Ok(None);
+                };
+                if !matches!(call["function"]["name"].as_str(), Some("run" | "rerun"))
+                    || !source["failed"].is_boolean()
+                    || !(source["cwd"].is_null() || source["cwd"].is_string())
+                {
+                    return Ok(None);
+                }
+                let Some(result) = messages[position + 1..]
+                    .iter()
+                    .take_while(|m| m["role"] == "tool")
+                    .find(|m| m["tool_call_id"] == call["id"])
+                else {
+                    return Ok(None);
+                };
+                if !result["content"].is_string() {
+                    return Ok(None);
+                }
+                let Some(code) = source["code"].as_str() else {
+                    return Ok(None);
+                };
+                let args = call["function"]["arguments"]
+                    .as_str()
+                    .and_then(|args| serde_json::from_str::<Value>(args).ok());
+                let executed = result["executed_source"]
+                    .as_str()
+                    .or_else(|| args.as_ref()?.get("code")?.as_str());
+                let ok = result["run_ok"].as_bool().or_else(|| {
+                    row["run_results"]
+                        .as_array()?
+                        .iter()
+                        .find(|r| r["tool_call_id"] == call["id"])?["ok"]
+                        .as_bool()
+                });
+                let cwd = source["cwd"].as_str().map(str::to_owned);
+                return Ok((executed == Some(code)
+                    && result["run_cwd"].as_str() == cwd.as_deref()
+                    && (ok == Some(true) || source["failed"] == true && ok == Some(false)))
+                .then(|| Source {
+                    code: code.to_owned(),
+                    cwd,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     /// The recorded cache route is independent of the child Session ID.
     pub fn cache_key(&self) -> &str {
         self.header["cache_key"]

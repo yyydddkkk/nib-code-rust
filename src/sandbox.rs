@@ -1,11 +1,16 @@
+pub mod benchmark;
+mod diagnostics;
 mod output;
+pub mod record;
 pub(crate) mod redaction;
+mod scheduler;
 
 use output::Capture;
 use rquickjs::{
     Coerced, Context, Ctx, Error, FromJs, Function, Object, Promise, Runtime, Value,
     context::EvalOptions,
 };
+use scheduler::{Budget, Scheduler};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
@@ -18,10 +23,10 @@ use std::{
 };
 
 pub const OUTPUT_BYTES: usize = 32 * 1024;
-const MEMORY_BYTES: usize = 32 * 1024 * 1024;
+const MEMORY_BYTES: usize = 64 * 1024 * 1024;
 const SOURCE_BYTES: usize = 64 * 1024;
-const TIME_LIMIT: Duration = Duration::from_secs(1);
-const MAX_CALL_RECORDS: usize = 256;
+const TIME_LIMIT: Duration = Duration::from_secs(300);
+pub const MAX_CALL_RECORDS: usize = 200;
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -36,7 +41,7 @@ impl Default for Limits {
         Self {
             source_bytes: SOURCE_BYTES,
             memory_bytes: MEMORY_BYTES,
-            stack_bytes: 256 * 1024,
+            stack_bytes: 1024 * 1024,
             time: TIME_LIMIT,
         }
     }
@@ -55,6 +60,8 @@ pub struct RunResult {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
 }
 
 impl RunResult {
@@ -73,7 +80,44 @@ impl RunResult {
         }
         text
     }
+
+    // Session uses one textual preview for the model, log and RunEnd event.
+    pub fn session_display(&self, failed: bool) -> String {
+        let mut text = if self.truncated {
+            self.logs.clone()
+        } else {
+            self.logs.trim_end_matches('\n').to_owned()
+        };
+        if let Some(completion) = self.value.as_ref().or(self.error.as_ref()) {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            if self.value.is_some() && !self.truncated {
+                text.push_str("result: ");
+            }
+            text.push_str(completion);
+        }
+        if text.is_empty() {
+            text.push_str("(no output)");
+        }
+        if let Some(reference) = &self.full_output {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(reference);
+            text.push('\n');
+        }
+        if let Some(stopped) = &self.stopped {
+            text.push('\n');
+            text.push_str(stopped);
+        } else if failed {
+            text.push_str(RUN_FAILURE_GUIDANCE);
+        }
+        text
+    }
 }
+
+const RUN_FAILURE_GUIDANCE: &str = "\n[Run script failed. Correct the script and continue the task; this error is not a reason to end the Turn.]";
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -121,6 +165,57 @@ pub struct PureResult {
 }
 
 impl RunRecord {
+    pub fn tool_bytes(&self) -> usize {
+        self.calls.tool_bytes
+    }
+
+    pub fn calls_omitted(&self) -> usize {
+        self.calls.created - self.calls.entries.len()
+    }
+
+    pub fn call_records(&self, run_index: usize) -> Vec<serde_json::Value> {
+        self.calls
+            .entries
+            .iter()
+            .map(|entry| {
+                let mut row = serde_json::to_value(entry).expect("call observation");
+                row["run_index"] = serde_json::json!(run_index);
+                row
+            })
+            .collect()
+    }
+
+    pub fn tool_summary(&self, limit: usize) -> serde_json::Value {
+        use serde_json::json;
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        let mut failures = 0;
+        let mut operations = Vec::new();
+        for call in self
+            .calls
+            .entries
+            .iter()
+            .take(limit)
+            .filter(|call| call.dispatched)
+        {
+            if let Some((_, n)) = counts.iter_mut().find(|(name, _)| *name == call.name) {
+                *n += 1;
+            } else {
+                counts.push((&call.name, 1));
+            }
+            failures += usize::from(!call.ok);
+            operations.push(json!({"name":call.name,"duration_ms":call.end_ms.saturating_sub(call.start_ms),"failed":!call.ok,"truncated":false,"timed_out":false}));
+        }
+        let counts: Vec<_> = counts
+            .into_iter()
+            .map(|(name, count)| json!({"name":name,"count":count}))
+            .collect();
+        let mut summary = json!({"counts":counts,"omitted":self.calls.created-self.calls.entries.len().min(limit),"failures":failures,"files":[]});
+        if !operations.is_empty() {
+            summary["operations"] = json!(operations);
+        }
+        summary
+    }
+
     pub fn end(&self) -> &End {
         &self.end
     }
@@ -136,7 +231,7 @@ impl RunRecord {
     }
 
     pub fn into_pure_result(self) -> Option<PureResult> {
-        if self.calls.count != 0 {
+        if self.calls.created != 0 {
             return None;
         }
         Some(PureResult {
@@ -157,6 +252,30 @@ impl RunRecord {
         self.preview_with_policy(budget, true)
     }
 
+    fn session_preview_budget(&self, budget: usize) -> usize {
+        if !self.calls.stopped.is_empty() {
+            budget.saturating_sub(self.calls.stopped.len() + 1)
+        } else if self.end != End::Ok {
+            budget.saturating_sub(RUN_FAILURE_GUIDANCE.len())
+        } else {
+            budget
+        }
+    }
+
+    pub fn session_preview(&self, budget: usize, reference: Option<&str>) -> Option<RunResult> {
+        let mut budget = self.session_preview_budget(budget);
+        if let Some(reference) = reference {
+            budget = budget.checked_sub(reference.len() + 2)?;
+            if budget < 1024 {
+                return None;
+            }
+        }
+        let mut result = self.preview_with_format(budget, true, true);
+        result.full_output = reference.map(str::to_owned);
+        result.stopped = (!self.calls.stopped.is_empty()).then(|| self.calls.stopped.clone());
+        Some(result)
+    }
+
     /// Masked evidence, bounded independently of the model preview.
     /// Do not append the completion after a lost console suffix: the archive
     /// is explicitly a prefix in that case.
@@ -168,12 +287,16 @@ impl RunRecord {
         if console.full_truncated {
             return (text, true);
         }
+        text.truncate(text.trim_end_matches('\n').len());
         let completion = self
             .value
             .as_deref()
             .map(|value| ("result: ", value, Text::Rendered))
             .or_else(|| self.error.as_deref().map(|error| ("", error, Text::Plain)));
         if let Some((prefix, value, mode)) = completion {
+            if !text.is_empty() && text.len() < LIMIT {
+                text.push('\n');
+            }
             let value = mask(value, mode);
             let total = text
                 .len()
@@ -183,7 +306,12 @@ impl RunRecord {
             text.push_str(&prefix[..n]);
             let n = value.floor_char_boundary((LIMIT - text.len()).min(value.len()));
             text.push_str(&value[..n]);
-            return (text, total > LIMIT);
+            if total > LIMIT {
+                return (text, true);
+            }
+        }
+        if !text.is_empty() && !text.ends_with('\n') && text.len() < LIMIT {
+            text.push('\n');
         }
         (text, false)
     }
@@ -206,6 +334,10 @@ impl RunRecord {
     // Historical native recordings used unmasked previews. Compare them
     // privately without changing the presentation shown to the user.
     pub(crate) fn preview_with_policy(&self, budget: usize, redact: bool) -> RunResult {
+        self.preview_with_format(budget, redact, false)
+    }
+
+    fn preview_with_format(&self, budget: usize, redact: bool, canonical: bool) -> RunResult {
         use redaction::{Text, mask};
         use std::borrow::Cow;
         let ok = self.end == End::Ok;
@@ -234,6 +366,7 @@ impl RunRecord {
                 .as_ref()
                 .map(|(kind, text)| (*kind, text.as_ref())),
             budget,
+            canonical,
         );
         let (value, error) = if ok {
             (completion, None)
@@ -247,16 +380,24 @@ impl RunRecord {
             error,
             truncated,
             full_output: None,
+            stopped: None,
         }
     }
 }
 
-// A synchronous, pure, bounded capability interface. No production host
-// capabilities are installed. Worker scheduling and cancellation of blocking
-// operations require a separate owned integration.
-trait Capabilities {
+// Workers own their inputs/results and must observe cancellation. Production
+// host capabilities are not installed until their isolation boundary exists.
+trait Capabilities: Send + Sync {
     fn names(&self) -> &[&str];
-    fn call(&self, name: &str, args: serde_json::Value) -> Result<serde_json::Value, String>;
+    fn admit(&self, _name: &str, _args: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn call(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+        cancel: &AtomicBool,
+    ) -> Result<serde_json::Value, String>;
 }
 
 struct NoCapabilities;
@@ -264,7 +405,12 @@ impl Capabilities for NoCapabilities {
     fn names(&self) -> &[&str] {
         &[]
     }
-    fn call(&self, _: &str, _: serde_json::Value) -> Result<serde_json::Value, String> {
+    fn call(
+        &self,
+        _: &str,
+        _: serde_json::Value,
+        _: &AtomicBool,
+    ) -> Result<serde_json::Value, String> {
         Err("Capability unavailable".into())
     }
 }
@@ -273,58 +419,92 @@ impl Capabilities for NoCapabilities {
 struct CallRecord {
     index: usize,
     name: String,
+    dispatched: bool,
+    start_ms: u64,
+    end_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seq: Option<usize>,
     ok: bool,
-    result_bytes: usize,
+    result_bytes: Option<usize>,
 }
 
 #[derive(Debug, Default, Serialize)]
 struct CallRecords {
+    created: usize,
     count: usize,
     tool_bytes: usize,
     entries: Vec<CallRecord>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    stopped: String,
 }
 
 impl CallRecords {
-    fn delivered(&mut self, name: String, ok: bool, bytes: usize) {
-        self.count += 1;
-        self.tool_bytes = self.tool_bytes.saturating_add(bytes);
+    fn created(&mut self, name: &str, ms: u64) -> usize {
+        let index = self.created;
+        self.created += 1;
         if self.entries.len() < MAX_CALL_RECORDS {
             self.entries.push(CallRecord {
-                index: self.count - 1,
-                name,
-                ok,
-                result_bytes: bytes,
+                index,
+                name: name.into(),
+                dispatched: false,
+                start_ms: ms,
+                end_ms: ms,
+                seq: None,
+                ok: false,
+                result_bytes: None,
             });
+        }
+        index
+    }
+
+    fn dispatch(&mut self, index: usize) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.dispatched = true;
+        }
+    }
+
+    fn delivered(&mut self, index: usize, ok: bool, bytes: usize, ms: u64) {
+        let seq = self.count;
+        self.count += 1;
+        self.tool_bytes = self.tool_bytes.saturating_add(bytes);
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.seq = Some(seq);
+            entry.ok = ok;
+            entry.result_bytes = Some(bytes);
+            entry.end_ms = ms;
         }
     }
 }
 
 pub fn run(code: &str, cancel: Arc<AtomicBool>) -> RunRecord {
-    run_with(code, cancel, Limits::default(), Rc::new(NoCapabilities))
+    run_with(code, cancel, Limits::default(), Arc::new(NoCapabilities))
 }
 
 fn run_with(
     code: &str,
     cancel: Arc<AtomicBool>,
     limits: Limits,
-    capabilities: Rc<dyn Capabilities>,
+    capabilities: Arc<dyn Capabilities>,
 ) -> RunRecord {
-    run_inner(code, cancel, limits, capabilities, None)
+    run_inner(code, cancel, limits, capabilities, None, None, None)
 }
 
 // Replay uses the same empty capability set, limits, capture and formatter.
 // Only the clock/random substitutions differ from live pure evaluation.
-pub fn replay(code: &str, start_ms: i64) -> (RunRecord, bool, bool) {
+pub fn replay(code: &str, start_ms: i64, legacy_diagnostics: bool) -> (RunRecord, bool, bool) {
     let clock = ReplayClock {
         start_ms,
+        legacy_diagnostics,
         accessed: Rc::new(Cell::new((false, false))),
     };
     let record = run_inner(
         code,
         Arc::new(AtomicBool::new(false)),
         Limits::default(),
-        Rc::new(NoCapabilities),
+        Arc::new(NoCapabilities),
         Some(&clock),
+        None,
+        None,
     );
     let (time, random) = clock.accessed.get();
     (record, time, random)
@@ -332,6 +512,7 @@ pub fn replay(code: &str, start_ms: i64) -> (RunRecord, bool, bool) {
 
 struct ReplayClock {
     start_ms: i64,
+    legacy_diagnostics: bool,
     accessed: Rc<Cell<(bool, bool)>>,
 }
 
@@ -339,14 +520,17 @@ fn run_inner(
     code: &str,
     cancel: Arc<AtomicBool>,
     limits: Limits,
-    capabilities: Rc<dyn Capabilities>,
+    capabilities: Arc<dyn Capabilities>,
     clock: Option<&ReplayClock>,
+    recorder: Option<Rc<RefCell<record::Recorder>>>,
+    probe: Option<Arc<benchmark::Probe>>,
 ) -> RunRecord {
     let started = Instant::now();
+    let budget = Budget::new(started, limits.time, cancel.clone());
     let console = Rc::new(RefCell::new(Capture::default()));
     let calls = Rc::new(RefCell::new(CallRecords::default()));
     let result = if cancel.load(Ordering::Acquire) {
-        Err("Run canceled".into())
+        Err("Error: run canceled".into())
     } else if code.len() > limits.source_bytes {
         Err(format!(
             "Run source exceeds {} KiB",
@@ -355,25 +539,33 @@ fn run_inner(
     } else {
         evaluate(
             code,
-            cancel.clone(),
-            started,
+            budget.clone(),
             limits,
             console.clone(),
             calls.clone(),
             Environment {
                 capabilities,
                 clock,
+                recorder,
+                probe,
             },
         )
     };
     let (end, value, error) = if cancel.load(Ordering::Acquire) {
-        (End::Cancelled, None, Some("Run canceled".into()))
-    } else if started.elapsed() >= limits.time {
-        (End::Timeout, None, Some("Run timed out".into()))
+        (End::Cancelled, None, Some("Error: run canceled".into()))
+    } else if budget.timed_out() {
+        (End::Timeout, None, Some("Error: run timed out".into()))
     } else {
         match result {
             Ok(value) => (End::Ok, value, None),
-            Err(error) => (End::Error, None, Some(error)),
+            Err(error) => {
+                let error = if clock.is_some_and(|c| c.legacy_diagnostics) {
+                    error
+                } else {
+                    diagnostics::source_context(error, code)
+                };
+                (End::Error, None, Some(error))
+            }
         }
     };
     RunRecord {
@@ -393,7 +585,7 @@ const PRELUDE: &str = r#"
     const log = globalThis.__log, host = globalThis.__host;
     const names = JSON.parse(globalThis.__names);
     delete globalThis.__log; delete globalThis.__host; delete globalThis.__names;
-    const stringify = JSON.stringify, str = String;
+    const stringify = JSON.stringify, str = String, integer = Number.isInteger;
     const fmt = x => {
         if (typeof x === 'string') return x;
         try { return stringify(x) ?? str(x); } catch { return str(x); }
@@ -402,7 +594,12 @@ const PRELUDE: &str = r#"
     globalThis.console = Object.freeze({log:out, info:out, warn:out, error:out});
     globalThis.tools = Object.freeze(Object.fromEntries(names.map(name => [
         name, async args => {
-            try { return host(name, stringify(args ?? {})); }
+            if (name === 'sleep') {
+                if (!integer(args) || args < 0 || args > 2147483647)
+                    throw new Error('sleep: ms must be an integer in 0..2147483647');
+                return await host(name, stringify(args));
+            }
+            try { return await host(name, stringify(args ?? {})); }
             catch (error) { throw new Error(name + ': ' + error.message); }
         }
     ])));
@@ -410,14 +607,15 @@ const PRELUDE: &str = r#"
 "#;
 
 struct Environment<'a> {
-    capabilities: Rc<dyn Capabilities>,
+    capabilities: Arc<dyn Capabilities>,
     clock: Option<&'a ReplayClock>,
+    recorder: Option<Rc<RefCell<record::Recorder>>>,
+    probe: Option<Arc<benchmark::Probe>>,
 }
 
 fn evaluate(
     code: &str,
-    cancel: Arc<AtomicBool>,
-    started: Instant,
+    budget: Budget,
     limits: Limits,
     console: Rc<RefCell<Capture>>,
     calls: Rc<RefCell<CallRecords>>,
@@ -426,47 +624,61 @@ fn evaluate(
     let rt = Runtime::new().map_err(|e| e.to_string())?;
     rt.set_memory_limit(limits.memory_bytes);
     rt.set_max_stack_size(limits.stack_bytes);
-    rt.set_interrupt_handler(Some(Box::new(move || {
-        cancel.load(Ordering::Acquire) || started.elapsed() >= limits.time
-    })));
+    let interruption = budget.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || interruption.interrupted())));
     let context = Context::full(&rt).map_err(|e| e.to_string())?;
     context.with(|ctx| {
-        let result = install(&ctx, console, calls, environment.capabilities)
-            .and_then(|()| {
-                if let Some(clock) = environment.clock {
-                    install_replay_clock(&ctx, clock)?;
+        let mut scheduler = Scheduler::new(
+            environment.capabilities.clone(),
+            calls,
+            budget,
+            environment.recorder,
+            environment.probe.clone(),
+        );
+        let result = install(
+            &ctx,
+            console,
+            environment.capabilities,
+            &scheduler,
+            environment.probe,
+        )
+        .and_then(|()| {
+            if let Some(clock) = environment.clock {
+                install_replay_clock(&ctx, clock)?;
+            }
+            let mut options = EvalOptions::default();
+            options.promise = true;
+            options.filename = Some("<run>".into());
+            let promise: Promise = ctx.eval_with_options(code, options)?;
+            // Drain even on a rejected top-level promise or a fulfilled script
+            // with unawaited microtasks.
+            scheduler.drain(&ctx, Some(&promise), false)?;
+            let completion: Object = promise.result().ok_or(Error::WouldBlock)??;
+            let mut value: Value = completion.get("value")?;
+            // Retain the prototype's implicit awaiting of a final Promise.
+            if let Some(promise) = value.as_promise() {
+                value = promise.result().ok_or(Error::WouldBlock)??;
+            }
+            if value.is_undefined() {
+                return Ok(None);
+            }
+            match ctx.json_stringify(value.clone()) {
+                Ok(Some(text)) => Ok(Some(text.to_string()?)),
+                Ok(None) => Ok(Some(Coerced::<String>::from_js(&ctx, value)?.0)),
+                Err(Error::Exception) => {
+                    // Match the reference's fallback for non-JSON values.
+                    ctx.catch();
+                    Ok(Some(Coerced::<String>::from_js(&ctx, value)?.0))
                 }
-                let mut options = EvalOptions::default();
-                options.promise = true;
-                options.filename = Some("<run>".into());
-                let promise: Promise = ctx.eval_with_options(code, options)?;
-                // Drain even on a rejected top-level promise or a fulfilled script
-                // with unawaited microtasks.
-                drain(&ctx)?;
-                let completion: Object = promise.result().ok_or(Error::WouldBlock)??;
-                let mut value: Value = completion.get("value")?;
-                // Retain the prototype's implicit awaiting of a final Promise.
-                if let Some(promise) = value.as_promise() {
-                    value = promise.result().ok_or(Error::WouldBlock)??;
-                }
-                if value.is_undefined() {
-                    return Ok(None);
-                }
-                match ctx.json_stringify(value.clone()) {
-                    Ok(Some(text)) => Ok(Some(text.to_string()?)),
-                    Ok(None) => Ok(Some(Coerced::<String>::from_js(&ctx, value)?.0)),
-                    Err(Error::Exception) => {
-                        // Match the reference's fallback for non-JSON values.
-                        ctx.catch();
-                        Ok(Some(Coerced::<String>::from_js(&ctx, value)?.0))
-                    }
-                    Err(e) => Err(e),
-                }
-            })
-            .map_err(|e| describe_error(&ctx, e));
+                Err(e) => Err(e),
+            }
+        })
+        .map_err(|e| describe_error(&ctx, e));
         // Conversion callbacks (toJSON, toString, stack getters) may have
         // queued further jobs. Preserve the original error if both fail.
-        let after = drain(&ctx).map_err(|e| describe_error(&ctx, e));
+        let after = scheduler
+            .drain(&ctx, None, result.is_err())
+            .map_err(|e| describe_error(&ctx, e));
         result.and_then(|value| after.map(|()| value))
     })
 }
@@ -541,40 +753,24 @@ fn describe_error(ctx: &Ctx<'_>, error: Error) -> String {
 fn install<'js>(
     ctx: &Ctx<'js>,
     console: Rc<RefCell<Capture>>,
-    calls: Rc<RefCell<CallRecords>>,
-    capabilities: Rc<dyn Capabilities>,
+    capabilities: Arc<dyn Capabilities>,
+    scheduler: &Scheduler<'js>,
+    probe: Option<Arc<benchmark::Probe>>,
 ) -> rquickjs::Result<()> {
     let log = Function::new(ctx.clone(), move |line: String| {
         console.borrow_mut().append(&line)
     })?;
     let names = serde_json::to_string(capabilities.names()).expect("serialize names");
-    let host = Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>, name: String, args: String| {
-            let result = if capabilities.names().contains(&name.as_str()) {
-                serde_json::from_str(&args)
-                    .map_err(|e| e.to_string())
-                    .and_then(|args| capabilities.call(&name, args))
-                    .and_then(|value| serde_json::to_string(&value).map_err(|e| e.to_string()))
-            } else {
-                Err("Capability unavailable".into())
-            };
-            match result {
-                Ok(text) => {
-                    let value = ctx.json_parse(text.as_bytes())?;
-                    calls.borrow_mut().delivered(name, true, text.len());
-                    Ok(value)
-                }
-                Err(text) => {
-                    let exception = rquickjs::Exception::from_message(ctx.clone(), &text)?;
-                    calls.borrow_mut().delivered(name, false, text.len());
-                    Err(exception.throw())
-                }
-            }
-        },
-    )?;
+    if let Some(probe) = probe {
+        ctx.globals().set(
+            "__benchReceived",
+            Function::new(ctx.clone(), move |index: usize| {
+                probe.mark(index, "received")
+            })?,
+        )?;
+    }
     ctx.globals().set("__log", log)?;
-    ctx.globals().set("__host", host)?;
+    ctx.globals().set("__host", scheduler.host(ctx)?)?;
     ctx.globals().set("__names", names)?;
     ctx.eval(PRELUDE)
 }

@@ -843,9 +843,13 @@ fn json_event(event: SessionEvent<'_>, effort: &str) {
             debug_assert!(index <= 256 && bytes > 0);
         }
         SessionEvent::RunStart(code) => emit(json!({"run_start": code})),
-        SessionEvent::RunEnd { result, output } => {
+        SessionEvent::RunEnd {
+            result,
+            output,
+            tool_summary,
+        } => {
             emit(
-                json!({"run_end": {"ok": result.ok, "output": output, "changes": [], "tool_summary": {"counts": [], "omitted": 0, "failures": 0, "files": []}}}),
+                json!({"run_end": {"ok": result.ok, "output": output, "changes": [], "tool_summary": tool_summary}}),
             );
         }
         SessionEvent::Usage(usage) => emit(json!({"usage": usage})),

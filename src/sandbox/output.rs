@@ -193,6 +193,7 @@ impl Capture {
         &self,
         completion: Option<(&str, &str)>,
         budget: usize,
+        canonical: bool,
     ) -> (String, Option<String>, bool) {
         let result_prefix = completion
             .filter(|(kind, _)| *kind == "result")
@@ -225,11 +226,25 @@ impl Capture {
             .collect();
         // Reserve headings, omission markers (including line ranges), separators, and
         // the result prefix used by the current Session renderer.
+        let prefix = if canonical { 0 } else { result_prefix };
         let overhead: usize = entries
             .iter()
-            .map(|(e, kind)| e.heading(total, kind).len() + 100)
+            .map(|(e, kind)| {
+                e.heading(total, kind).len()
+                    + if canonical {
+                        let line = e.bytes.saturating_add(1);
+                        format!(
+                            "[{} of {} bytes omitted · lines {line}–{line}]\n",
+                            e.bytes, e.bytes
+                        )
+                        .len()
+                            + 2
+                    } else {
+                        100
+                    }
+            })
             .sum::<usize>()
-            + result_prefix;
+            + prefix;
         if overhead > budget {
             let marker = format!(
                 "[Run output omitted: {} bytes]",
@@ -279,7 +294,7 @@ impl Capture {
                 value = Some(entry);
             }
         }
-        debug_assert!(logs.len() + value.as_ref().map_or(0, String::len) + result_prefix <= budget);
+        debug_assert!(logs.len() + value.as_ref().map_or(0, String::len) + prefix <= budget);
         (logs, value, true)
     }
 }

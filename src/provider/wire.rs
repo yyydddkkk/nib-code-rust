@@ -38,11 +38,12 @@ pub(super) fn body(
     p: &ChatCompletions,
     messages: &[Message],
     tool: &Value,
+    rerun: &Value,
     mode: RequestMode,
 ) -> Result<Value> {
     match p.wire.protocol {
-        Protocol::Responses => responses(p, messages, tool, mode),
-        Protocol::AnthropicMessages => anthropic(p, messages, tool, mode),
+        Protocol::Responses => responses(p, messages, tool, rerun, mode),
+        Protocol::AnthropicMessages => anthropic(p, messages, tool, rerun, mode),
         Protocol::ChatCompletions => unreachable!(),
     }
 }
@@ -76,6 +77,7 @@ fn responses(
     p: &ChatCompletions,
     messages: &[Message],
     tool: &Value,
+    rerun: &Value,
     mode: RequestMode,
 ) -> Result<Value> {
     let summary_tokens = mode.summary_tokens();
@@ -178,7 +180,7 @@ fn responses(
     let mut body = json!({"model":p.model,"store":false,"stream":true,"instructions":instructions,
         "input":input,"include":["reasoning.encrypted_content"]});
     if summary_tokens.is_none() {
-        body["tools"] = json!([tool]);
+        body["tools"] = json!([tool,{"type":"function","name":rerun["name"],"description":rerun["description"],"parameters":rerun["parameters"],"strict":false}]);
     }
     if !p.wire.cache_key.is_empty() {
         body["prompt_cache_key"] = json!(p.wire.cache_key);
@@ -308,6 +310,7 @@ fn anthropic(
     p: &ChatCompletions,
     messages: &[Message],
     tool: &Value,
+    rerun: &Value,
     mode: RequestMode,
 ) -> Result<Value> {
     let summary_tokens = mode.summary_tokens();
@@ -403,7 +406,7 @@ fn anthropic(
     let mut body = json!({"model":p.model,"max_tokens":summary_tokens.or(p.wire.max_output).unwrap_or(128000).max(budget + 1024).min(128000),
         "stream":true,"system":system,"messages":history});
     if summary_tokens.is_none() {
-        body["tools"] = json!([{"name":tool["name"],"description":tool["description"],"input_schema":tool["parameters"],"cache_control":ephemeral}]);
+        body["tools"] = json!([{"name":tool["name"],"description":tool["description"],"input_schema":tool["parameters"]},{"name":rerun["name"],"description":rerun["description"],"input_schema":rerun["parameters"],"cache_control":ephemeral}]);
     }
     if let Some(level) = effort {
         if level == "off" {

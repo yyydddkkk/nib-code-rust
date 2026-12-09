@@ -23,7 +23,7 @@ def chat_wire(messages):
     # Zig openai.requestBody omits null optional fields, even when a legacy
     # record explicitly stores null content. Keep the record fixture intact.
     return [{k: v for k, v in m.items() if k not in ("step_effort","continuation","legacy_reasoning") and not (k == "content" and v is None)}
-            if m["role"] == "assistant" else m for m in messages]
+            if m["role"] == "assistant" else {k:v for k,v in m.items() if k not in ("run_ok","executed_source","tool_summary","run_cwd")} for m in messages]
 
 
 class LoopTest(unittest.TestCase):
@@ -89,13 +89,14 @@ class LoopTest(unittest.TestCase):
         self.assertEqual([m["role"] for m in history], ["system", "user", "assistant", "tool"])
         self.assertNotIn("content", history[2])
         self.assertEqual(history[-1]["tool_call_id"], "run-1")
-        self.assertEqual(json.loads(history[-1]["content"])["value"], "42")
+        self.assertEqual(history[-1]["content"], "计算\nresult: 42")
 
     def test_error_result_reaches_model(self):
         self.replies.extend([run_call("throw new Error('failure')"), answer("Run failed.")])
         result = self.invoke("ask", "Try a computation")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(json.loads(self.requests[-1][2]["messages"][-1]["content"])["ok"])
+        self.assertIn("Error: failure", self.requests[-1][2]["messages"][-1]["content"])
+        self.assertIn("[Run script failed.", self.requests[-1][2]["messages"][-1]["content"])
 
     def test_interactive_context_reset_and_failure(self):
         # The failed Step now exhausts the provider's five retry attempts.

@@ -66,15 +66,9 @@ impl Event {
                 attempt, reason, ..
             }) => Self::Retry(format!("Retrying · attempt {attempt}/5 · {reason}")),
             SessionEvent::RunStart(code) => Self::RunStart(code.into()),
-            SessionEvent::RunEnd { result, .. } => Self::RunEnd {
+            SessionEvent::RunEnd { result, output, .. } => Self::RunEnd {
                 ok: result.ok,
-                output: run_output(
-                    &result.logs,
-                    result.value.as_deref(),
-                    result.error.as_deref(),
-                    result.truncated,
-                    result.full_output.as_deref(),
-                ),
+                output: output.into(),
             },
             SessionEvent::Usage(u) => Self::Usage(u.clone()),
             SessionEvent::Notice(s) => Self::Notice(s.into()),
@@ -696,15 +690,17 @@ mod tests {
             error: Some("error".into()),
             truncated: true,
             full_output: Some("[full output: /fixture/record.txt]".into()),
+            stopped: None,
         };
         let content = format!(
             "{}\n[2 Steps left in this Turn]",
-            serde_json::to_string(&result).unwrap()
+            result.session_display(true)
         );
-        let restored = restored_output(&serde_json::json!({"content":content}));
+        let restored = restored_output(&serde_json::json!({"content":content,"run_ok":false}));
         let Some(Event::RunEnd { ok, output }) = Event::from_session(SessionEvent::RunEnd {
             result: &result,
-            output: "",
+            output: &content,
+            tool_summary: &serde_json::Value::Null,
         }) else {
             panic!("missing Run preview")
         };

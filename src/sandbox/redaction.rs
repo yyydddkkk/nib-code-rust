@@ -39,6 +39,20 @@ fn escape_len(bytes: &[u8]) -> usize {
 /// Match complete ASCII-token runs, respecting rendered JSON escape boundaries.
 /// Operate on whole entries before any capture or display clipping.
 pub(crate) fn mask(text: &str, mode: Text) -> Cow<'_, str> {
+    mask_inner(text, mode, None)
+}
+
+pub(super) struct Location {
+    pub byte: usize,
+    pub exact: bool,
+}
+
+pub(super) fn mask_at<'a>(text: &'a str, mode: Text, point: &mut Location) -> Cow<'a, str> {
+    mask_inner(text, mode, Some(point))
+}
+
+fn mask_inner<'a>(text: &'a str, mode: Text, mut point: Option<&mut Location>) -> Cow<'a, str> {
+    let original = point.as_ref().map(|p| p.byte);
     let bytes = text.as_bytes();
     let mut start = 0;
     let mut copied = 0;
@@ -65,6 +79,14 @@ pub(crate) fn mask(text: &str, mode: Text) -> Cow<'_, str> {
         }
         if matches!(b, b'g' | b's') && credential(&bytes[start..end]) {
             out.push_str(&text[copied..start]);
+            if let (Some(point), Some(original)) = (point.as_deref_mut(), original) {
+                if original >= end {
+                    point.byte = point.byte - (end - start) + "[REDACTED]".len();
+                } else if original >= start {
+                    point.byte = out.len();
+                    point.exact = false;
+                }
+            }
             out.push_str("[REDACTED]");
             copied = end;
         }

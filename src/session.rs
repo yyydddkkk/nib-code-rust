@@ -18,7 +18,7 @@ use std::{
     time::Instant,
 };
 
-const SYSTEM: &str = "You are nib, a focused coding assistant. Help the user understand and improve code. You can use run for pure JavaScript computations; it has no access to the host. Do not claim to have read, changed or tested workspace files. Answer directly when no Run is needed.";
+const SYSTEM: &str = "You are nib, a focused coding assistant. Help the user understand and improve code. You can use run for pure JavaScript computations; it has no access to the host. Use rerun with a completed Run's source reference and optional exact edits to run it again from the beginning. Do not claim to have read, changed or tested workspace files. Answer directly when no Run is needed.";
 
 pub fn validate_tuning(spec: &str) -> Result<()> {
     context::Tuning::resolve(context::Family::Unknown, spec).map(|_| ())
@@ -112,18 +112,57 @@ pub enum SessionEvent<'a> {
     RunEnd {
         result: &'a sandbox::RunResult,
         output: &'a str,
+        tool_summary: &'a Value,
     },
     Usage(&'a Usage),
     Notice(&'a str),
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RunArgs {
     code: String,
-    // Removed per-Run effort scheduling remains inert for legacy callers.
-    #[serde(default, rename = "effort")]
-    _effort: Option<serde_json::Value>,
+    cwd: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RerunArgs {
+    base: String,
+    #[serde(default)]
+    edits: Vec<RunEdit>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunEdit {
+    old_text: String,
+    new_text: String,
+}
+
+fn patch_source(mut code: String, edits: &[RunEdit]) -> Result<String, String> {
+    for (index, edit) in edits.iter().enumerate() {
+        let reason = if edit.old_text.is_empty() {
+            "old_text is empty"
+        } else if let Some(start) = code.find(&edit.old_text) {
+            // Check overlapping matches as well as disjoint matches.
+            if code[start + edit.old_text.chars().next().unwrap().len_utf8()..]
+                .contains(&edit.old_text)
+            {
+                "old_text matched more than once"
+            } else {
+                code.replace_range(start..start + edit.old_text.len(), &edit.new_text);
+                continue;
+            }
+        } else {
+            "old_text did not match"
+        };
+        return Err(format!(
+            "error: edit {} of {}: {reason}; each edit searches the source after earlier edits",
+            index + 1,
+            edits.len()
+        ));
+    }
+    Ok(code)
 }
 
 // Distinguish a failed durable append from an ineffective summary. A
@@ -386,6 +425,20 @@ impl<P: Provider> Session<P> {
                 for message in messages.as_array_mut().unwrap() {
                     if message["role"] == "assistant" {
                         message.as_object_mut().unwrap().remove("step_effort");
+                    }
+                    if message["role"] == "tool"
+                        && let Some(run) = record["run_results"].as_array().and_then(|runs| {
+                            runs.iter()
+                                .find(|run| run["tool_call_id"] == message["tool_call_id"])
+                        })
+                    {
+                        message["run_ok"] = run["ok"].clone();
+                        message["tool_summary"] = run["tool_summary"].clone();
+                        for key in ["executed_source", "run_cwd"] {
+                            if let Some(value) = run.get(key) {
+                                message[key] = value.clone();
+                            }
+                        }
                     }
                 }
             }
@@ -785,6 +838,9 @@ impl<P: Provider> Session<P> {
             let mut tools = Vec::new();
             let mut run_ms = 0;
             let mut output_bytes = 0;
+            let mut tool_bytes = 0;
+            let mut call_records = Vec::new();
+            let mut calls_omitted = 0;
             let mut output_tokens = 0u64;
             let mut recording_id = if self.record_tools && !tool_calls.is_empty() {
                 self.log.as_mut().and_then(log::Log::recording_id)
@@ -795,12 +851,33 @@ impl<P: Provider> Session<P> {
             let mut recorded = Vec::new();
             for (index, call) in tool_calls.iter().enumerate() {
                 ensure!(!cancel.load(Ordering::Acquire), "Canceled");
-                if let Ok(args) = serde_json::from_str::<RunArgs>(&call.function.arguments) {
-                    on_event(SessionEvent::RunStart(&args.code));
+                let resolved = resolve_run(call, self.log.as_ref())?;
+                let mut source = None;
+                if let Ok(run) = &resolved {
+                    let mut row = json!({"step":step,"run":index,"code":run.code,
+                        "arguments":call.function.arguments,"failed":false});
+                    if let Some(base) = &run.base {
+                        row["base"] = json!(base);
+                    }
+                    if let Some(cwd) = &run.cwd {
+                        row["cwd"] = json!(cwd);
+                    }
+                    if let Some(log) = &mut self.log {
+                        log.append(json!({"source":row}))?;
+                    }
+                    source = Some(row);
+                    on_event(SessionEvent::RunStart(&run.code));
                 }
                 let run_start = Instant::now();
                 let start_ms = recording_id.as_ref().map(|_| log::now_ms());
-                let (mut result, owned) = execute(call, cancel.clone(), self.run_output_bytes);
+                let (mut result, owned) = execute(
+                    resolved
+                        .as_ref()
+                        .map(|run| run.code.as_str())
+                        .map_err(String::as_str),
+                    cancel.clone(),
+                    self.run_output_bytes,
+                );
                 if let (Some(log), Some(owned)) = (&self.log, &owned)
                     && owned.needs_archive(&result)
                 {
@@ -810,13 +887,13 @@ impl<P: Provider> Session<P> {
                     let saved = (|| -> Result<Option<sandbox::RunResult>> {
                         let path = context::evidence_path(&log.output_directory()?, &text);
                         let label = if partial {
-                            "full output (prefix)"
+                            "full output (first 16 MiB)"
                         } else {
                             "full output"
                         };
                         let reference = format!("[{label}: {}]", path.display());
                         let Some(preview) =
-                            owned.preview_with_reference(self.run_output_bytes, &reference)
+                            owned.session_preview(self.run_output_bytes, Some(&reference))
                         else {
                             return Ok(None);
                         };
@@ -830,7 +907,17 @@ impl<P: Provider> Session<P> {
                         }
                     }
                 }
-                let mut content = serde_json::to_string(&result)?;
+                let failed = owned
+                    .as_ref()
+                    .is_some_and(|record| *record.end() == sandbox::End::Error);
+                let mut content = result.session_display(owned.is_some() && !result.ok);
+                if let (Some(log), Some(source)) = (&mut self.log, &mut source) {
+                    source["failed"] = json!(failed);
+                    log.append(json!({"source":source}))?;
+                    if failed {
+                        content.push_str(&format!("\nSource: {step}:{index} (rerun executes from the beginning; prior effects may repeat)"));
+                    }
+                }
                 let remaining = self.max_steps.map(|limit| limit - n);
                 let countdown = remaining
                     .filter(|left| *left <= 3)
@@ -840,15 +927,35 @@ impl<P: Provider> Session<P> {
                 }
                 let bytes = content.len() as u64;
                 let ms = elapsed(run_start);
-                let mut display = result.display();
-                if let Some(marker) = &countdown {
-                    display.push_str(marker);
+                let available = sandbox::MAX_CALL_RECORDS.saturating_sub(call_records.len());
+                let summary = owned
+                    .as_ref()
+                    .map(|record| record.tool_summary(available))
+                    .unwrap_or_else(|| json!({"counts":[],"omitted":0,"failures":0,"files":[]}));
+                let run_tool_bytes =
+                    owned.as_ref().map_or(0, sandbox::RunRecord::tool_bytes) as u64;
+                let mut omitted = 0;
+                if let Some(owned) = &owned {
+                    let observations = owned.call_records(index);
+                    let retained = available.min(observations.len());
+                    omitted = owned.calls_omitted() + observations.len() - retained;
+                    call_records.extend(observations.into_iter().take(retained));
+                    calls_omitted += omitted;
                 }
                 on_event(SessionEvent::RunEnd {
                     result: &result,
-                    output: &display,
+                    output: &content,
+                    tool_summary: &summary,
                 });
-                let mut record = json!({"tool_call_id":call.id,"ok":result.ok,"run_ms":ms,"tool_bytes":0,"output_bytes":bytes,"calls_omitted":0});
+                let mut record = json!({"tool_call_id":call.id,"ok":result.ok,"run_ms":ms,"tool_bytes":run_tool_bytes,"output_bytes":bytes,"calls_omitted":omitted,"tool_summary":summary});
+                if let Ok(run) = &resolved {
+                    if run.base.is_some() {
+                        record["executed_source"] = json!(run.code);
+                    }
+                    if let Some(cwd) = &run.cwd {
+                        record["run_cwd"] = json!(cwd);
+                    }
+                }
                 if let Some(remaining) = remaining {
                     record["remaining_steps"] = json!(remaining);
                 }
@@ -878,6 +985,7 @@ impl<P: Provider> Session<P> {
                 }
                 results.push(record);
                 run_ms += ms;
+                tool_bytes += run_tool_bytes;
                 output_bytes += bytes;
                 output_tokens = output_tokens.saturating_add(bytes / 3 + 1);
                 tools.push(Message::Tool {
@@ -904,7 +1012,7 @@ impl<P: Provider> Session<P> {
             };
             let mut record = json!({"usage":reply.usage,"turn_step":n,"effort":self.effort,
                 "ms":elapsed(start),"model_ms":model_ms,"run_ms":run_ms,"attempts":attempts.max(1),
-                "tool_bytes":0,"output_bytes":output_bytes,"run_results":results,"calls":[],"calls_omitted":0,
+                "tool_bytes":tool_bytes,"output_bytes":output_bytes,"run_results":results,"calls":call_records,"calls_omitted":calls_omitted,
                 "deliveries":[]});
             log::step_metrics(&mut record, &reports);
             self.publish(*committed, record)?;
@@ -916,6 +1024,7 @@ impl<P: Provider> Session<P> {
             stats.steps += 1;
             stats.timing.model_ms += model_ms;
             stats.timing.run_ms += run_ms;
+            stats.timing.tool_bytes += tool_bytes;
             stats.timing.output_bytes += output_bytes;
             add_usage(&mut stats.usage, &reply.usage);
             on_event(SessionEvent::Usage(&stats.usage));
@@ -930,22 +1039,111 @@ impl<P: Provider> Session<P> {
     }
 }
 
+struct ResolvedRun {
+    code: String,
+    base: Option<String>,
+    cwd: Option<String>,
+}
+
+fn resolve_cwd(
+    log: Option<&log::Log>,
+    requested: Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    let error = || {
+        format!(
+            "error: cannot use Run cwd {}: InvalidDirectory",
+            serde_json::json!(requested)
+        )
+    };
+    let root = if let Some(root) = log.and_then(|log| log.header["cwd"].as_str()) {
+        PathBuf::from(root)
+    } else {
+        std::env::current_dir().map_err(|_| error())?
+    };
+    if requested.is_empty() || requested.contains('\0') {
+        return Err(error());
+    }
+    let path = std::fs::canonicalize(root.join(&requested)).map_err(|_| error())?;
+    if !path.is_dir() {
+        return Err(error());
+    }
+    Ok(Some(path.to_str().ok_or_else(error)?.to_owned()))
+}
+
+fn resolve_run(call: &ToolCall, log: Option<&log::Log>) -> Result<Result<ResolvedRun, String>> {
+    Ok(match (call.kind.as_str(), call.function.name.as_str()) {
+        ("function" | "custom", "run") => serde_json::from_str::<RunArgs>(&call.function.arguments)
+            .map_err(|_| "error: expected Run arguments {code: string, cwd?: string}".into())
+            .and_then(|args| {
+                let requested = if call.kind == "custom" {
+                    args.code
+                        .lines()
+                        .next()
+                        .and_then(|line| line.strip_prefix("// @cwd:"))
+                        .map(|value| {
+                            serde_json::from_str::<String>(value).map_err(|_| {
+                                "error: expected a JSON string after // @cwd:".to_owned()
+                            })
+                        })
+                        .transpose()?
+                } else {
+                    args.cwd
+                };
+                let cwd = resolve_cwd(log, requested)?;
+                Ok(ResolvedRun {
+                    code: args.code,
+                    base: None,
+                    cwd,
+                })
+            }),
+        ("function", "rerun") => {
+            let Ok(args) = serde_json::from_str::<RerunArgs>(&call.function.arguments) else {
+                return Ok(Err("error: expected {base: string, edits?: [{old_text: string, new_text: string}]}".into()));
+            };
+            let Some(source) = log
+                .map(|log| log.find_source(&args.base))
+                .transpose()?
+                .flatten()
+            else {
+                return Ok(Err("error: base source unavailable in this Session".into()));
+            };
+            let original = source.cwd;
+            let cwd = match resolve_cwd(log, original.clone()) {
+                Ok(cwd) if cwd == original => cwd,
+                Ok(_) => {
+                    return Ok(Err(
+                        "error: original Run cwd no longer resolves to the same directory".into(),
+                    ));
+                }
+                Err(error) => return Ok(Err(error)),
+            };
+            patch_source(source.code, &args.edits).map(|code| ResolvedRun {
+                code,
+                base: Some(args.base),
+                cwd,
+            })
+        }
+        _ => Err("error: expected run or rerun".into()),
+    })
+}
+
 fn execute(
-    call: &ToolCall,
+    code: Result<&str, &str>,
     cancel: Arc<AtomicBool>,
     budget: usize,
 ) -> (sandbox::RunResult, Option<sandbox::RunRecord>) {
-    let args = if matches!(call.kind.as_str(), "function" | "custom") && call.function.name == "run"
-    {
-        serde_json::from_str::<RunArgs>(&call.function.arguments)
-            .map_err(|_| "invalid Run arguments")
-    } else {
-        Err("unknown tool")
-    };
-    match args {
-        Ok(args) => {
-            let record = sandbox::run(&args.code, cancel);
-            (record.preview_with_budget(budget), Some(record))
+    match code {
+        Ok(code) => {
+            let record = sandbox::run(code, cancel);
+            (
+                record
+                    .session_preview(budget, None)
+                    .expect("unreferenced preview"),
+                Some(record),
+            )
         }
         Err(error) => (
             sandbox::RunResult {
@@ -955,6 +1153,7 @@ fn execute(
                 error: Some(error.into()),
                 truncated: false,
                 full_output: None,
+                stopped: None,
             },
             None,
         ),

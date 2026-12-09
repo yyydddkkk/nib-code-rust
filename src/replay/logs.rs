@@ -299,11 +299,11 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
             }
             if let Some(v) = meta.get("output_policy") {
                 r.policy = v.as_u64().context("InvalidReplayLog")?;
-                ensure!(r.policy <= 2, "InvalidReplayLog");
+                ensure!(r.policy <= 3, "InvalidReplayLog");
             }
             if let Some(pure) = meta.get("rust_pure") {
                 ensure!(
-                    r.entries.is_empty() && matches!(r.policy, 0 | 2),
+                    r.entries.is_empty() && matches!(r.policy, 0 | 2 | 3),
                     "InvalidReplayLog: invalid pure recording"
                 );
                 let pure: PureRecording = serde_json::from_value(pure.clone())?;

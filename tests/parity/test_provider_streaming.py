@@ -507,7 +507,7 @@ class ProviderStreamingTests(StreamIdleTests, unittest.TestCase):
         self.assertNotIn("thinking", body)
         for message in body["messages"]:
             self.assertNotIn(None, message.values(), message)
-        self.assertEqual([tool["function"]["name"] for tool in body["tools"]], ["run"])
+        self.assertEqual([tool["function"]["name"] for tool in body["tools"]], ["run", "rerun"])
 
     def test_chat_completion_consistency(self):
         example = 'Quoted example: <｜DSML｜tool_calls><｜DSML｜invoke name="run">console.log("example")</｜DSML｜invoke></｜DSML｜tool_calls>'

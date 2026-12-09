@@ -265,6 +265,8 @@ Run python3 scripts/migrate.py check. Report changed files, tests and remaining 
                               "provider::transport::tests::native_pending_tcp_connect_cancellation_releases_socket",
                               "--", "--ignored", "--exact", "--test-threads=1"], build_env)
             self.command(["cargo", "build", "--locked"], build_env)
+            if "tests/parity/test_sandbox_run.py" in gates:
+                self.command(["cargo","build","--locked","--example","bench_record","--example","bench_scheduler"], build_env)
             release_gate = "tests/parity/test_cli_release.py"
             if release_gate in gates:
                 self.command(["cargo", "build", "--locked", "--release"], build_env)
