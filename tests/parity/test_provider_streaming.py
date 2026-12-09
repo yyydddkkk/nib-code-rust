@@ -477,7 +477,7 @@ class ProviderStreamingTests(StreamIdleTests, unittest.TestCase):
                     self.assertNotIn("reasoning_effort", body)
                 else:
                     self.assertEqual(body["reasoning_effort"], effort)
-                if effort == "default":
+                if effort == "default" or (implicit and effort!="off"):
                     self.assertNotIn("thinking", body)
                 else:
                     self.assertEqual(body["thinking"], {"type": "disabled" if effort == "off" else "enabled"})

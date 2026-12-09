@@ -6,7 +6,7 @@ mod tests;
 use crate::auth::{Credential, Lookup, Store};
 use anyhow::{Context, Result, bail, ensure};
 pub use catalog::Protocol;
-pub use persist::{add_endpoint, save_codex_reuse, save_effort, save_model};
+pub use persist::{add_endpoint, save_codex_fast, save_codex_reuse, save_effort, save_model};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -81,9 +81,14 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<String>> {
     let mut data = Vec::new();
     file.take(FILE_CAP + 1).read_to_end(&mut data)?;
     ensure!(data.len() as u64 <= FILE_CAP, "File exceeds 1 MiB");
-    Ok(Some(
-        String::from_utf8(data).map_err(|_| anyhow::anyhow!("Invalid UTF-8 file"))?,
-    ))
+    Ok(Some(String::from_utf8(data).map_err(|error| {
+        let line = error.as_bytes()[..error.utf8_error().valid_up_to()]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count()
+            + 1;
+        anyhow::anyhow!("{}:{line}: invalid UTF-8", path.display())
+    })?))
 }
 pub(crate) fn atomic_write(path: &Path, data: &[u8], secret: bool) -> Result<()> {
     ensure!(data.len() as u64 <= FILE_CAP, "File exceeds 1 MiB");
@@ -335,8 +340,57 @@ fn env_name(name: &str) -> bool {
             .enumerate()
             .all(|(i, c)| c.is_ascii_alphabetic() || c == b'_' || (i > 0 && c.is_ascii_digit()))
 }
-fn settings(value: toml::Value, id: &str, custom: bool) -> Result<Settings> {
-    let table = value.as_table().context("Expected provider table")?;
+fn config_error(text: &str, path: &[&str], message: impl std::fmt::Display) -> anyhow::Error {
+    // Parse source spans only on error; never include parser input or values.
+    let offset = toml_edit::Document::parse(text)
+        .ok()
+        .and_then(|doc| {
+            let mut item = doc.as_item();
+            for key in path {
+                item = item.as_table_like()?.get(key)?;
+            }
+            item.span().map(|span| span.start)
+        })
+        .unwrap_or(0);
+    let line = text.as_bytes()[..offset.min(text.len())]
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .count()
+        + 1;
+    anyhow::anyhow!("config.toml:{line}: {message}")
+}
+fn secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase().replace('-', "_");
+    [
+        "api_key",
+        "apikey",
+        "token",
+        "secret",
+        "password",
+        "credential",
+        "authorization",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+}
+const SECRET_GUIDANCE: &str = "secrets are not allowed; use NIB_API_KEY or DEEPSEEK_API_KEY (Codex uses CODEX_HOME/auth.json)";
+
+fn settings(value: toml::Value, id: &str, custom: bool, text: &str) -> Result<Settings> {
+    let base = if custom {
+        vec!["providers", id]
+    } else {
+        vec![id]
+    };
+    let problem = |key: &str, message: &str| {
+        let mut path = base.clone();
+        if !key.is_empty() {
+            path.push(key);
+        }
+        config_error(text, &path, message)
+    };
+    let table = value
+        .as_table()
+        .ok_or_else(|| problem("", "Expected provider table"))?;
     let mut allowed = vec!["model", "base_url", "context_window"];
     if custom {
         allowed.extend(["protocol", "api_key_env", "vision", "max_output"]);
@@ -344,27 +398,64 @@ fn settings(value: toml::Value, id: &str, custom: bool) -> Result<Settings> {
     if id == "codex" {
         allowed.extend(["transport", "run_tool", "reasoning_summary", "fast"]);
     }
-    ensure!(
-        table.keys().all(|key| allowed.contains(&key.as_str())),
-        "Unknown provider key (secrets are not allowed)"
-    );
-    let s: Settings = decode(value, "provider")?;
-    ensure!(
-        s.context_window != Some(0) && s.max_output != Some(0),
-        "Context window and max_output must be positive"
-    );
-    if custom {
-        ensure!(
-            s.protocol.is_some()
-                && s.base_url.as_ref().is_some_and(|s| !s.is_empty())
-                && s.model.as_ref().is_some_and(|s| !s.is_empty())
-                && s.context_window.is_some(),
-            "Custom provider requires protocol, base_url, model and context_window"
-        );
-        ensure!(
-            s.api_key_env.as_deref().is_none_or(env_name),
-            "Invalid api_key_env name"
-        );
+    for (key, value) in table {
+        if !allowed.contains(&key.as_str()) {
+            return Err(problem(
+                key,
+                if secret_key(key) {
+                    SECRET_GUIDANCE
+                } else {
+                    "unknown provider key"
+                },
+            ));
+        }
+        match key.as_str() {
+            "context_window" | "max_output" => {
+                let n = value
+                    .as_integer()
+                    .ok_or_else(|| problem(key, "must be an integer"))?;
+                if n <= 0 || (key == "max_output" && u32::try_from(n).is_err()) {
+                    return Err(problem(key, "must be a positive integer within range"));
+                }
+            }
+            "vision" | "fast" => {
+                if !value.is_bool() {
+                    return Err(problem(key, "must be a boolean"));
+                }
+            }
+            _ => {
+                if !value.is_str() {
+                    return Err(problem(key, "must be a string"));
+                }
+            }
+        }
+        let valid = match key.as_str() {
+            "protocol" => matches!(
+                value.as_str(),
+                Some("responses" | "chat_completions" | "anthropic_messages")
+            ),
+            "transport" => matches!(value.as_str(), Some("websocket" | "sse")),
+            "run_tool" => matches!(value.as_str(), Some("custom" | "function")),
+            "reasoning_summary" => matches!(value.as_str(), Some("off" | "auto")),
+            "api_key_env" => value.as_str().is_some_and(env_name),
+            _ => true,
+        };
+        if !valid {
+            return Err(problem(key, "invalid provider value"));
+        }
+    }
+    let s: Settings =
+        decode(value, "provider").map_err(|_| problem("", "Invalid provider configuration"))?;
+    if custom
+        && !(s.protocol.is_some()
+            && s.base_url.as_ref().is_some_and(|s| !s.is_empty())
+            && s.model.as_ref().is_some_and(|s| !s.is_empty())
+            && s.context_window.is_some())
+    {
+        return Err(problem(
+            "",
+            "Custom provider requires protocol, base_url, model and context_window",
+        ));
     }
     Ok(s)
 }
@@ -384,14 +475,27 @@ impl FileConfig {
                         + 1
                 })
                 .unwrap_or(1);
-            anyhow::anyhow!("Invalid TOML configuration at line {line}")
+            anyhow::anyhow!("config.toml:{line}: Invalid TOML configuration")
         })?;
         let mut out = Self::default();
         for (key, value) in table {
+            let problem = |message: &str| config_error(text, &[&key], message);
             match key.as_str() {
-                "provider" => out.provider = Some(decode(value, "provider")?),
+                "provider" => {
+                    out.provider = Some(
+                        value
+                            .as_str()
+                            .ok_or_else(|| problem("must be a string"))?
+                            .to_owned(),
+                    )
+                }
                 "reuse_codex_cli" => out.reuse_codex_cli = decode(value, "reuse_codex_cli")?,
-                "effort" => out.effort = Some(Effort::parse(&decode::<String>(value, "effort")?)?),
+                "effort" => {
+                    out.effort = Some(
+                        Effort::parse(value.as_str().ok_or_else(|| problem("must be a string"))?)
+                            .map_err(|_| problem("invalid effort"))?,
+                    )
+                }
                 "ui" => {
                     out.simple = match value.as_str() {
                         Some("simple") => true,
@@ -404,42 +508,145 @@ impl FileConfig {
                     ensure!(!cmd.trim().is_empty(), "open must not be empty");
                     out.open = Some(cmd);
                 }
-                "limits" => out.limits = decode(value, "limits")?,
+                "limits" => {
+                    let fields = value
+                        .as_table()
+                        .ok_or_else(|| problem("Expected limits table"))?;
+                    for (field, value) in fields {
+                        let error = |message| config_error(text, &["limits", field], message);
+                        if !matches!(
+                            field.as_str(),
+                            "llm_concurrency"
+                                | "llm_calls_per_run"
+                                | "llm_input_kib"
+                                | "agent_concurrency"
+                                | "max_steps"
+                                | "stream_idle_timeout_s"
+                                | "stream_content_timeout_s"
+                                | "request_timeout_s"
+                                | "run_background_after_ms"
+                                | "run_output_bytes"
+                        ) {
+                            return Err(error(if secret_key(field) {
+                                SECRET_GUIDANCE
+                            } else {
+                                "unknown limits key"
+                            }));
+                        }
+                        if !value.is_integer() {
+                            return Err(error("must be an integer"));
+                        }
+                        if value.as_integer().is_some_and(|n| n <= 0) {
+                            return Err(error("must be a positive integer"));
+                        }
+                    }
+                    out.limits = decode(value, "limits")
+                        .map_err(|_| problem("Invalid limits configuration"))?;
+                }
                 "skills" => out.skills = decode(value, "skills")?,
                 "plugins" => out.plugins = decode(value, "plugins")?,
-                "hooks" => out.hooks = decode(value, "hooks")?,
-                "sandbox" => out.sandbox = decode(value, "sandbox")?,
+                "hooks" => {
+                    let fields = value
+                        .as_table()
+                        .ok_or_else(|| problem("Expected hooks table"))?;
+                    for (field, value) in fields {
+                        if !matches!(field.as_str(), "after_edit" | "turn_end") {
+                            return Err(config_error(text, &["hooks", field], "unknown hooks key"));
+                        }
+                        if !value
+                            .as_array()
+                            .is_some_and(|items| items.iter().all(|item| item.is_str()))
+                        {
+                            return Err(config_error(
+                                text,
+                                &["hooks", field],
+                                "must be an array of strings",
+                            ));
+                        }
+                    }
+                    out.hooks = decode(value, "hooks")
+                        .map_err(|_| problem("Invalid hooks configuration"))?;
+                }
+                "sandbox" => {
+                    let fields = value
+                        .as_table()
+                        .ok_or_else(|| problem("Expected sandbox table"))?;
+                    for (field, value) in fields {
+                        let error = |message| config_error(text, &["sandbox", field], message);
+                        match field.as_str() {
+                            "mode" if !matches!(value.as_str(), Some("off" | "workspace")) => {
+                                return Err(error("mode must be off or workspace"));
+                            }
+                            "writable"
+                                if !value.as_array().is_some_and(|items| {
+                                    items.iter().all(|item| item.is_str())
+                                }) =>
+                            {
+                                return Err(error("must be an array of strings"));
+                            }
+                            "mode" | "writable" => {}
+                            _ => return Err(error("unknown sandbox key")),
+                        }
+                    }
+                    out.sandbox = decode(value, "sandbox")
+                        .map_err(|_| problem("Invalid sandbox configuration"))?;
+                }
                 "mcp" => {
                     ensure!(value.is_table(), "Invalid MCP configuration");
                     out.mcp = Some(value);
                 }
                 "providers" => {
                     for (id, value) in value.as_table().context("Expected providers table")? {
-                        endpoint_id(id)?;
+                        endpoint_id(id)
+                            .map_err(|error| config_error(text, &["providers", id], error))?;
                         out.providers
-                            .push((id.clone(), settings(value.clone(), id, true)?));
+                            .push((id.clone(), settings(value.clone(), id, true, text)?));
                     }
                 }
                 id if catalog::definition(id).is_some() => out
                     .providers
-                    .push((key.clone(), settings(value, id, false)?)),
-                _ => bail!("Unknown configuration key or section (secrets are not allowed)"),
+                    .push((key.clone(), settings(value, id, false, text)?)),
+                _ => {
+                    return Err(problem(if secret_key(&key) {
+                        SECRET_GUIDANCE
+                    } else if value.is_table() {
+                        "unknown section"
+                    } else {
+                        "unknown top-level key"
+                    }));
+                }
             }
         }
-        out.limits.validate()?;
-        if let Some(id) = &out.provider {
-            ensure!(
-                catalog::definition(id).is_some() || out.settings(id).is_some(),
-                "Unknown configured provider"
-            );
+        out.limits.validate().map_err(|error| {
+            let message = error.to_string();
+            config_error(
+                text,
+                &["limits", message.split_whitespace().next().unwrap_or("")],
+                &message,
+            )
+        })?;
+        if let Some(id) = &out.provider
+            && catalog::definition(id).is_none()
+            && out.settings(id).is_none()
+        {
+            return Err(config_error(
+                text,
+                &["provider"],
+                "provider must be a known built-in or configured service",
+            ));
         }
-        ensure!(
-            out.sandbox
-                .writable
-                .iter()
-                .all(|p| Path::new(p).is_absolute() || p == "~" || p.starts_with("~/")),
-            "Writable paths must be absolute or start with ~/"
-        );
+        if !out
+            .sandbox
+            .writable
+            .iter()
+            .all(|p| Path::new(p).is_absolute() || p == "~" || p.starts_with("~/"))
+        {
+            return Err(config_error(
+                text,
+                &["sandbox", "writable"],
+                "Writable paths must be absolute or start with ~/",
+            ));
+        }
         Ok(out)
     }
     pub fn load(home: &Path) -> Result<Self> {
@@ -447,7 +654,14 @@ impl FileConfig {
         let text = read_optional(&path)
             .with_context(|| format!("Cannot read {}", path.display()))?
             .unwrap_or_default();
-        Self::parse(&text).with_context(|| format!("Invalid configuration in {}", path.display()))
+        Self::parse(&text).map_err(|error| {
+            let detail = error.to_string();
+            if let Some(location) = detail.strip_prefix("config.toml:") {
+                anyhow::anyhow!("{}:{location}", path.display())
+            } else {
+                anyhow::anyhow!("Invalid configuration in {}: {detail}", path.display())
+            }
+        })
     }
     pub fn settings(&self, id: &str) -> Option<&Settings> {
         self.providers

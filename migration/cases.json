@@ -376,14 +376,23 @@
           "symbol": "test_codex_effort_wire"
         }
       ],
-      "note": "All nine explicit efforts, implicit default and off for both disable-capable and non-disable-capable models. Normalized Step event effort remains due with effort.step-constant / session-log; Rust currently reports requested off."
+      "note": "All nine explicit efforts, implicit default, both classes of off-model wire mapping; effective Step values now align after config-auth reconciliation. Multi-Step and persisted assertions remain due session-context/session-log."
     },
     {
       "id": "effort.precedence",
       "reference": "tests/test_effort.py",
       "owner": "provider-streaming",
       "due": "config-auth",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_effort_precedence_and_limits"
+        },
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "provider_model_catalogs_and_explicit_effort"
+        }
+      ]
     },
     {
       "id": "effort.step-constant",
@@ -537,7 +546,12 @@
       "reference": "src/provider/openai.zig",
       "owner": "provider-streaming",
       "due": "config-auth",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_custom_chat_effort_and_api_key_precedence"
+        }
+      ]
     },
     {
       "id": "openai.images",
@@ -859,7 +873,16 @@
       "reference": "src/provider.zig",
       "owner": "provider-streaming",
       "due": "config-auth",
-      "tests": []
+      "tests": [
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "logged_effort_matches_effective_protocol_and_invalid_has_no_effect"
+        },
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "provider_model_catalogs_and_explicit_effort"
+        }
+      ]
     },
     {
       "id": "provider.provider-definitions",
@@ -878,7 +901,20 @@
       "reference": "src/provider.zig",
       "owner": "provider-streaming",
       "due": "config-auth",
-      "tests": []
+      "tests": [
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "provider_model_catalogs_and_explicit_effort"
+        },
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "startup_model_entries_and_resume_isolate_provider_overrides"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_catalogs_and_credentialed_startup"
+        }
+      ]
     },
     {
       "id": "provider.vision",
@@ -1205,7 +1241,16 @@
       "reference": "src/provider/responses.zig",
       "owner": "provider-protocols",
       "due": "config-auth",
-      "tests": []
+      "tests": [
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "provider_model_catalogs_and_explicit_effort"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_catalogs_and_credentialed_startup"
+        }
+      ]
     },
     {
       "id": "anthropic.request-caching-effort",
@@ -1315,7 +1360,20 @@
       "reference": "tests/test_providers.py",
       "owner": "provider-protocols",
       "due": "config-auth",
-      "tests": []
+      "tests": [
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "custom_services_with_same_model_keep_distinct_identity_and_keyless_selection"
+        },
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "explicitly_keyless_custom_service_can_use_https_without_relaxing_tls"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_custom_protocols_keyless_and_max_output"
+        }
+      ]
     },
     {
       "id": "providers.custom-durable-resume",
@@ -1393,7 +1451,32 @@
       "reference": "tests/test_codex.py",
       "owner": "provider-protocols",
       "due": "config-auth",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_expiry_refreshes_selected_store_before_model_request"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_401_rereads_replacement_and_limits_rejected_credentials"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_401_refreshes_dated_token_in_same_attempt_on_sse_and_websocket"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_missing_and_invalid_credentials_fail_without_request"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_refresh_failure_preserves_old_store_and_redacts_diagnostic"
+        },
+        {
+          "path": "src/auth/tests.rs",
+          "symbol": "refresh_writes_to_selected_store_only"
+        }
+      ]
     },
     {
       "id": "codex.run-and-record-observations",
@@ -1642,6 +1725,335 @@
       "due": "final-parity",
       "tests": [],
       "note": "Equivalent-feature native memory and latency evidence."
+    },
+    {
+      "id": "config.parse-type-lines-and-redaction",
+      "reference": "src/config/parse.zig",
+      "owner": "config-auth",
+      "due": "config-auth",
+      "tests": [
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "configuration_diagnostics_keep_source_lines_without_echoing_values"
+        },
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "invalid_configs_fail_before_overrides_and_home_is_explicit"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_config_diagnostics_report_actual_source_line_and_do_not_echo_secrets"
+        }
+      ],
+      "note": "Native TOML parser handles syntax; exact source line and safe semantic/secret diagnostics; syntax error text retains native generic form without raw source. Standard TOML syntax and signed integer range retained."
+    },
+    {
+      "id": "config.resolve-limits-and-provider-options",
+      "reference": "src/config/resolve.zig",
+      "owner": "config-auth",
+      "due": "config-auth",
+      "tests": [
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "limits_and_provider_options_use_file_environment_and_strict_bounds"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_effort_precedence_and_limits"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_catalogs_and_credentialed_startup"
+        }
+      ]
+    },
+    {
+      "id": "config.resolve-startup-model-selection",
+      "reference": "src/config/resolve.zig",
+      "owner": "config-auth",
+      "due": "config-auth",
+      "tests": [
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "startup_model_entries_and_resume_isolate_provider_overrides"
+        },
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "custom_services_with_same_model_keep_distinct_identity_and_keyless_selection"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_catalogs_and_credentialed_startup"
+        }
+      ]
+    },
+    {
+      "id": "config.resolve-tuning-validation",
+      "reference": "src/config/resolve.zig",
+      "owner": "config-auth",
+      "due": "config-auth",
+      "tests": [
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_catalogs_and_credentialed_startup"
+        }
+      ],
+      "note": "CLI validates NIB_TUNE before model resolution; actual profile defaults/effects due session-context."
+    },
+    {
+      "id": "config.edit-model-effort-fast-endpoint",
+      "reference": "src/config/edit.zig",
+      "owner": "config-auth",
+      "due": "config-auth",
+      "tests": [
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "save_model_preserves_comments_and_resets_effort_atomically"
+        },
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "endpoint_write_is_validated_and_preserves_config_on_error"
+        },
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "effort_write_preserves_symlink_and_mode"
+        },
+        {
+          "path": "src/config/tests.rs",
+          "symbol": "codex_fast_writeback_is_scoped_and_preserves_crlf"
+        }
+      ],
+      "note": "Atomic edits with native TOML comment preservation, CRLF and no-op; addEndpoint appends only. Actual /model selection and user confirmation due tui."
+    },
+    {
+      "id": "config.legacy-chat-identity-and-key-order",
+      "reference": "src/config/edit.zig",
+      "owner": "config-auth",
+      "due": "config-auth",
+      "tests": [
+        {
+          "path": "src/auth/tests.rs",
+          "symbol": "legacy_chat_identity_and_key_precedence_are_preserved"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_custom_chat_effort_and_api_key_precedence"
+        }
+      ]
+    },
+    {
+      "id": "config.edit-extensions",
+      "reference": "src/config/edit.zig",
+      "owner": "config-auth",
+      "due": "extensions",
+      "tests": [],
+      "note": "Skill/plugin/MCP order and toggle semantics."
+    },
+    {
+      "id": "config.parse-extensions",
+      "reference": "src/config/parse.zig",
+      "owner": "config-auth",
+      "due": "extensions",
+      "tests": [],
+      "note": "MCP/skill/plugin semantic validation and order."
+    },
+    {
+      "id": "config.edit-ui",
+      "reference": "src/config/edit.zig",
+      "owner": "config-auth",
+      "due": "tui",
+      "tests": [],
+      "note": "UI preferences and /fast persistence consumer."
+    },
+    {
+      "id": "config.model-pty-selection",
+      "reference": "tests/test_model.py",
+      "owner": "config-auth",
+      "due": "tui",
+      "tests": [],
+      "note": "Catalog filtering, selecting/persisting and cancel/error paths; prior Rust TUI local/session-only selection is not yet equivalent to pinned global config mutation."
+    },
+    {
+      "id": "config.model-resume-profile",
+      "reference": "tests/test_model.py",
+      "owner": "config-auth",
+      "due": "session-context",
+      "tests": [],
+      "note": "Retained profile and tuning across selection/resume, actual logs separately session-log."
+    },
+    {
+      "id": "auth.store-roundtrip",
+      "reference": "src/auth/store.zig",
+      "owner": "config-auth",
+      "due": "config-auth",
+      "tests": [
+        {
+          "path": "src/auth/tests.rs",
+          "symbol": "store_preserves_fields_permissions_and_redacts_diagnostics"
+        },
+        {
+          "path": "src/auth/tests.rs",
+          "symbol": "codex_store_tolerates_optional_token_types_and_preserves_nested_fields"
+        },
+        {
+          "path": "src/auth/tests.rs",
+          "symbol": "refresh_writes_to_selected_store_only"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_cli_login_logout_and_redacted_errors"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_refresh_failure_preserves_old_store_and_redacts_diagnostic"
+        }
+      ]
+    },
+    {
+      "id": "auth.codex-load-precedence-and-save",
+      "reference": "src/auth/codex.zig",
+      "owner": "config-auth",
+      "due": "config-auth",
+      "tests": [
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_device_login_and_cli_fallback"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_expiry_refreshes_selected_store_before_model_request"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_missing_and_invalid_credentials_fail_without_request"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_401_rereads_replacement_and_limits_rejected_credentials"
+        },
+        {
+          "path": "src/auth/tests.rs",
+          "symbol": "refresh_writes_to_selected_store_only"
+        }
+      ]
+    },
+    {
+      "id": "auth.oauth-requests-and-claims",
+      "reference": "src/auth/oauth.zig",
+      "owner": "config-auth",
+      "due": "config-auth",
+      "tests": [
+        {
+          "path": "src/auth/tests.rs",
+          "symbol": "pkce_uses_rfc_challenge_and_rejects_nonloopback_issuer"
+        },
+        {
+          "path": "src/auth/tests.rs",
+          "symbol": "oauth_claims_and_plan_label_use_only_bounded_metadata"
+        },
+        {
+          "path": "src/auth/tests.rs",
+          "symbol": "refresh_writes_to_selected_store_only"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_browser_callback_and_cancellation"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_device_login_and_cli_fallback"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_busy_browser_port_falls_back_to_device_login"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_device_network_wait_cancels_without_saving"
+        }
+      ],
+      "note": "Actual loopback OAuth exchanges and cancellation; default known HTTPS issuer uses verified TLS in production but never contacted by tests. Strict arbitrary-issuer and malformed JWT rejection retained."
+    },
+    {
+      "id": "auth.models-request-and-list-parser",
+      "reference": "src/auth/models.zig",
+      "owner": "config-auth",
+      "due": "config-auth",
+      "tests": [
+        {
+          "path": "src/auth/models.rs",
+          "symbol": "listing_paths_headers_and_model_windows"
+        }
+      ],
+      "note": "Actual add-endpoint discovery UI due tui."
+    },
+    {
+      "id": "auth.cli-login-logout",
+      "reference": "tests/test_provider_login.py",
+      "owner": "config-auth",
+      "due": "config-auth",
+      "tests": [
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_cli_login_logout_and_redacted_errors"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_device_login_and_cli_fallback"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_browser_callback_and_cancellation"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_busy_browser_port_falls_back_to_device_login"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_codex_device_network_wait_cancels_without_saving"
+        }
+      ]
+    },
+    {
+      "id": "auth.native-development-isolation",
+      "reference": "tests/test_provider_login.py",
+      "owner": "config-auth",
+      "due": "config-auth",
+      "tests": [
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_development_home_isolation"
+        },
+        {
+          "path": "tests/parity/test_config_auth.py",
+          "symbol": "test_catalogs_and_credentialed_startup"
+        }
+      ],
+      "note": "Independent Rust default home and explicit external Codex CLI opt-in retained; no live stores were read."
+    },
+    {
+      "id": "auth.login-pty-key-entry-endpoint-discovery",
+      "reference": "tests/test_provider_login.py",
+      "owner": "config-auth",
+      "due": "tui",
+      "tests": [],
+      "note": "Fresh-install guided menu including production browser choice, masked input, list models and add endpoint, provider status, Codex usage."
+    },
+    {
+      "id": "auth.child-stored-key-inheritance",
+      "reference": "tests/test_provider_login.py",
+      "owner": "config-auth",
+      "due": "background",
+      "tests": []
+    },
+    {
+      "id": "auth.native-browser-platform",
+      "reference": "src/auth/oauth.zig",
+      "owner": "config-auth",
+      "due": "final-parity",
+      "tests": [],
+      "note": "Production login networking uses verified configured default issuer; no real provider endpoint/credentials in migration checks; native desktop/browser behavior requires separate platform evidence."
     }
   ]
 }

@@ -203,6 +203,11 @@ fn effective_config(
     effort: Option<&str>,
     session: Option<(&str, Option<&str>)>,
 ) -> Result<nib::config::Resolved> {
+    if session.is_none()
+        && let Some(spec) = env.get("NIB_TUNE")
+    {
+        session::validate_tuning(spec)?;
+    }
     use nib::{
         auth::{Lookup, Store},
         config::{Effort, FileConfig},
@@ -290,9 +295,14 @@ fn connect(
 }
 
 #[derive(Debug)]
-struct NoProvider;
+struct NoProvider {
+    codex: bool,
+}
 impl std::fmt::Display for NoProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.codex {
+            return f.write_str("Codex credentials unavailable; run nib login codex");
+        }
         let rust_alias = env::args_os().next().is_some_and(|path| {
             std::path::Path::new(&path)
                 .file_name()
@@ -317,9 +327,11 @@ fn prepare_provider(
             .parse::<http::Uri>()
             .is_ok_and(|uri| matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]")));
     if !cfg.credential.source.available() && !keyless_chat {
-        return Err(NoProvider.into());
+        return Err(NoProvider {
+            codex: cfg.provider == "codex" && env.get("NIB_PROVIDER").is_some_and(|p| p == "codex"),
+        }
+        .into());
     }
-    let effort = cfg.reasoning.chat_effort().to_owned();
     let protocol = match cfg.protocol {
         nib::config::Protocol::ChatCompletions => Protocol::ChatCompletions,
         nib::config::Protocol::Responses => Protocol::Responses,
@@ -343,14 +355,22 @@ fn prepare_provider(
         codex_websocket: matches!(cfg.codex_transport, nib::config::CodexTransport::Websocket),
         max_output: cfg.max_output,
         key_hint: cfg.key_hint().to_owned(),
+        allow_keyless: cfg.credential.source == nib::auth::Source::NoKey,
     };
     let mut provider = ChatCompletions::resolved(&cfg.base_url, cfg.model.clone(), key, wire)?;
-    // The streaming checkpoint treats an implicit effort on the legacy
-    // Chat Completions identity as enabled thinking. Keep that wire contract;
-    // the independent resolved configuration retains the original tri-state.
-    let thinking = cfg.reasoning.thinking.or_else(|| {
-        (cfg.provider == "chat_completions" && cfg.reasoning.effort.is_some()).then_some(true)
-    });
+    if cfg.provider == "codex"
+        && let Some(tokens) = cfg.credential.tokens.clone()
+    {
+        provider.configure_codex_login(
+            env.get("NIB_AUTH_ISSUER")
+                .map(String::as_str)
+                .unwrap_or(nib::auth::oauth::DEFAULT_ISSUER),
+            config::home(env)?,
+            config::codex_home(env)?,
+            tokens,
+        )?;
+    }
+    let thinking = cfg.reasoning.thinking;
     provider.configure_reasoning(
         thinking,
         if thinking == Some(false) {
@@ -360,6 +380,7 @@ fn prepare_provider(
         },
         matches!(cfg.provider.as_str(), "deepseek" | "chat_completions"),
     )?;
+    let effort = provider.logged_effort().to_owned();
     provider.set_limits(Limits {
         idle: Duration::from_secs(cfg.limits.stream_idle_timeout_s),
         content: Duration::from_secs(cfg.limits.stream_content_timeout_s),

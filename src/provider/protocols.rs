@@ -121,6 +121,9 @@ impl Decoder {
         })?;
         match self {
             Self::Responses(r) => {
+                if p.wire.provider != "codex" {
+                    return r.push(v, p, clock, emit);
+                }
                 let event = v["type"]
                     .as_str()
                     .filter(|s| {
@@ -133,7 +136,6 @@ impl Decoder {
                 let event = safe_detail(event, p);
                 let index = v["output_index"].as_u64().unwrap_or(0);
                 let result = r.push(v, p, clock, emit).map_err(|failure| {
-                    if p.wire.provider != "codex" { return failure; }
                     match failure.error_name {
                         "InvalidResponse" if index>256 => Failure::retry(format!("InvalidResponse: Codex event={event}, output_index={index}")).named("InvalidResponse"),
                         "InvalidResponse" => r.decode_failure(),
@@ -495,12 +497,20 @@ pub(super) fn retry_delay_ms(message: &str) -> Option<u64> {
 
 fn safe_detail(s: &str, p: &ChatCompletions) -> String {
     let mut text = s.to_owned();
-    for secret in [p.key.as_deref(), p.wire.account_id.as_deref()]
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_empty())
+    let active = p.codex_login.as_ref().map(|login| login.tokens.borrow());
+    for secret in [
+        p.key.as_deref(),
+        p.wire.account_id.as_deref(),
+        active.as_ref().map(|tokens| tokens.access_token.as_str()),
+        active.as_ref().map(|tokens| tokens.account_id.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty())
     {
-        text = text.replace(secret, "[redacted]");
+        if text.contains(secret) {
+            text = text.replace(secret, "[redacted]");
+        }
     }
     let mut clipped = String::new();
     for c in text.chars().filter(|c| !c.is_control()) {

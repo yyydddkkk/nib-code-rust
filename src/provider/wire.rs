@@ -183,27 +183,7 @@ fn responses(
     if !p.wire.cache_key.is_empty() {
         body["prompt_cache_key"] = json!(p.wire.cache_key);
     }
-    let requested_effort = if summary_tokens.is_some() || p.thinking == Some(false) {
-        "off"
-    } else if p.effort == "default" && p.thinking == Some(true) {
-        "medium"
-    } else {
-        p.effort.as_str()
-    };
-    let effort = match requested_effort {
-        "default" => None,
-        "off" | "none" | "minimal" if p.wire.provider == "xai" => None,
-        "off"
-            if matches!(
-                p.model.as_str(),
-                "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.1-sol" | "gpt-6-astra"
-            ) =>
-        {
-            Some("low")
-        }
-        "off" => Some("none"),
-        v => Some(v),
-    };
+    let effort = responses_effort(p, summary_tokens.is_some());
     if let Some(effort) = effort {
         body["reasoning"]["effort"] = json!(effort);
     }
@@ -216,6 +196,30 @@ fn responses(
     Ok(body)
 }
 
+fn responses_effort(p: &ChatCompletions, summary: bool) -> Option<&str> {
+    let requested_effort = if summary || p.thinking == Some(false) {
+        "off"
+    } else if p.effort == "default" && p.thinking == Some(true) {
+        "medium"
+    } else {
+        p.effort.as_str()
+    };
+    match requested_effort {
+        "default" => None,
+        "off" | "none" | "minimal" if p.wire.provider == "xai" => None,
+        "off"
+            if matches!(
+                p.model.as_str(),
+                "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.1-sol" | "gpt-6-astra"
+            ) =>
+        {
+            Some("low")
+        }
+        "off" => Some("none"),
+        v => Some(v),
+    }
+}
+
 fn family(model: &str, name: &str) -> bool {
     model == name
         || model.strip_prefix(name).is_some_and(|suffix| {
@@ -225,13 +229,7 @@ fn family(model: &str, name: &str) -> bool {
         })
 }
 
-fn anthropic(
-    p: &ChatCompletions,
-    messages: &[Message],
-    tool: &Value,
-    mode: RequestMode,
-) -> Result<Value> {
-    let summary_tokens = mode.summary_tokens();
+fn anthropic_capabilities(p: &ChatCompletions) -> (bool, bool, bool) {
     let is = |names: &[&str]| names.iter().any(|n| family(&p.model, n));
     let managed_family = is(&[
         "claude-opus-5",
@@ -258,20 +256,63 @@ fn anthropic(
         "claude-mythos-5",
         "claude-mythos-5-1",
     ]);
-    let requested_effort = if summary_tokens.is_some() || p.thinking == Some(false) {
+    (managed_family, adaptive, cannot_disable)
+}
+
+fn anthropic_effort(
+    p: &ChatCompletions,
+    summary: bool,
+    adaptive: bool,
+    cannot_disable: bool,
+) -> Option<&str> {
+    let requested_effort = if summary || p.thinking == Some(false) {
         "off"
     } else if p.effort == "default" && p.thinking == Some(true) {
         "high"
     } else {
         p.effort.as_str()
     };
-    let effort = match requested_effort {
+    match requested_effort {
         "default" => None,
         "off" | "none" => Some(if cannot_disable { "low" } else { "off" }),
         "minimal" if adaptive => Some("low"),
-        "xhigh" if is(&["claude-opus-4-6", "claude-sonnet-4-6"]) => Some("high"),
+        "xhigh"
+            if ["claude-opus-4-6", "claude-sonnet-4-6"]
+                .iter()
+                .any(|n| family(&p.model, n)) =>
+        {
+            Some("high")
+        }
         v => Some(v),
-    };
+    }
+}
+
+pub(super) fn logged_effort(p: &ChatCompletions) -> &str {
+    match p.wire.protocol {
+        Protocol::ChatCompletions => {
+            if p.thinking == Some(false) {
+                "off"
+            } else {
+                p.effort.as_str()
+            }
+        }
+        Protocol::Responses => responses_effort(p, false).unwrap_or("default"),
+        Protocol::AnthropicMessages => {
+            let (_, adaptive, cannot_disable) = anthropic_capabilities(p);
+            anthropic_effort(p, false, adaptive, cannot_disable).unwrap_or("default")
+        }
+    }
+}
+
+fn anthropic(
+    p: &ChatCompletions,
+    messages: &[Message],
+    tool: &Value,
+    mode: RequestMode,
+) -> Result<Value> {
+    let summary_tokens = mode.summary_tokens();
+    let (managed_family, adaptive, cannot_disable) = anthropic_capabilities(p);
+    let effort = anthropic_effort(p, summary_tokens.is_some(), adaptive, cannot_disable);
     let managed = managed_family && effort.is_some_and(|e| e != "off");
     let ephemeral = json!({"type":"ephemeral"});
     let mut system = Vec::new();

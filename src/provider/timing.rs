@@ -330,6 +330,10 @@ impl<'a> Clock<'a> {
     pub(super) fn fallback_to_sse(&self) {
         self.clear_arguments();
         self.transport.set("sse");
+        self.restart_header_monitor();
+    }
+
+    pub(super) fn restart_header_monitor(&self) {
         self.state.0.lock().unwrap().monitoring = false;
     }
 

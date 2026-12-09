@@ -21,6 +21,10 @@ use std::{
 const MAX_STEPS: usize = 16;
 const SYSTEM: &str = "You are nib, a focused coding assistant. Help the user understand and improve code. You can use run for pure JavaScript computations; it has no access to the host. Do not claim to have read, changed or tested workspace files. Answer directly when no Run is needed.";
 
+pub fn validate_tuning(spec: &str) -> Result<()> {
+    context::Tuning::resolve(context::Family::Unknown, spec).map(|_| ())
+}
+
 pub struct Settings {
     pub home: PathBuf,
     pub cwd: PathBuf,

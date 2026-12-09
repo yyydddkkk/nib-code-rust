@@ -36,6 +36,133 @@ fn provider_model_catalogs_and_explicit_effort() {
             assert_eq!(cfg.reasoning.effort, Some(Effort::High));
         }
     }
+    let codex = catalog::definition("codex").unwrap();
+    assert_eq!(
+        codex
+            .models
+            .iter()
+            .map(|m| (m.id, m.context_window, m.can_disable_reasoning))
+            .collect::<Vec<_>>(),
+        [
+            ("gpt-6.2-sol", 500000, false),
+            ("gpt-6.2-astra", 272000, false),
+            ("gpt-6.1-terra", 500000, true),
+            ("gpt-6.1-sol", 500000, false),
+            ("gpt-6-astra", 272000, false),
+            ("gpt-6-sol", 272000, true),
+            ("gpt-6-luna", 272000, true),
+            ("gpt-5.6-luna", 272000, true),
+            ("gpt-5.6-sol", 272000, true),
+            ("gpt-5.6-terra", 272000, true)
+        ]
+    );
+    for effort in [
+        Effort::Default,
+        Effort::Off,
+        Effort::None,
+        Effort::Minimal,
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::Xhigh,
+        Effort::Max,
+    ] {
+        let file = FileConfig::parse(&format!("effort = \"{}\"", effort.as_str())).unwrap();
+        let cfg = file.resolve(&env, &lookup, None).unwrap();
+        let mut expected = Reasoning::default();
+        expected.set(effort);
+        assert_eq!(cfg.reasoning.thinking, expected.thinking);
+        assert_eq!(cfg.reasoning.effort, expected.effort);
+    }
+}
+
+#[test]
+fn limits_and_provider_options_use_file_environment_and_strict_bounds() {
+    for (name, min, max) in [
+        ("llm_concurrency", 1, 64),
+        ("llm_calls_per_run", 1, 10000),
+        ("llm_input_kib", 1, 65536),
+        ("agent_concurrency", 1, 64),
+        ("max_steps", 1, 100000),
+        ("stream_idle_timeout_s", 1, 3600),
+        ("stream_content_timeout_s", 1, 3600),
+        ("request_timeout_s", 1, 3600),
+        ("run_background_after_ms", 1, 3600000),
+        ("run_output_bytes", 16384, 16777216),
+    ] {
+        for value in [min, max] {
+            assert!(FileConfig::parse(&format!("[limits]\n{name} = {value}")).is_ok());
+        }
+        for value in [
+            "0".to_owned(),
+            "-1".into(),
+            "true".into(),
+            "\"1\"".into(),
+            "1.5".into(),
+            (max + 1).to_string(),
+        ] {
+            let error = FileConfig::parse(&format!("[limits]\n{name} = {value}"))
+                .err()
+                .unwrap();
+            assert!(
+                error.to_string().starts_with("config.toml:2:"),
+                "{name}={value}: {error}"
+            );
+        }
+    }
+    let store = Store::default();
+    let env = Env::from([
+        ("HOME".into(), "/home/fixture".into()),
+        ("NIB_CODEX_TRANSPORT".into(), "websocket".into()),
+        ("NIB_CODEX_RUN_TOOL".into(), "custom".into()),
+        ("NIB_REASONING_SUMMARY".into(), "off".into()),
+        ("NIB_RUN_OUTPUT_BYTES".into(), "65536".into()),
+        ("NIB_SANDBOX".into(), "workspace".into()),
+    ]);
+    let file=FileConfig::parse("[codex]\ntransport = \"sse\"\nrun_tool = \"function\"\nreasoning_summary = \"auto\"\nfast = true\n[limits]\nrun_output_bytes = 16384\n[sandbox]\nmode = \"off\"\nwritable = [\"~/extra\"]").unwrap();
+    let cfg = file
+        .resolve(
+            &env,
+            &Lookup {
+                env: &env,
+                nib: &store,
+                codex: &store,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(matches!(cfg.codex_transport, CodexTransport::Websocket));
+    assert!(matches!(cfg.codex_run_tool, RunTool::Custom));
+    assert!(matches!(cfg.reasoning_summary, Summary::Off));
+    assert!(cfg.codex_fast);
+    assert_eq!(cfg.limits.run_output_bytes, 65536);
+    assert!(matches!(cfg.sandbox.mode, SandboxMode::Workspace));
+    if cfg!(not(windows)) {
+        assert_eq!(cfg.sandbox.writable, ["/home/fixture/extra"]);
+    }
+    for (key, value) in [
+        ("NIB_CODEX_TRANSPORT", "invalid"),
+        ("NIB_CODEX_RUN_TOOL", "invalid"),
+        ("NIB_REASONING_SUMMARY", "invalid"),
+        ("NIB_SANDBOX", "maybe"),
+        ("NIB_RUN_OUTPUT_BYTES", "16383"),
+        ("NIB_CONTEXT_WINDOW", "0"),
+    ] {
+        let mut bad = env.clone();
+        bad.insert(key.into(), value.into());
+        assert!(
+            file.resolve(
+                &bad,
+                &Lookup {
+                    env: &bad,
+                    nib: &store,
+                    codex: &store
+                },
+                None
+            )
+            .is_err()
+        );
+    }
 }
 
 #[test]
@@ -124,6 +251,49 @@ context_window = 32768
 }
 
 #[test]
+fn custom_services_with_same_model_keep_distinct_identity_and_keyless_selection() {
+    let file = FileConfig::parse(
+        r#"[providers.one]
+protocol="responses"
+base_url="http://127.0.0.1:1"
+model="local-model"
+context_window=128000
+[providers.two]
+protocol="responses"
+base_url="http://127.0.0.1:2"
+model="local-model"
+context_window=128000
+"#,
+    )
+    .unwrap();
+    let store = Store::default();
+    let env = Env::new();
+    let lookup = Lookup {
+        env: &env,
+        nib: &store,
+        codex: &store,
+    };
+    let one = file.startup(&env, &lookup, None).unwrap();
+    assert_eq!(one.provider, "one");
+    assert_eq!(one.credential.source, Source::NoKey);
+    let env = Env::from([("NIB_PROVIDER".into(), "two".into())]);
+    let lookup = Lookup {
+        env: &env,
+        nib: &store,
+        codex: &store,
+    };
+    let two = file.startup(&env, &lookup, None).unwrap();
+    assert_eq!(two.model, one.model);
+    assert!(!two.same_service(&one));
+    assert!(!two.same_model(&one));
+    let restored = file
+        .resume(&env, &lookup, &two, "one", Some("local-model"), None)
+        .unwrap();
+    assert_eq!(restored.base_url, "http://127.0.0.1:1");
+    assert_eq!(restored.credential.source, Source::NoKey);
+}
+
+#[test]
 fn save_model_preserves_comments_and_resets_effort_atomically() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("config.toml");
@@ -165,9 +335,13 @@ fn endpoint_write_is_validated_and_preserves_config_on_error() {
     };
     assert!(add_endpoint(home.path(), "openai", &s).is_err());
     assert!(!path.exists());
+    fs::write(&path, "# keep\nprovider = \"openai\"\neffort = \"high\"\n").unwrap();
     add_endpoint(home.path(), "local1", &s).unwrap();
     let text = fs::read_to_string(&path).unwrap();
-    assert!(text.starts_with("provider = \"local1\"\n"), "{text}");
+    assert!(
+        text.starts_with("# keep\nprovider = \"openai\"\neffort = \"high\"\n"),
+        "{text}"
+    );
     assert!(text.contains("[providers.local1]"));
     assert!(text.contains("base_url = \"http://127.0.0.1:4\""));
     assert!(text.contains("context_window = 32768"));
@@ -181,6 +355,28 @@ fn endpoint_write_is_validated_and_preserves_config_on_error() {
         fs::read_to_string(&path).unwrap(),
         "effort = bad input # fake-secret"
     );
+}
+
+#[test]
+fn codex_fast_writeback_is_scoped_and_preserves_crlf() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    let original =
+        "# header\r\n[codex] # keep\r\nmodel = \"gpt-6.1-terra\"\r\n[limits]\r\nmax_steps = 7\r\n";
+    fs::write(&path, original).unwrap();
+    save_codex_fast(home.path(), true).unwrap();
+    let expected = original.replace("model =", "fast = true\r\nmodel =");
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    save_codex_fast(home.path(), true).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    save_codex_fast(home.path(), false).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        expected.replace("fast = true", "fast = false")
+    );
+    fs::remove_file(&path).unwrap();
+    save_codex_fast(home.path(), true).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "[codex]\nfast = true\n");
 }
 
 #[cfg(unix)]
@@ -232,5 +428,68 @@ fn invalid_configs_fail_before_overrides_and_home_is_explicit() {
     for value in ["on", "", "1", "0", "true", "false", "OFF", "legacy", "off"] {
         env.insert("NIB_RECORD".into(), value.into());
         assert_eq!(record_tools(&env), value != "off");
+    }
+}
+
+#[test]
+fn configuration_diagnostics_keep_source_lines_without_echoing_values() {
+    for (source, line, message) in [
+        ("# comment\n[unknown]\n", 2, "unknown section"),
+        ("\nunknown = true\n", 2, "unknown top-level key"),
+        ("[codex]\neffort = \"high\"\n", 2, "unknown provider key"),
+        ("provider = false", 1, "must be a string"),
+        ("effort = 42", 1, "must be a string"),
+        ("[codex]\nmodel = true", 2, "must be a string"),
+        ("[codex]\nbase_url = 1", 2, "must be a string"),
+        (
+            "[codex]\ncontext_window = \"500000\"",
+            2,
+            "must be an integer",
+        ),
+        ("[codex]\ncontext_window = false", 2, "must be an integer"),
+        ("[codex]\ncontext_window = 0", 2, "positive integer"),
+        ("[codex]\ncontext_window = -1", 2, "positive integer"),
+        (
+            "[codex]\ncontext_window = 18446744073709551616",
+            2,
+            "Invalid TOML",
+        ),
+        ("[codex]\ncontext_window = 1.5", 2, "must be an integer"),
+        ("[codex]\ncontext_window = 01", 2, "Invalid TOML"),
+        ("[codex]\ncontext_window = 1__0", 2, "Invalid TOML"),
+        ("effort = \"invalid\"", 1, "invalid effort"),
+        ("provider = \"invalid\"", 1, "provider must be"),
+        ("effort \"high\"", 1, "Invalid TOML"),
+        ("[codex", 1, "Invalid TOML"),
+        ("[codex] trailing", 1, "Invalid TOML"),
+        ("effort = \"high", 1, "Invalid TOML"),
+        ("effort = \"high\" extra", 1, "Invalid TOML"),
+        ("effort = \"hi\\q\"", 1, "Invalid TOML"),
+        ("effort = \"high\"\neffort = \"low\"", 2, "Invalid TOML"),
+        ("[codex]\n[codex]", 2, "Invalid TOML"),
+        ("\napi_key = \"synthetic-secret\"", 2, "use NIB_API_KEY"),
+        (
+            "[codex]\naccess_token = \"synthetic-secret\"",
+            2,
+            "use NIB_API_KEY",
+        ),
+        (
+            "[chat_completions]\napi-key = \"synthetic-secret\"",
+            2,
+            "use NIB_API_KEY",
+        ),
+        ("[credentials]", 1, "use NIB_API_KEY"),
+        ("effort = \"high\"\r", 1, "Invalid TOML"),
+    ] {
+        let error = FileConfig::parse(source)
+            .err()
+            .expect("invalid fixture")
+            .to_string();
+        assert!(
+            error.starts_with(&format!("config.toml:{line}:")),
+            "{source:?}: {error}"
+        );
+        assert!(error.contains(message), "{source:?}: {error}");
+        assert!(!error.contains("synthetic-secret"));
     }
 }

@@ -12,7 +12,10 @@ fn edit(
         .parse()
         .map_err(|_| anyhow::anyhow!("Invalid TOML configuration"))?;
     action(&mut doc, &parsed)?;
-    let result = doc.to_string();
+    let mut result = doc.to_string();
+    if text.contains("\r\n") && !text.replace("\r\n", "").contains('\n') {
+        result = result.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
     FileConfig::parse(&result)?;
     if result != text {
         atomic_write(&path, result.as_bytes(), false)?;
@@ -73,6 +76,32 @@ fn set_effort(doc: &mut DocumentMut, effort: Effort) {
 pub fn save_codex_reuse(home: &Path, enabled: bool) -> Result<()> {
     edit(home, |doc, _| {
         set(doc.as_table_mut(), "reuse_codex_cli", value(enabled));
+        Ok(())
+    })
+}
+pub fn save_codex_fast(home: &Path, enabled: bool) -> Result<()> {
+    edit(home, |doc, parsed| {
+        if parsed
+            .settings("codex")
+            .and_then(|s| s.fast)
+            .unwrap_or(false)
+            == enabled
+        {
+            return Ok(());
+        }
+        if !doc.contains_key("codex") {
+            doc["codex"] = Item::Table(Table::new());
+        }
+        let table = doc["codex"]
+            .as_table_mut()
+            .context("Expected Codex table")?;
+        let existing = table.contains_key("fast");
+        set(table, "fast", value(enabled));
+        if !existing {
+            table.sort_values_by(|left, _, right, _| {
+                (left.get() != "fast").cmp(&(right.get() != "fast"))
+            });
+        }
         Ok(())
     })
 }
@@ -164,8 +193,6 @@ pub fn add_endpoint(home: &Path, id: &str, settings: &Settings) -> Result<()> {
             doc["providers"] = Item::Table(parent);
         }
         doc["providers"][id] = Item::Table(table);
-        set(doc.as_table_mut(), "provider", value(id));
-        remove_effort(doc);
         Ok(())
     })
 }

@@ -222,6 +222,79 @@ fn provider_definitions_cover_every_builtin_once() {
 }
 
 #[test]
+fn explicitly_keyless_custom_service_can_use_https_without_relaxing_tls() {
+    let wire = WireConfig {
+        provider: "custom-local-fixture".into(),
+        protocol: Protocol::Responses,
+        allow_keyless: true,
+        ..WireConfig::default()
+    };
+    assert!(
+        ChatCompletions::resolved("https://provider.invalid", "m".into(), None, wire.clone())
+            .is_ok()
+    );
+    assert!(ChatCompletions::resolved("http://provider.invalid", "m".into(), None, wire).is_err());
+    assert!(
+        ChatCompletions::resolved(
+            "https://provider.invalid",
+            "m".into(),
+            None,
+            WireConfig::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn logged_effort_matches_effective_protocol_and_invalid_has_no_effect() {
+    for (id, model, protocol, off, on) in [
+        ("codex", "gpt-6.1-sol", Protocol::Responses, "low", "medium"),
+        (
+            "codex",
+            "gpt-6.1-terra",
+            Protocol::Responses,
+            "none",
+            "medium",
+        ),
+        ("xai", "grok-4.6", Protocol::Responses, "default", "medium"),
+        (
+            "anthropic",
+            "claude-sonnet-5-5",
+            Protocol::AnthropicMessages,
+            "low",
+            "high",
+        ),
+        (
+            "anthropic",
+            "claude-haiku-5-5",
+            Protocol::AnthropicMessages,
+            "off",
+            "high",
+        ),
+        (
+            "chat_completions",
+            "mock",
+            Protocol::ChatCompletions,
+            "off",
+            "default",
+        ),
+    ] {
+        let mut p = provider(id, model, protocol);
+        assert_eq!(p.logged_effort(), "default");
+        p.set_effort("high").unwrap();
+        assert_eq!(p.logged_effort(), "high");
+        assert!(p.set_effort("hgh").is_err());
+        assert_eq!(p.logged_effort(), "high");
+        p.set_effort("off").unwrap();
+        assert_eq!(p.logged_effort(), off);
+        p.set_effort("default").unwrap();
+        assert_eq!(p.logged_effort(), "default");
+        p.configure_reasoning(Some(true), None, false).unwrap();
+        assert_eq!(p.logged_effort(), on);
+    }
+}
+
+#[test]
 fn responses_fast_only_for_enabled_supported_codex_models() {
     for (id, model, enabled, priority) in [
         ("codex", "gpt-6.2-sol", true, true),

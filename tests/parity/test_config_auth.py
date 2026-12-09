@@ -7,12 +7,14 @@ from pathlib import Path
 import stat
 import queue
 import signal
+import socket
 from urllib.request import build_opener, ProxyHandler
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlencode
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
@@ -24,10 +26,10 @@ def b64(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
-def jwt():
-    return "e30." + b64(json.dumps({"https://api.openai.com/auth": {
-        "chatgpt_account_id": "acc-mock", "chatgpt_plan_type": "plus"
-    }}).encode()) + ".sig"
+def jwt(exp=None,account="acc-mock"):
+    claims={"https://api.openai.com/auth": {"chatgpt_account_id": account, "chatgpt_plan_type": "plus"}}
+    if exp is not None: claims["exp"]=exp
+    return "e30."+b64(json.dumps(claims).encode())+".sig"
 
 
 class ConfigAuth(unittest.TestCase):
@@ -41,17 +43,22 @@ class ConfigAuth(unittest.TestCase):
         self.codex.mkdir()
         self.config = self.nib / "config.toml"
         self.auth = self.nib / "auth.json"
-        self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith(("NIB_", "CODEX_"))
-                    and not k.endswith("_API_KEY") and "proxy" not in k.lower()}
+        self.env = {k: os.environ[k] for k in ("PATH","LANG","LC_ALL","SYSTEMROOT","WINDIR","TERM") if k in os.environ}
         self.env.update(HOME=str(self.home), USERPROFILE=str(self.home),
                         NIB_HOME=str(self.nib), CODEX_HOME=str(self.codex),
                         NO_PROXY="127.0.0.1")
         self.posts = []
+        self.codex_requests=[]
+        self.reject_codex=False
+        self.reject_first_codex=False
+        self.replace_on_401=None
         self.pending = 1
         self.reject_token = False
         self.reject_model = False
         self.browser_challenge = None
+        self.stall_device=False
+        self.device_poll_started=threading.Event()
+        self.release_device_poll=threading.Event()
         parent = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -69,9 +76,31 @@ class ConfigAuth(unittest.TestCase):
                         status, reply = 401, {"error": "stored-secret must never be printed"}
                     else:
                         reply = {"choices": [{"message": {"role": "assistant", "content": "mock answer"}, "finish_reason": "stop"}]}
+                elif self.path=="/codex/responses":
+                    parent.codex_requests.append((self.headers.get("Authorization"),self.headers.get("chatgpt-account-id")))
+                    if parent.replace_on_401 is not None:
+                        path,doc=parent.replace_on_401
+                        path.write_text(json.dumps(doc))
+                        parent.replace_on_401=None
+                        status,reply=401,{"error":"synthetic-rejected-token must not leak"}
+                    elif parent.reject_codex or parent.reject_first_codex:
+                        parent.reject_first_codex=False
+                        status,reply=401,{"error":"synthetic-rejected-token must not leak"}
+                    else:
+                        events=[{"type":"response.output_text.delta","delta":"mock answer"},{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"mock answer"}]}},{"type":"response.completed","response":{"status":"completed"}}]
+                        data="".join("data: "+json.dumps(e)+"\n\n" for e in events).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type","text/event-stream")
+                        self.send_header("Content-Length",str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
                 elif self.path == "/api/accounts/deviceauth/usercode":
                     reply = {"device_auth_id": "dev-1", "usercode": "ABCD-1234", "interval": "1"}
                 elif self.path == "/api/accounts/deviceauth/token":
+                    if parent.stall_device:
+                        parent.device_poll_started.set()
+                        parent.release_device_poll.wait(5)
                     if parent.pending:
                         parent.pending -= 1
                         status, reply = 403, {"error": "pending"}
@@ -82,7 +111,9 @@ class ConfigAuth(unittest.TestCase):
                     valid = (verifier == "device-verifier" or
                              (body.get("code") == "browser-code" and
                               b64(hashlib.sha256(verifier.encode()).digest()) == parent.browser_challenge))
-                    if parent.reject_token or not valid:
+                    if body.get("grant_type")=="refresh_token" and not parent.reject_token:
+                        reply={"id_token":jwt(account="acc-fresh"),"access_token":"fresh-synthetic-access","refresh_token":"fresh-synthetic-refresh"}
+                    elif parent.reject_token or not valid:
                         status, reply = 400, {"error": "secret-response-must-not-leak"}
                     else:
                         reply = {"id_token": jwt(), "access_token": jwt(), "refresh_token": "issued-refresh"}
@@ -93,7 +124,33 @@ class ConfigAuth(unittest.TestCase):
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                try: self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError): pass
+
+            def do_GET(self):
+                self.protocol_version="HTTP/1.1"
+                if self.path!="/codex/responses":
+                    self.send_error(404); return
+                parent.codex_requests.append((self.headers.get("Authorization"),self.headers.get("chatgpt-account-id")))
+                if parent.reject_first_codex:
+                    parent.reject_first_codex=False
+                    self.send_response(401)
+                    self.send_header("Content-Length","0")
+                    self.end_headers()
+                    return
+                import test_provider_protocols as wire
+                accept=base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"]+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                self.send_response(101)
+                self.send_header("Connection","Upgrade")
+                self.send_header("Upgrade","websocket")
+                self.send_header("Sec-WebSocket-Accept",accept)
+                self.end_headers()
+                self.close_connection=True
+                opcode,payload=wire.receive(self.rfile)
+                assert opcode==1 and json.loads(payload)["type"]=="response.create"
+                for e in [{"type":"response.output_text.delta","delta":"mock answer"},{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"mock answer"}]}},{"type":"response.completed","response":{"status":"completed"}}]:
+                    self.wfile.write(wire.frame(json.dumps(e).encode()))
+                self.wfile.flush()
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -211,6 +268,103 @@ class ConfigAuth(unittest.TestCase):
         self.assertFalse(self.config.exists())
         self.run_nib("config", "show", ok=False, NIB_PROVIDER="openai", NIB_MODEL="unknown")
         self.assertEqual(self.resolved(NIB_PROVIDER="openai", NIB_MODEL="unknown", NIB_CONTEXT_WINDOW="12345")["context_window"], 12345)
+        self.resolved(NIB_TUNE="delivery=tool")
+        error=self.run_nib("config","show",ok=False,NIB_TUNE="delivery=short")
+        self.assertIn("NIB_TUNE: delivery has no variant 'short'; variants: user, tool",error.stderr)
+
+    def test_codex_expiry_refreshes_selected_store_before_model_request(self):
+        env=dict(NIB_PROVIDER="codex",NIB_BASE_URL=self.url,NIB_MODEL="gpt-6.2-sol",NIB_CODEX_TRANSPORT="sse",NIB_AUTH_ISSUER=self.url)
+        cli=self.codex/"auth.json"
+        for path in (self.auth,cli):
+            with self.subTest(store=path.parent.name):
+                for p in (self.auth,cli): p.unlink(missing_ok=True)
+                self.posts.clear(); self.codex_requests.clear()
+                expired=jwt(exp=int(time.time())-60)
+                doc={"future":7,"tokens":{"id_token":jwt(),"access_token":expired,"account_id":"acc-mock","refresh_token":"old-synthetic-refresh","future_token":{"tag":1}}}
+                path.write_text(json.dumps(doc)); path.chmod(0o640)
+                result=self.run_nib("ask","--json","refresh",**env)
+                events=[json.loads(line) for line in result.stdout.splitlines()]
+                self.assertEqual(events[-1]["end"]["text"],"mock answer")
+                self.assertFalse(any("retry" in e for e in events))
+                self.assertEqual([p[0] for p in self.posts],["/oauth/token","/codex/responses"])
+                self.assertEqual(self.posts[0][2]["grant_type"],"refresh_token")
+                self.assertEqual(self.posts[0][2]["refresh_token"],"old-synthetic-refresh")
+                self.assertEqual(self.codex_requests,[("Bearer fresh-synthetic-access","acc-fresh")])
+                fresh=json.loads(path.read_text())
+                self.assertEqual(fresh["future"],7)
+                self.assertEqual(fresh["tokens"]["future_token"],{"tag":1})
+                self.assertEqual(fresh["tokens"]["refresh_token"],"fresh-synthetic-refresh")
+                self.assertEqual(fresh["tokens"]["access_token"],"fresh-synthetic-access")
+                self.assertRegex(fresh["last_refresh"],r"^\d{4}-\d{2}-\d{2}T")
+                self.assertFalse((cli if path==self.auth else self.auth).exists())
+                if os.name=="posix": self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600 if path==self.auth else 0o640)
+                self.assertNotIn(expired,result.stdout+result.stderr)
+                self.assertNotIn("fresh-synthetic-access",result.stdout+result.stderr)
+
+    def test_codex_401_rereads_replacement_and_limits_rejected_credentials(self):
+        env=dict(NIB_PROVIDER="codex",NIB_BASE_URL=self.url,NIB_MODEL="gpt-6.2-sol",NIB_CODEX_TRANSPORT="sse",NIB_AUTH_ISSUER=self.url)
+        self.auth.write_text(json.dumps({"tokens":{"access_token":"synthetic-rejected-token","account_id":"old-account"}}))
+        replacement={"tokens":{"access_token":"synthetic-new-token","account_id":"new-account"},"concurrent":7}
+        self.replace_on_401=(self.auth,replacement)
+        result=self.run_nib("ask","--json","reread",**env)
+        events=[json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(events[-1]["end"]["steps"],1)
+        self.assertEqual(self.codex_requests,[("Bearer synthetic-rejected-token","old-account"),("Bearer synthetic-new-token","new-account")])
+        self.assertEqual([p[0] for p in self.posts],["/codex/responses"]*2)
+        self.assertEqual(json.loads(self.auth.read_text()),replacement)
+        self.assertFalse(any("retry" in e for e in events))
+        self.posts.clear(); self.codex_requests.clear(); self.reject_codex=True
+        error=self.run_nib("ask","--json","rejected",ok=False,**env)
+        events=[json.loads(line) for line in error.stdout.splitlines()]
+        self.assertEqual(len(self.codex_requests),2)
+        self.assertFalse(any("retry" in e for e in events))
+        self.assertIn("run nib login codex",events[-1]["error"]["message"])
+        for secret in ("synthetic-rejected-token","synthetic-new-token","must not leak"):
+            self.assertNotIn(secret,error.stdout+error.stderr)
+
+    def test_codex_401_refreshes_dated_token_in_same_attempt_on_sse_and_websocket(self):
+        for transport in ("sse","websocket"):
+            with self.subTest(transport=transport):
+                self.posts.clear(); self.codex_requests.clear(); self.reject_first_codex=True
+                access=jwt(exp=int(time.time())+3600)
+                self.auth.write_text(json.dumps({"tokens":{"access_token":access,"id_token":jwt(),"account_id":"acc-mock","refresh_token":"old-synthetic-refresh"}}))
+                result=self.run_nib("ask","--json","rejected dated token",NIB_PROVIDER="codex",NIB_BASE_URL=self.url,NIB_MODEL="gpt-6.2-sol",NIB_CODEX_TRANSPORT=transport,NIB_AUTH_ISSUER=self.url)
+                events=[json.loads(line) for line in result.stdout.splitlines()]
+                self.assertEqual(events[-1]["end"]["steps"],1)
+                self.assertFalse(any("retry" in e for e in events))
+                self.assertEqual(self.codex_requests,[(f"Bearer {access}","acc-mock"),("Bearer fresh-synthetic-access","acc-fresh")])
+                refreshes=[p for p in self.posts if p[0]=="/oauth/token"]
+                self.assertEqual(len(refreshes),1)
+                self.assertEqual(refreshes[0][2]["refresh_token"],"old-synthetic-refresh")
+                self.assertNotIn(access,result.stdout+result.stderr)
+                self.assertNotIn("fresh-synthetic-access",result.stdout+result.stderr)
+
+    def test_codex_missing_and_invalid_credentials_fail_without_request(self):
+        for contents in (None,'not-json-synthetic-secret',json.dumps({"tokens":{"access_token":"fake-invalid-secret"}})):
+            path=self.codex/"auth.json"
+            path.unlink(missing_ok=True)
+            if contents is not None:path.write_text(contents)
+            error=self.run_nib("ask","--json","missing credentials",ok=False,NIB_PROVIDER="codex",NIB_BASE_URL=self.url,NIB_MODEL="gpt-6.2-sol",NIB_CODEX_TRANSPORT="sse",NIB_AUTH_ISSUER=self.url)
+            combined=error.stdout+error.stderr
+            self.assertIn("codex",combined.lower())
+            self.assertIn("login",combined.lower())
+            self.assertNotIn("fake-invalid-secret",combined)
+            self.assertNotIn("not-json-synthetic-secret",combined)
+            self.assertEqual(self.posts,[])
+            self.assertEqual(self.codex_requests,[])
+
+    def test_codex_refresh_failure_preserves_old_store_and_redacts_diagnostic(self):
+        self.reject_token=True
+        access=jwt(exp=int(time.time())-60)
+        self.auth.write_text(json.dumps({"tokens":{"access_token":access,"id_token":jwt(),"account_id":"acc-mock","refresh_token":"old-synthetic-refresh"}}))
+        before=self.auth.read_bytes()
+        error=self.run_nib("ask","--json","refresh failure",ok=False,NIB_PROVIDER="codex",NIB_BASE_URL=self.url,NIB_MODEL="gpt-6.2-sol",NIB_CODEX_TRANSPORT="sse",NIB_AUTH_ISSUER=self.url)
+        self.assertEqual([post[0] for post in self.posts],["/oauth/token"])
+        self.assertEqual(self.codex_requests,[])
+        self.assertEqual(self.auth.read_bytes(),before)
+        self.assertIn("could not be refreshed",error.stdout+error.stderr)
+        for secret in (access,"old-synthetic-refresh","secret-response-must-not-leak"):
+            self.assertNotIn(secret,error.stdout+error.stderr)
 
     def test_effort_precedence_and_limits(self):
         self.config.write_text(f'''provider = "chat_completions"
@@ -241,13 +395,12 @@ request_timeout_s = 30
                                                "agent_concurrency", "max_steps", "run_output_bytes",
                                                "stream_idle_timeout_s", "stream_content_timeout_s", "request_timeout_s")],
                          [2, 3, 17, 2, 5, 16384, 20, 15, 7])
-        # The resolution preserves Zig's tri-state; the legacy Chat adapter
-        # keeps the prior streaming checkpoint's implicit enabled wire field.
+        # The pinned tri-state is preserved on both resolved config and wire.
         self.assertEqual(self.resolved(NIB_REASONING_EFFORT="high")["reasoning"],
                          {"thinking": None, "effort": "high"})
         cases = [
             ({}, [], "medium", {"type": "enabled"}),
-            ({"NIB_REASONING_EFFORT": "high"}, [], "high", {"type": "enabled"}),
+            ({"NIB_REASONING_EFFORT": "high"}, [], "high", None),
             ({"NIB_THINKING": "off", "NIB_REASONING_EFFORT": "max"}, [], None, {"type": "disabled"}),
             ({"NIB_THINKING": "on"}, [], None, {"type": "enabled"}),
             ({"NIB_REASONING_EFFORT": "high"}, ["--effort", "default"], None, None),
@@ -266,6 +419,16 @@ request_timeout_s = 30
             self.run_nib("config", "show", ok=False, **env)
         self.config.write_text("[limits]\nllm_concurrency = 0\n")
         self.run_nib("config", "show", ok=False)
+
+    def test_config_diagnostics_report_actual_source_line_and_do_not_echo_secrets(self):
+        self.config.write_text('[codex]\naccess_token = "synthetic-forbidden-value"\n')
+        error=self.run_nib("config","show",ok=False)
+        self.assertIn(f"{self.config}:2:",error.stderr)
+        self.assertIn("use NIB_API_KEY",error.stderr)
+        self.assertNotIn("synthetic-forbidden-value",error.stderr+error.stdout)
+        self.config.write_bytes(b"# comment\n# \xff")
+        error=self.run_nib("config","show",ok=False)
+        self.assertIn(f"{self.config}:2: invalid UTF-8",error.stderr)
 
     def test_custom_chat_effort_and_api_key_precedence(self):
         self.config.write_text(f'''provider = "local"
@@ -401,6 +564,7 @@ api_key_env = "LOCAL_API_KEY"
         with self.assertRaises(HTTPError) as error:
             client.open(redirect + "?code=browser-code&state=wrong", timeout=3)
         self.assertEqual(error.exception.code, 400)
+        error.exception.close()
         self.assertFalse(self.auth.exists())
         self.assertFalse(self.posts)
         with client.open(redirect + "?" + urlencode({"code": "browser-code", "state": params["state"]}), timeout=5) as response:
@@ -421,6 +585,31 @@ api_key_env = "LOCAL_API_KEY"
             self.assertNotEqual(process.returncode, 0)
             self.assertIn("Sign-in canceled", stderr)
             self.assertFalse(self.auth.exists())
+
+    def test_codex_busy_browser_port_falls_back_to_device_login(self):
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1",0)); occupied.listen(1)
+            result=self.run_nib("login","codex",NIB_AUTH_ISSUER=self.url,NIB_AUTH_PORT=str(occupied.getsockname()[1]))
+        self.assertIn("Enter code ABCD-1234",result.stdout)
+        self.assertIn("signed in",result.stdout)
+        self.assertEqual(json.loads(self.auth.read_text())["tokens"]["account_id"],"acc-mock")
+
+    @unittest.skipUnless(os.name=="posix","POSIX signal fixture")
+    def test_codex_device_network_wait_cancels_without_saving(self):
+        self.stall_device=True
+        process=subprocess.Popen([str(BIN),"login","codex","--device"],env={**self.env,"NIB_AUTH_ISSUER":self.url},cwd=self.home,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            self.assertTrue(self.device_poll_started.wait(5))
+            start=time.monotonic()
+            process.send_signal(signal.SIGINT)
+            stdout,stderr=process.communicate(timeout=2)
+            self.assertLess(time.monotonic()-start,2)
+            self.assertNotEqual(process.returncode,0)
+            self.assertIn("Sign-in canceled",stderr)
+            self.assertFalse(self.auth.exists())
+        finally:
+            self.release_device_poll.set()
+            if process.poll() is None:process.kill();process.communicate()
 
 
 if __name__ == "__main__":

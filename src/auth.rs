@@ -50,7 +50,14 @@ impl Store {
             .filter(|s| !s.is_empty())
     }
     pub fn tokens(&self) -> Option<Tokens> {
-        let tokens: Tokens = serde_json::from_value(self.0.get("tokens")?.clone()).ok()?;
+        let value = self.0.get("tokens")?.as_object()?;
+        let field = |name| value.get(name).and_then(Value::as_str);
+        let tokens = Tokens {
+            access_token: field("access_token")?.to_owned(),
+            account_id: field("account_id")?.to_owned(),
+            id_token: field("id_token").unwrap_or_default().to_owned(),
+            refresh_token: field("refresh_token").unwrap_or_default().to_owned(),
+        };
         (!tokens.access_token.is_empty()
             && !tokens.account_id.is_empty()
             && !tokens.access_token.contains(['\r', '\n'])
@@ -76,7 +83,17 @@ impl Store {
             .is_some()
     }
     pub fn set_tokens(&mut self, tokens: &Tokens, timestamp: &str) {
-        self.0["tokens"] = json!(tokens);
+        if !self.0["tokens"].is_object() {
+            self.0["tokens"] = json!({});
+        }
+        for (name, value) in [
+            ("id_token", &tokens.id_token),
+            ("access_token", &tokens.access_token),
+            ("refresh_token", &tokens.refresh_token),
+            ("account_id", &tokens.account_id),
+        ] {
+            self.0["tokens"][name] = json!(value);
+        }
         self.0["last_refresh"] = json!(timestamp);
     }
     pub fn save(&self, path: &Path) -> Result<()> {

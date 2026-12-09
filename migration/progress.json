@@ -12,6 +12,10 @@
     "provider-protocols": {
       "review": "Maintainer explicitly approved provider-protocols after the passing gate. All 35 due protocol case groups plus 41 streaming groups have real offline tests; source/assertion review recorded in migration/provider-protocols-review.md. Verified Codex SSE deadlines/effort/error and rate replay, Responses phase/opaque grammar/history, Anthropic signed continuation and terminal input, three custom protocol/keyless/cap cases, native >50s WS reuse and turn metadata, partial/stale/prefix/invalid-frame/retry and sticky same-attempt fallback, Fast routing and verified HTTPS-proxy WebSocket upgrade. Full 26-script native Linux Release regression passed; retained explicit safe redaction and legacy adapter choices; auth, records, Run/background/images/TUI and multi-platform parity remain assigned to later gates.",
       "accepted_at": "2026-12-09T06:19:38.357297+00:00"
+    },
+    "config-auth": {
+      "review": "Maintainer explicitly approved config-auth and delegated subsequent qualifying slice acceptances. All 19 current case groups mapped and original assertion categories reviewed; cumulative gate passed on corrected state, including pinned Chat thinking tri-state and effective effort mapping, typed TOML diagnostics with source lines, limits/model/atomic CRLF Fast edits, isolated credential order and keyless HTTPS, actual mock model-path Codex expiry/401 reread and refresh on SSE and WS, store mode and concurrent field preservation, browser/device local flows and cancellation. Native production HTTPS issuer is restricted and verified; no real credentials/endpoints were tested. Frozen resume tuning regression fixed; affected Session/TUI suites passed. Idle-partial prior WS fixture now deterministically queues its half-frame (reference used a 300ms Run); unchanged assertion passed 60/60 pressure repetitions. Explicit downstream UI/global selection, record/profile/Run and native platform evidence remains mapped. See migration/config-auth-handoff.md.",
+      "accepted_at": "2026-12-09T06:51:19.127903+00:00"
     }
   }
 }

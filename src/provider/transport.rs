@@ -647,28 +647,27 @@ impl Drop for UploadGuard {
     }
 }
 
-fn upload(bytes: Vec<u8>) -> (Body, UploadGuard) {
+fn upload(bytes: Bytes) -> (Body, UploadGuard) {
     let (tx, rx) = watch::channel(Upload::Send);
-    let stream =
-        futures_util::stream::unfold((Bytes::from(bytes), rx), |(mut bytes, mut rx)| async move {
-            if bytes.is_empty() {
-                return None;
-            }
-            // Bound each write and give the connection task an opportunity
-            // to read a response even while the socket is writable.
-            tokio::task::yield_now().await;
-            let sending = match rx.wait_for(|state| *state != Upload::Pause).await {
-                Ok(state) => *state == Upload::Send,
-                Err(_) => false,
-            };
-            let chunk = if sending {
-                Ok(bytes.split_to(bytes.len().min(8192)))
-            } else {
-                bytes = Bytes::new();
-                Err(std::io::Error::other("upload aborted"))
-            };
-            Some((chunk, (bytes, rx)))
-        });
+    let stream = futures_util::stream::unfold((bytes, rx), |(mut bytes, mut rx)| async move {
+        if bytes.is_empty() {
+            return None;
+        }
+        // Bound each write and give the connection task an opportunity
+        // to read a response even while the socket is writable.
+        tokio::task::yield_now().await;
+        let sending = match rx.wait_for(|state| *state != Upload::Pause).await {
+            Ok(state) => *state == Upload::Send,
+            Err(_) => false,
+        };
+        let chunk = if sending {
+            Ok(bytes.split_to(bytes.len().min(8192)))
+        } else {
+            bytes = Bytes::new();
+            Err(std::io::Error::other("upload aborted"))
+        };
+        Some((chunk, (bytes, rx)))
+    });
     let frames = futures_util::StreamExt::map(stream, |chunk| chunk.map(Frame::data));
     (StreamBody::new(frames).boxed_unsync(), UploadGuard(tx))
 }
@@ -807,7 +806,7 @@ impl Transport {
         clock: &Clock<'_>,
         emit: &mut dyn FnMut(StreamEvent),
     ) -> AttemptResult<Reply> {
-        self.request_wire(endpoint, key, bytes, clock, emit, None)
+        self.request_wire(endpoint, key, bytes.into(), clock, emit, None)
             .await
     }
 
@@ -827,6 +826,41 @@ impl Transport {
         &self,
         provider: &ChatCompletions,
         bytes: Vec<u8>,
+        clock: &Clock<'_>,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> AttemptResult<Reply> {
+        let bytes: Bytes = bytes.into();
+        if provider.codex_login.is_none() {
+            return self.request_protocol(provider, bytes, clock, emit).await;
+        }
+        provider.current_codex_login(None, clock).await?;
+        let result = self
+            .request_protocol(provider, bytes.clone(), clock, emit)
+            .await;
+        if !matches!(&result,Err(error) if error.reason==super::AUTH_FAILURE) {
+            return result;
+        }
+        clock.check()?;
+        clock.restart_header_monitor();
+        let (rejected, _) = provider.request_credentials();
+        provider
+            .current_codex_login(rejected.as_deref(), clock)
+            .await?;
+        self.reset_session_socket();
+        let result = self.request_protocol(provider, bytes, clock, emit).await;
+        if matches!(&result,Err(error) if error.reason==super::AUTH_FAILURE) {
+            return Err(
+                Failure::terminal("Codex credentials rejected; run nib login codex")
+                    .named("InvalidCredentials"),
+            );
+        }
+        result
+    }
+
+    async fn request_protocol(
+        &self,
+        provider: &ChatCompletions,
+        bytes: Bytes,
         clock: &Clock<'_>,
         emit: &mut dyn FnMut(StreamEvent),
     ) -> AttemptResult<Reply> {
@@ -870,9 +904,10 @@ impl Transport {
                 _ => return result,
             }
         }
+        let (key, _) = provider.request_credentials();
         self.request_wire(
             &provider.endpoint,
-            provider.key.as_deref(),
+            key.as_deref(),
             bytes,
             clock,
             emit,
@@ -901,16 +936,14 @@ impl Transport {
             )
         };
         let forwarded = uri.scheme_str() == Some("http") && proxy.is_some();
+        let (token, account) = p.request_credentials();
         let key = generate_key();
         let mut req = Request::get(uri)
             .header("connection", "Upgrade")
             .header("upgrade", "websocket")
             .header("sec-websocket-version", "13")
             .header("sec-websocket-key", &key)
-            .header(
-                "chatgpt-account-id",
-                p.wire.account_id.as_deref().unwrap_or(""),
-            )
+            .header("chatgpt-account-id", account.as_deref().unwrap_or(""))
             .header("openai-beta", "responses_websockets=2026-02-06")
             .header("originator", "nib")
             .header("session-id", &p.wire.cache_key)
@@ -923,7 +956,7 @@ impl Transport {
                     format!("model={}", p.model)
                 },
             );
-        if let Some(key) = &p.key {
+        if let Some(key) = &token {
             let mut auth = header::HeaderValue::from_str(&format!("Bearer {key}"))
                 .map_err(|_| Failure::terminal("invalid provider request"))?;
             auth.set_sensitive(true);
@@ -932,7 +965,7 @@ impl Transport {
         if forwarded && let Some(auth) = proxy.as_ref().and_then(Intercept::basic_auth) {
             req = req.header(header::PROXY_AUTHORIZATION, auth.clone());
         }
-        let (body, upload) = upload(vec![]);
+        let (body, upload) = upload(Bytes::new());
         let mut req = req
             .body(body)
             .map_err(|_| Failure::terminal("invalid provider request"))?;
@@ -945,9 +978,8 @@ impl Transport {
         let status = response.status().as_u16();
         if status != 101 {
             return Err(match status {
-                401 | 403 => {
-                    Failure::terminal(format!("codex HTTP {status}; check {}", p.wire.key_hint))
-                }
+                401 => Failure::terminal(super::AUTH_FAILURE).named("HttpStatus"),
+                403 => Failure::terminal(format!("codex HTTP {status}; check {}", p.wire.key_hint)),
                 429 | 500..=599 => Failure::retry(format!("codex HTTP {status}")),
                 _ => Failure::fallback(format!("WebSocketHandshake: HTTP {status}")),
             });
@@ -989,7 +1021,7 @@ impl Transport {
         &self,
         endpoint: &str,
         key: Option<&str>,
-        bytes: Vec<u8>,
+        bytes: Bytes,
         clock: &Clock<'_>,
         emit: &mut dyn FnMut(StreamEvent),
         provider: Option<&ChatCompletions>,
@@ -1041,11 +1073,9 @@ impl Transport {
             req = req.header("anthropic-version", "2023-06-01");
         }
         if wire.provider == "codex" {
+            let account = provider.and_then(|p| p.request_credentials().1);
             req = req
-                .header(
-                    "chatgpt-account-id",
-                    wire.account_id.as_deref().unwrap_or(""),
-                )
+                .header("chatgpt-account-id", account.as_deref().unwrap_or(""))
                 .header("openai-beta", "responses=experimental")
                 .header("originator", "nib")
                 .header("session-id", &wire.cache_key)

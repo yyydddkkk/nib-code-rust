@@ -262,42 +262,57 @@ fn login_inner(
         }
     };
     if id == "codex" {
-        let issuer = oauth::MockIssuer::new(
+        let issuer = oauth::Issuer::new(
             env.get("NIB_AUTH_ISSUER")
-                .context("This migration slice requires a local NIB_AUTH_ISSUER")?,
+                .map(String::as_str)
+                .unwrap_or(oauth::DEFAULT_ISSUER),
         )?;
         println!("Waiting for ChatGPT sign-in · Ctrl+C cancels");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        let device_prompt = |device: &oauth::DeviceCode| {
+            println!(
+                "Open {}\nEnter code {}",
+                device.verification_url, device.user_code
+            );
+            let _ = io::stdout().flush();
+        };
         let tokens = if !args.iter().any(|arg| arg == "--device")
             && !env.contains_key("NIB_AUTH_NO_BROWSER")
-            && let Some(port) = env.get("NIB_AUTH_PORT")
         {
-            let port = port.parse::<u16>().context("Invalid NIB_AUTH_PORT")?;
-            runtime.block_on(issuer.browser_login(port, cancel, |url| {
+            let port = env
+                .get("NIB_AUTH_PORT")
+                .map(|value| value.parse::<u16>().context("Invalid NIB_AUTH_PORT"))
+                .transpose()?
+                .unwrap_or(1455);
+            let result = runtime.block_on(issuer.browser_login(port, cancel, |url| {
                 println!("Open {url}");
                 let _ = io::stdout().flush();
-            }))?
+                if !issuer.is_mock() {
+                    open_browser(url);
+                }
+            }));
+            match result {
+                Err(error)
+                    if error.downcast_ref::<io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                        )
+                    }) =>
+                {
+                    runtime.block_on(issuer.device_login(cancel, device_prompt))?
+                }
+                other => other?,
+            }
         } else {
-            runtime.block_on(issuer.device_login(cancel, |device| {
-                println!(
-                    "Open {}\nEnter code {}",
-                    device.verification_url, device.user_code
-                );
-                let _ = io::stdout().flush();
-            }))?
+            runtime.block_on(issuer.device_login(cancel, device_prompt))?
         };
         let stamp = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)?;
         oauth::save_login(&home, &tokens, &stamp)?;
-        let claims = oauth::claims(&tokens.id_token);
-        let label = match claims["https://api.openai.com/auth"]["chatgpt_plan_type"].as_str() {
-            Some("plus") => "ChatGPT Plus",
-            Some("pro") => "ChatGPT Pro",
-            Some("free") => "ChatGPT Free",
-            _ => "ChatGPT",
-        };
+        let label = oauth::plan_label(&tokens.id_token);
         println!("Codex · signed in · {label}");
     } else {
         let key = secret(&mut reader, name, cancel)?;
@@ -309,6 +324,28 @@ fn login_inner(
         println!("{name} · key stored");
     }
     Ok(Some(id.into()))
+}
+
+fn open_browser(url: &str) {
+    // The callback URL remains printed even if no desktop opener is installed.
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "linux") {
+        "xdg-open"
+    } else {
+        return;
+    };
+    if let Ok(mut child) = std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 pub fn logout(env: &Env, args: &[String]) -> Result<()> {
     ensure!(args.len() == 1, "Usage: nib logout <service>");

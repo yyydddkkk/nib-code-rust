@@ -1,5 +1,5 @@
-//! OAuth request/response contract. Network execution is restricted to an
-//! explicitly configured loopback mock issuer in this migration slice.
+//! OAuth request/response contract. Only the known HTTPS identity issuer or
+//! an explicitly configured numeric loopback mock is accepted.
 use super::{Store, Tokens};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -19,6 +19,7 @@ use std::{
 use url::Url;
 
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub const DEFAULT_ISSUER: &str = "https://auth.openai.com";
 const SCOPE: &str = "openid profile email offline_access api.connectors.read api.connectors.invoke";
 
 fn random() -> Result<String> {
@@ -44,7 +45,7 @@ impl BrowserGrant {
             redirect: format!("http://127.0.0.1:{port}/auth/callback"),
         })
     }
-    pub fn authorize_url(&self, issuer: &MockIssuer) -> String {
+    pub fn authorize_url(&self, issuer: &Issuer) -> String {
         let mut url = issuer.url("/oauth/authorize");
         url.query_pairs_mut().extend_pairs([
             ("response_type", "code"),
@@ -97,7 +98,7 @@ impl BrowserGrant {
             .map(Some)
             .context("Missing callback code")
     }
-    pub async fn exchange(&self, issuer: &MockIssuer, target: &str) -> Result<Tokens> {
+    pub async fn exchange(&self, issuer: &Issuer, target: &str) -> Result<Tokens> {
         issuer
             .exchange(&self.callback(target)?, &self.redirect, &self.verifier)
             .await
@@ -123,6 +124,24 @@ pub fn claims(token: &str) -> Value {
     decoded
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(Value::Null)
+}
+pub fn plan_label(token: &str) -> String {
+    let claims = claims(token);
+    let Some(plan) = claims["https://api.openai.com/auth"]["chatgpt_plan_type"]
+        .as_str()
+        .filter(|plan| {
+            !plan.is_empty()
+                && plan.len() <= 32
+                && plan
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+    else {
+        return "ChatGPT".into();
+    };
+    let mut label = plan.to_owned();
+    label[..1].make_ascii_uppercase();
+    format!("ChatGPT {label}")
 }
 fn account(token: &str) -> Option<String> {
     claims(token)["https://api.openai.com/auth"]["chatgpt_account_id"]
@@ -161,7 +180,7 @@ impl TokenReply {
     }
 }
 
-pub struct MockIssuer(Url);
+pub struct Issuer(Url);
 pub struct DeviceCode {
     pub verification_url: String,
     pub user_code: String,
@@ -180,25 +199,61 @@ struct DeviceGrant {
     authorization_code: String,
     code_verifier: String,
 }
-impl MockIssuer {
+impl Issuer {
     pub fn new(base: &str) -> Result<Self> {
-        let url = Url::parse(base).map_err(|_| anyhow::anyhow!("Invalid mock issuer"))?;
+        let url = Url::parse(base).map_err(|_| anyhow::anyhow!("Invalid OAuth issuer"))?;
         ensure!(
-            url.scheme() == "http"
-                && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+            ((url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]")))
+                || (url.scheme() == "https"
+                    && url.host_str() == Some("auth.openai.com")
+                    && url.port_or_known_default() == Some(443)))
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.query().is_none()
                 && url.fragment().is_none()
                 && url.path() == "/",
-            "Only loopback mock issuers are supported"
+            "OAuth issuer must be the default HTTPS issuer or numeric loopback mock"
         );
         Ok(Self(url))
+    }
+    pub fn is_mock(&self) -> bool {
+        self.0.scheme() == "http"
     }
     fn url(&self, path: &str) -> Url {
         self.0.join(path).expect("constant path")
     }
     async fn post(&self, path: &str, content_type: &str, body: String) -> Result<(u16, Vec<u8>)> {
+        if self.0.scheme() == "https" {
+            let result = tokio::time::timeout(Duration::from_secs(10), async {
+                let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                    .with_webpki_roots()
+                    .https_only()
+                    .enable_http1()
+                    .build();
+                let client = hyper_util::client::legacy::Client::builder(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .build(connector);
+                let request = http::Request::post(self.url(path).as_str())
+                    .header("content-type", content_type)
+                    .header("accept", "application/json")
+                    .body(Full::new(Bytes::from(body)))?;
+                let response = client.request(request).await?;
+                let status = response.status().as_u16();
+                let data = http_body_util::Limited::new(response.into_body(), 1024 * 1024)
+                    .collect()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Invalid OAuth response body"))?
+                    .to_bytes()
+                    .to_vec();
+                Ok::<_, anyhow::Error>((status, data))
+            })
+            .await;
+            return match result {
+                Ok(Ok(reply)) => Ok(reply),
+                _ => bail!("OAuth issuer request failed"),
+            };
+        }
         // Direct loopback connection: no ambient proxy, redirects or DNS.
         let ip = self.0.host_str().unwrap().trim_matches(['[', ']']);
         let addr: std::net::IpAddr = ip
@@ -272,7 +327,7 @@ impl MockIssuer {
     ) -> Result<Tokens> {
         for (home, private) in [(nib_home, true), (codex_home, false)] {
             let path = home.join("auth.json");
-            let Ok(mut store) = Store::load(&path) else {
+            let Ok(store) = Store::load(&path) else {
                 continue;
             };
             let Some(tokens) = store.tokens() else {
@@ -281,14 +336,38 @@ impl MockIssuer {
             if rejected.is_some_and(|r| r != tokens.access_token) {
                 return Ok(tokens);
             }
-            let exp = claims(&tokens.access_token)["exp"].as_i64();
+            let claims = claims(&tokens.access_token);
+            let exp = claims["exp"].as_i64().or_else(|| {
+                claims["exp"]
+                    .as_f64()
+                    .filter(|value| {
+                        value.is_finite() && *value >= i64::MIN as f64 && *value < i64::MAX as f64
+                    })
+                    .map(|value| value as i64)
+            });
             let stale = exp.is_some_and(|exp| rejected.is_some() || exp.saturating_sub(now) < 60);
             if !stale || tokens.refresh_token.is_empty() {
                 return Ok(tokens);
             }
-            let fresh = self.refresh(&tokens).await?;
+            let fresh = self
+                .refresh(&tokens)
+                .await
+                .context("Codex login expired and could not be refreshed; run nib login codex")?;
             let stamp = time::OffsetDateTime::from_unix_timestamp(now)?
                 .format(&time::format_description::well_known::Rfc3339)?;
+            // Merge into the latest file rather than discarding concurrent
+            // unrelated changes or a replacement login.
+            let mut store = Store::load(&path)?;
+            if let Some(current) = store.tokens() {
+                if current.access_token != tokens.access_token
+                    || current.account_id != tokens.account_id
+                    || current.refresh_token != tokens.refresh_token
+                {
+                    return Ok(current);
+                }
+            } else {
+                bail!("Codex sign-in changed during refresh; run nib login codex");
+            }
             store.set_tokens(&fresh, &stamp);
             store.save_with_mode(&path, private)?;
             return Ok(fresh);
@@ -344,8 +423,7 @@ impl MockIssuer {
             .await?,
         ))
     }
-    /// A loopback-only browser callback flow. The caller presents the URL;
-    /// no process is spawned and no live identity provider can be selected.
+    /// Browser callback always binds loopback. The caller presents the URL.
     pub async fn browser_login(
         &self,
         port: u16,
@@ -392,7 +470,13 @@ impl MockIssuer {
             let callback = target.and_then(|t| grant.parse_callback(t).ok());
             if let Some(callback) = callback {
                 let reply = match callback {
-                    Some(code) => self.exchange(&code, &grant.redirect, &grant.verifier).await,
+                    Some(code) => {
+                        cancel_wait(
+                            self.exchange(&code, &grant.redirect, &grant.verifier),
+                            cancel,
+                        )
+                        .await
+                    }
                     None => Err(anyhow::anyhow!("Sign-in denied")),
                 };
                 let (status, body) = if reply.is_ok() {
@@ -427,12 +511,12 @@ impl MockIssuer {
         prompt: impl FnOnce(&DeviceCode),
     ) -> Result<Tokens> {
         let deadline = Instant::now() + Duration::from_secs(900);
-        let device = self.request_device().await?;
+        let device = cancel_wait(self.request_device(), cancel).await?;
         prompt(&device);
         loop {
             ensure!(!cancel.load(Ordering::Acquire), "Sign-in canceled");
             ensure!(Instant::now() < deadline, "Sign-in timed out");
-            if let Some(tokens) = self.poll_device(&device).await? {
+            if let Some(tokens) = cancel_wait(self.poll_device(&device), cancel).await? {
                 ensure!(!cancel.load(Ordering::Acquire), "Sign-in canceled");
                 return Ok(tokens);
             }
@@ -442,6 +526,20 @@ impl MockIssuer {
                 ensure!(Instant::now() < deadline, "Sign-in timed out");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+        }
+    }
+}
+
+async fn cancel_wait<T>(
+    future: impl std::future::Future<Output = Result<T>>,
+    cancel: &AtomicBool,
+) -> Result<T> {
+    tokio::pin!(future);
+    loop {
+        ensure!(!cancel.load(Ordering::Acquire), "Sign-in canceled");
+        tokio::select! {
+            result=&mut future=>return result,
+            _=tokio::time::sleep(Duration::from_millis(100))=>{},
         }
     }
 }

@@ -314,14 +314,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if mock.mode=="unsupported" and count==1:
                     events.insert(-1,event("response.output_item.done",output_index=3,item={"type":"unreplayable_fixture"}))
                 self.wfile.write(frame(b"ping", opcode=9))
-                for e in events:
+                for index,e in enumerate(events):
                     data = json.dumps(e).encode()
                     # Fragmented text plus ping/pong handling, like the reference.
-                    self.wfile.write(frame(data[:3], fin=False) + frame(data[3:], opcode=0))
+                    packet=frame(data[:3],fin=False)+frame(data[3:],opcode=0)
+                    if mock.mode=="idle-partial" and count==1 and index==len(events)-1:
+                        # The reference's 300ms Run guarantees this byte is
+                        # queued before the next request. Pure arithmetic is
+                        # much faster; co-write it to exercise the same state.
+                        packet+=b"\x89"
+                    self.wfile.write(packet)
                 self.wfile.flush()
-                if mock.mode == "idle-partial" and count == 1:
-                    self.wfile.write(b"\x89")
-                    self.wfile.flush()
                 if mock.mode=="idle-ping":
                     self.wfile.write(frame(b"ping",opcode=9))
                     self.wfile.flush()
@@ -1008,6 +1011,7 @@ class CodexStreamingTests(StreamIdleTests, unittest.TestCase):
                 events = self.ask("effort wire", *args, env=env)
                 base = ("low" if model == "gpt-6.1-sol" else "none") if effort == "off" else effort
                 self.assert_complete(events)
+                self.assertEqual(self.values(events,"step"),[{"n":1,"effort":base}])
                 request, = self.server.observed()
                 self.assertEqual(request["path"], "/v1/codex/responses")
                 body = request["body"]

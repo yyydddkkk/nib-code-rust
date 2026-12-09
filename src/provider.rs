@@ -100,6 +100,7 @@ pub struct WireConfig {
     pub codex_websocket: bool,
     pub max_output: Option<u32>,
     pub key_hint: String,
+    pub allow_keyless: bool,
 }
 
 impl Default for WireConfig {
@@ -116,6 +117,7 @@ impl Default for WireConfig {
             codex_websocket: true,
             max_output: None,
             key_hint: "NIB_API_KEY".into(),
+            allow_keyless: false,
         }
     }
 }
@@ -225,6 +227,14 @@ pub struct ChatCompletions {
     limits: Limits,
     transport: transport::Transport,
     websocket_degraded: std::cell::Cell<bool>,
+    codex_login: Option<CodexLogin>,
+}
+
+struct CodexLogin {
+    issuer: nib::auth::oauth::Issuer,
+    nib_home: std::path::PathBuf,
+    codex_home: std::path::PathBuf,
+    tokens: std::cell::RefCell<nib::auth::Tokens>,
 }
 
 /// A summary has a caller-planned output budget and no externally visible deltas.
@@ -272,7 +282,7 @@ impl ChatCompletions {
         );
         ensure!(!model.trim().is_empty(), "model must not be empty");
         ensure!(
-            loopback || key.as_ref().is_some_and(|k| !k.is_empty()),
+            loopback || wire.allow_keyless || key.as_ref().is_some_and(|k| !k.is_empty()),
             "set NIB_API_KEY for the selected endpoint"
         );
         ensure!(
@@ -300,6 +310,7 @@ impl ChatCompletions {
             limits: Limits::default(),
             transport: transport::Transport::new(loopback)?,
             websocket_degraded: std::cell::Cell::new(false),
+            codex_login: None,
         })
     }
 
@@ -338,6 +349,63 @@ impl ChatCompletions {
         self.set_effort(effort.unwrap_or("default"))?;
         self.thinking = thinking;
         self.deepseek = deepseek;
+        Ok(())
+    }
+
+    pub fn logged_effort(&self) -> &str {
+        wire::logged_effort(self)
+    }
+
+    pub fn configure_codex_login(
+        &mut self,
+        issuer: &str,
+        nib_home: std::path::PathBuf,
+        codex_home: std::path::PathBuf,
+        tokens: nib::auth::Tokens,
+    ) -> Result<()> {
+        self.codex_login = Some(CodexLogin {
+            issuer: nib::auth::oauth::Issuer::new(issuer)?,
+            nib_home,
+            codex_home,
+            tokens: std::cell::RefCell::new(tokens),
+        });
+        Ok(())
+    }
+
+    fn request_credentials(&self) -> (Option<String>, Option<String>) {
+        if let Some(login) = &self.codex_login {
+            let tokens = login.tokens.borrow();
+            (
+                Some(tokens.access_token.clone()),
+                Some(tokens.account_id.clone()),
+            )
+        } else {
+            (self.key.clone(), self.wire.account_id.clone())
+        }
+    }
+
+    async fn current_codex_login(
+        &self,
+        rejected: Option<&str>,
+        clock: &timing::Clock<'_>,
+    ) -> AttemptResult<()> {
+        let Some(login) = &self.codex_login else {
+            return Ok(());
+        };
+        let fresh = clock
+            .wait(login.issuer.current_login(
+                &login.nib_home,
+                &login.codex_home,
+                rejected,
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+            ))
+            .await?
+            .map_err(|error| Failure::terminal(error.to_string()).named("InvalidCredentials"))?;
+        let mut current = login.tokens.borrow_mut();
+        if current.access_token != fresh.access_token || current.account_id != fresh.account_id {
+            self.transport.reset_session_socket();
+        }
+        *current = fresh;
         Ok(())
     }
 
