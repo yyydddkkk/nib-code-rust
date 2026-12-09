@@ -114,7 +114,7 @@ class Terminal:
 
 
 @contextlib.contextmanager
-def fixture(replies, configured=False, routes=None, vision=None):
+def fixture(replies, configured=False, routes=None, vision=None, fresh_login=False):
     requests = []
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -146,6 +146,27 @@ def fixture(replies, configured=False, routes=None, vision=None):
                    CODEX_HOME=str(home / '.codex'), NIB_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
                    NIB_MODEL="mock-view-model", NIB_API_KEY="test-only", NO_PROXY="127.0.0.1",
                    TERM="xterm-256color", TERM_PROGRAM="Apple_Terminal")
+        if fresh_login:
+            endpoint = env.pop("NIB_BASE_URL")
+            if fresh_login != "pristine":
+                nib_home = Path(env["NIB_HOME"])
+                nib_home.mkdir()
+                if fresh_login == "reuse":
+                    env.pop("CODEX_HOME")
+                    (nib_home / "config.toml").write_text(
+                        '[codex]\ntransport = "sse"\n'
+                        f'base_url = "{endpoint}"\n')
+                    codex = home / ".codex"
+                    codex.mkdir()
+                    (codex / "auth.json").write_text(json.dumps({"tokens": {
+                        "access_token": "fixture-codex-access", "account_id": "fixture-codex-account",
+                        "refresh_token": "fixture-codex-refresh"}}))
+                else:
+                    (nib_home / "config.toml").write_text(
+                        '[deepseek]\nmodel = "deepseek-flash"\n'
+                        f'base_url = "{endpoint}"\n')
+            env.pop("NIB_MODEL")
+            env.pop("NIB_API_KEY")
         if configured:
             nib_home = Path(env["NIB_HOME"])
             nib_home.mkdir()
@@ -171,7 +192,10 @@ def fixture(replies, configured=False, routes=None, vision=None):
             env["NIB_PROVIDER"] = "site"
         terminal = Terminal(root, env)
         try:
-            terminal.expect("Ask about this project")
+            if fresh_login:
+                terminal.wait(lambda: b"Choose a service" in terminal.read(), "first-run guide")
+            else:
+                terminal.expect("Ask about this project")
             yield terminal, root, requests
         finally:
             terminal.close()
@@ -196,6 +220,132 @@ class TuiTest(unittest.TestCase):
         self.assertEqual(termios.tcgetattr(t.slave), t.before)
         for marker in (b"\x1b[?1049l", b"\x1b[?2004l", b"\x1b[?1000l", b"\x1b[?25h"):
             self.assertIn(marker, t.read())
+
+    def test_first_run_login_guides_into_tui_without_echoing_key(self):
+        key = "synthetic-first-run-key"
+        routes = []
+        with fixture([answer("configured answer")], fresh_login=True, routes=routes) as (t, _, requests):
+            home = Path(t.env["NIB_HOME"])
+            self.assertIn(b"Not signed in", t.read())
+            self.assertIn(b"browser sign-in unavailable in this build", t.read())
+            self.assertFalse((home / "auth.json").exists())
+            self.assertFalse((home / "sessions").exists())
+            self.assertEqual(requests, [])
+            t.send("invalid-service\r")
+            t.wait(lambda: b"Unknown service" in t.read(), "invalid choice reprompts")
+            t.send("codex\r")
+            t.wait(lambda: b"Codex browser sign-in is unavailable" in t.read(), "unsupported OAuth reprompts")
+            t.send("deepseek\r")
+            t.wait(lambda: b"DeepSeek API key:" in t.read(), "private key prompt")
+            self.assertFalse(termios.tcgetattr(t.slave)[3] & termios.ECHO)
+            t.send(key + "\r")
+            t.expect("Ask about this project")
+            self.assertNotIn(key.encode(), t.read())
+            self.assertEqual(json.loads((home / "auth.json").read_text())["keys"], {"deepseek": key})
+            self.assertEqual((home / "auth.json").stat().st_mode & 0o777, 0o600)
+            self.assertIn('provider = "deepseek"', (home / "config.toml").read_text())
+            self.assertNotIn(key, (home / "config.toml").read_text())
+            self.assertEqual(requests, [])
+            t.send("hello\r")
+            t.expect("configured answer")
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(routes, [("/v1/chat/completions", "Bearer " + key)])
+            t.quit()
+            self.assert_restored_terminal(t)
+            self.assertNotIn(key.encode(), t.read())
+            # Restart with the saved credential: no guide or extra request.
+            resumed = Terminal(t.root, t.env)
+            try:
+                resumed.expect("Ask about this project")
+                self.assertNotIn(b"Not signed in", resumed.read())
+                self.assertEqual(len(requests), 1)
+                resumed.quit()
+                self.assert_restored_terminal(resumed)
+            finally:
+                resumed.close()
+
+    def test_first_run_reuses_codex_cli_only_after_consent(self):
+        from test_provider_protocols import responses
+        routes = []
+        def reply(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            for event in responses(False, True):
+                handler.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+            handler.wfile.flush()
+
+        with fixture([reply], fresh_login="reuse", routes=routes) as (t, _, requests):
+            nib = Path(t.env["NIB_HOME"])
+            cli_auth = Path(t.env["HOME"]) / ".codex/auth.json"
+            original = cli_auth.read_bytes()
+            config_before = (nib / "config.toml").read_bytes()
+            self.assertIn(b"reuse existing Codex CLI login", t.read())
+            self.assertFalse((nib / "sessions").exists())
+            t.send("codex\r")
+            t.wait(lambda: b"Read existing login without copying tokens?" in t.read(), "consent prompt")
+            t.send("n\r")
+            t.wait(lambda: t.read().count(b"Service (name or number") >= 2, "decline reprompts")
+            self.assertEqual((nib / "config.toml").read_bytes(), config_before)
+            self.assertFalse((nib / "auth.json").exists())
+            t.send("codex\r")
+            t.wait(lambda: t.read().count(b"Read existing login without copying tokens?") >= 2, "second consent prompt")
+            t.send("y\r")
+            t.expect("Ask about this project")
+            self.assertIn('reuse_codex_cli = true', (nib / "config.toml").read_text())
+            self.assertIn('provider = "codex"', (nib / "config.toml").read_text())
+            self.assertFalse((nib / "auth.json").exists())
+            self.assertEqual(cli_auth.read_bytes(), original)
+            self.assertEqual(requests, [])
+            self.assertNotIn(b"fixture-codex-access", t.read())
+            t.send("hello\r")
+            t.expect("mock answer")
+            self.assertEqual(routes, [("/v1/codex/responses", "Bearer fixture-codex-access")])
+            self.assertEqual(cli_auth.read_bytes(), original)
+            t.quit()
+            self.assert_restored_terminal(t)
+            # Subsequent startup reuses the saved reference without copying tokens.
+            restarted = Terminal(t.root, t.env)
+            try:
+                restarted.expect("Ask about this project")
+                self.assertNotIn(b"Not signed in", restarted.read())
+                restarted.quit()
+                self.assert_restored_terminal(restarted)
+            finally:
+                restarted.close()
+            # An explicit CODEX_HOME always overrides the saved default preference.
+            empty = Path(t.env["HOME"]) / "empty-codex"
+            empty.mkdir()
+            overridden = Terminal(t.root, {**t.env, "CODEX_HOME": str(empty)})
+            try:
+                overridden.wait(lambda: b"Choose a service" in overridden.read(), "explicit empty store")
+                overridden.send("\r")
+                overridden.wait_exit()
+                self.assertEqual(overridden.child.returncode, 0)
+                self.assertEqual(cli_auth.read_bytes(), original)
+                self.assertEqual(len(requests), 1)
+            finally:
+                overridden.close()
+
+    def test_first_run_cancel_never_creates_credentials_or_session(self):
+        for cancel_at in ("menu", "key", "signal"):
+            with self.subTest(cancel_at=cancel_at), fixture([], fresh_login="pristine") as (t, _, requests):
+                home = Path(t.env["NIB_HOME"])
+                self.assertFalse(home.exists())
+                if cancel_at != "menu":
+                    t.send("deepseek\r")
+                    t.wait(lambda: b"DeepSeek API key:" in t.read(), "private key prompt")
+                if cancel_at == "signal":
+                    t.child.send_signal(signal.SIGINT)
+                else:
+                    t.send("\r")
+                t.wait_exit()
+                self.assertEqual(t.child.returncode, 0)
+                self.assertEqual(termios.tcgetattr(t.slave), t.before)
+                self.assertFalse((home / "auth.json").exists())
+                self.assertFalse((home / "sessions").exists())
+                self.assertFalse(home.exists())
+                self.assertEqual(requests, [])
 
     def test_local_model_catalog_is_read_only(self):
         with fixture([]) as (t, _, requests):
@@ -375,11 +525,12 @@ class TuiTest(unittest.TestCase):
                 self.assertTrue(t.shown("deepseek/deepseek-flash · low"))
 
             select("deepseek/not-in-catalog", "Unknown model context window")
-            select("openai/gpt-6.1-terra", "openai/gpt-6.1-terra: No provider · run nib login")
+            cli_name = "nib-rust" if BIN.name == "nib-rust" else "nib"
+            select("openai/gpt-6.1-terra", f"openai/gpt-6.1-terra: No provider · run {cli_name} login")
             # Remove only the synthetic stored key. Existing provider remains
             # usable; preparing a replacement must fail before committing.
             (home / "auth.json").unlink()
-            select("deepseek/deepseek-v4-pro", "deepseek/deepseek-v4-pro: No provider · run nib login")
+            select("deepseek/deepseek-v4-pro", f"deepseek/deepseek-v4-pro: No provider · run {cli_name} login")
             t.send("Still using first provider\r")
             t.expect("Still original")
             self.assertEqual(requests[0]["model"], "deepseek-flash")

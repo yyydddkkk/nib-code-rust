@@ -4,7 +4,7 @@ use crate::config::{self, Env, FileConfig, catalog};
 use anyhow::{Context, Result, ensure};
 use std::{
     io::{self, BufRead, IsTerminal, Write},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 fn services(file: &FileConfig) -> Vec<(&str, &str)> {
@@ -22,16 +22,53 @@ fn services(file: &FileConfig) -> Vec<(&str, &str)> {
         )
         .collect()
 }
-fn line(reader: &mut impl BufRead) -> Result<String> {
+fn line(reader: &mut impl BufRead, cancel: &AtomicBool) -> Result<String> {
+    #[cfg(unix)]
+    if io::stdin().is_terminal() {
+        use nix::{
+            errno::Errno,
+            poll::{PollFd, PollFlags, poll},
+            unistd::read,
+        };
+        use std::os::fd::AsFd;
+        let stdin = io::stdin();
+        let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+        let mut bytes = vec![0; 65537];
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(String::new());
+            }
+            match poll(&mut fds, 100_u16) {
+                Ok(0) | Err(Errno::EINTR) => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Ok(String::new());
+            }
+            match read(&stdin, &mut bytes) {
+                Err(Errno::EINTR) => continue,
+                Err(error) => return Err(error.into()),
+                Ok(n) => {
+                    ensure!(n <= 65536, "Input too long");
+                    bytes.truncate(n);
+                    let text = String::from_utf8(bytes).context("Input is not valid UTF-8")?;
+                    return Ok(text.trim().into());
+                }
+            }
+        }
+    }
     let mut text = String::new();
     // Limit stdin to a reasonable credential line.
     std::io::Read::take(&mut *reader, 65537).read_line(&mut text)?;
     ensure!(text.len() <= 65536, "Input too long");
     Ok(text.trim().into())
 }
-fn secret(reader: &mut impl BufRead) -> Result<String> {
+fn secret(reader: &mut impl BufRead, name: &str, cancel: &AtomicBool) -> Result<String> {
     if !io::stdin().is_terminal() {
-        return line(reader);
+        print!("{name} API key: ");
+        io::stdout().flush()?;
+        return line(reader, cancel);
     }
     #[cfg(unix)]
     {
@@ -49,7 +86,10 @@ fn secret(reader: &mut impl BufRead) -> Result<String> {
             }
         }
         let _restore = Restore(&stdin, saved);
-        line(reader)
+        // The prompt is visible only after echo is disabled.
+        print!("{name} API key: ");
+        io::stdout().flush()?;
+        line(reader, cancel)
     }
     #[cfg(not(unix))]
     anyhow::bail!("Use stdin from a private pipe for key entry on this platform")
@@ -70,9 +110,48 @@ fn select_name<'a>(services: &[(&'a str, &'a str)], wanted: &str) -> Result<(&'a
         .context("Unknown service")
 }
 pub fn login(env: &Env, args: &[String], cancel: &AtomicBool) -> Result<()> {
+    login_inner(env, args, cancel, false, false).map(|_| ())
+}
+
+/// Interactive first-run login; no Session is created until the user signs in.
+pub fn first_run(env: &Env, cancel: &AtomicBool, reuse_local_codex: bool) -> Result<bool> {
+    println!("Not signed in · Choose a service to get started");
+    let Some(id) = login_inner(env, &[], cancel, true, reuse_local_codex)? else {
+        return Ok(false);
+    };
     let home = config::home(env)?;
     let file = FileConfig::load(&home)?;
-    let services = services(&file);
+    let (nib, codex) = stores(env, &home);
+    let mut selected = env.clone();
+    selected.insert("NIB_PROVIDER".into(), id.clone());
+    let lookup = Lookup {
+        env: &selected,
+        nib: &nib,
+        codex: &codex,
+    };
+    let cfg = file.resolve(&selected, &lookup, None)?;
+    config::save_model(&home, &id, &cfg.model, None)?;
+    Ok(true)
+}
+
+fn login_inner(
+    env: &Env,
+    args: &[String],
+    cancel: &AtomicBool,
+    guided: bool,
+    reuse_local_codex: bool,
+) -> Result<Option<String>> {
+    let home = config::home(env)?;
+    let file = FileConfig::load(&home)?;
+    let mut services = services(&file);
+    if guided && let Some(explicit) = env.get("NIB_PROVIDER") {
+        services.retain(|(id, _)| *id == explicit);
+        if services.is_empty()
+            && let Some(def) = catalog::definition(explicit)
+        {
+            services.push((def.id, def.name));
+        }
+    }
     let mut selected = None;
     for arg in args {
         if arg == "--device" {
@@ -97,18 +176,89 @@ pub fn login(env: &Env, args: &[String], cancel: &AtomicBool) -> Result<()> {
         };
         for (i, (id, name)) in services.iter().enumerate() {
             let c = lookup.select(id, file.settings(id).and_then(|s| s.api_key_env.as_deref()));
-            println!("{}  {:<12} {}", i + 1, name, c.source.description());
+            let description = if guided && *id == "codex" && !env.contains_key("NIB_AUTH_ISSUER") {
+                if reuse_local_codex {
+                    "reuse existing Codex CLI login".into()
+                } else {
+                    "browser sign-in unavailable in this build".into()
+                }
+            } else {
+                c.source.description()
+            };
+            println!("{}  {:<12} {}", i + 1, name, description);
         }
-        print!("Service (name or number): ");
-        io::stdout().flush()?;
-        let wanted = line(&mut reader)?;
-        if let Ok(n) = wanted.parse::<usize>() {
-            services
-                .get(n.wrapping_sub(1))
-                .copied()
-                .context("Unknown service")?
-        } else {
-            select_name(&services, &wanted)?
+        loop {
+            print!(
+                "{}",
+                if guided {
+                    "Service (name or number, Enter/Ctrl+C to cancel): "
+                } else {
+                    "Service (name or number): "
+                }
+            );
+            io::stdout().flush()?;
+            let wanted = line(&mut reader, cancel)?;
+            if guided && (wanted.is_empty() || cancel.load(Ordering::Acquire)) {
+                return Ok(None);
+            }
+            let service = if let Ok(n) = wanted.parse::<usize>() {
+                services
+                    .get(n.wrapping_sub(1))
+                    .copied()
+                    .context("Unknown service")
+            } else {
+                select_name(&services, &wanted)
+            };
+            match service {
+                Ok(("codex", _)) if guided && !env.contains_key("NIB_AUTH_ISSUER") => {
+                    if reuse_local_codex {
+                        let codex_home = config::default_codex_home(env)?;
+                        let mut selected = env.clone();
+                        selected.insert("NIB_PROVIDER".into(), "codex".into());
+                        let lookup = Lookup {
+                            env: &selected,
+                            nib: &nib,
+                            codex: &codex,
+                        };
+                        let cfg = file.resolve(&selected, &lookup, None)?;
+                        println!(
+                            "Reuse Codex CLI login at {} for {}?",
+                            codex_home.display(),
+                            cfg.base_url
+                        );
+                        print!("Read existing login without copying tokens? [y/N]: ");
+                        io::stdout().flush()?;
+                        let confirmation = line(&mut reader, cancel)?;
+                        if cancel.load(Ordering::Acquire) {
+                            return Ok(None);
+                        }
+                        if !matches!(confirmation.to_ascii_lowercase().as_str(), "y" | "yes") {
+                            continue;
+                        }
+                        // The first and only probe of the user's external
+                        // store is after consent. Never copy or print tokens.
+                        if Store::load(&codex_home.join("auth.json"))
+                            .ok()
+                            .and_then(|s| s.tokens())
+                            .is_some()
+                        {
+                            config::save_codex_reuse(&home, true)?;
+                            println!("Codex · using local Codex CLI login");
+                            return Ok(Some("codex".into()));
+                        }
+                        println!(
+                            "No usable Codex CLI login found. Sign in with the Codex CLI first or choose another service."
+                        );
+                    } else {
+                        println!(
+                            "Codex browser sign-in is unavailable in this build. Choose an API-key service or cancel."
+                        );
+                    }
+                }
+                Ok(service) => break service,
+                Err(error) if guided => println!("{error}"),
+                Err(error) => return Err(error),
+            }
         }
     };
     if id == "codex" {
@@ -150,17 +300,15 @@ pub fn login(env: &Env, args: &[String], cancel: &AtomicBool) -> Result<()> {
         };
         println!("Codex · signed in · {label}");
     } else {
-        print!("{name} API key: ");
-        io::stdout().flush()?;
-        let key = secret(&mut reader)?;
-        ensure!(
-            !cancel.load(std::sync::atomic::Ordering::Acquire),
-            "Sign-in canceled"
-        );
+        let key = secret(&mut reader, name, cancel)?;
+        if guided && (key.is_empty() || cancel.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
+        ensure!(!cancel.load(Ordering::Acquire), "Sign-in canceled");
         save_key(&home, id, &key)?;
         println!("{name} · key stored");
     }
-    Ok(())
+    Ok(Some(id.into()))
 }
 pub fn logout(env: &Env, args: &[String]) -> Result<()> {
     ensure!(args.len() == 1, "Usage: nib logout <service>");

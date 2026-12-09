@@ -353,22 +353,48 @@ impl ChatCompletions {
 
     fn body_for(&self, messages: &[Message], mode: RequestMode) -> Result<Value> {
         let summary_tokens = mode.summary_tokens();
+        let tool = json!({
+            "name": "run",
+            "description": "Evaluate JavaScript in a fresh isolated runtime. Only pure computation and console.log are available; no host files, shell, or network. Return the last expression or log results.",
+            "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"], "additionalProperties": false}
+        });
+        if self.wire.protocol != Protocol::ChatCompletions {
+            return wire::body(self, messages, &tool, mode);
+        }
+        let tools = summary_tokens
+            .is_none()
+            .then(|| json!([{"type":"function","function":tool}]));
+        let thinking = if summary_tokens.is_some() {
+            Some(false)
+        } else {
+            self.thinking
+        };
+        Ok(self.chat_body(
+            messages,
+            tools,
+            summary_tokens.or(self.wire.max_output),
+            thinking,
+        ))
+    }
+
+    fn chat_body(
+        &self,
+        messages: &[Message],
+        tools: Option<Value>,
+        max_tokens: Option<u32>,
+        thinking: Option<bool>,
+    ) -> Value {
         let mut body = json!({
             "model": self.model,
             "messages": messages,
             "stream": true,
             "stream_options": {"include_usage": true},
-            "tools": [{"type": "function", "function": {
-                "name": "run",
-                "description": "Evaluate JavaScript in a fresh isolated runtime. Only pure computation and console.log are available; no host files, shell, or network. Return the last expression or log results.",
-                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"], "additionalProperties": false}
-            }}]
         });
+        if let Some(tools) = tools {
+            body["tools"] = tools;
+        }
         // Strip opaque continuation from Chat wire messages, and only replay
         // reasoning from the matching model/service (or legacy untagged Chat).
-        if self.wire.protocol != Protocol::ChatCompletions {
-            return wire::body(self, messages, &body["tools"][0]["function"], mode);
-        }
         let mut budget = wire::ImageBudget::new(messages, self.wire.vision);
         for (wire_message, message) in body["messages"]
             .as_array_mut()
@@ -386,18 +412,15 @@ impl ChatCompletions {
             if let Message::Assistant { continuation, .. } = message {
                 let object = wire_message.as_object_mut().unwrap();
                 object.remove("continuation");
+                if object.get("content").is_some_and(Value::is_null) {
+                    object.remove("content");
+                }
                 if continuation.as_ref().is_some_and(|c| !self.matches(c)) {
                     object.remove("reasoning_content");
                 }
             }
         }
-        let thinking = if summary_tokens.is_some() {
-            body.as_object_mut().unwrap().remove("tools");
-            Some(false)
-        } else {
-            self.thinking
-        };
-        if let Some(max) = summary_tokens.or(self.wire.max_output) {
+        if let Some(max) = max_tokens {
             body["max_tokens"] = json!(max);
         }
         if self.deepseek
@@ -412,7 +435,7 @@ impl ChatCompletions {
         } else if self.effort != "default" {
             body["reasoning_effort"] = json!(self.effort);
         }
-        Ok(body)
+        body
     }
 
     fn fast_requested(&self) -> bool {

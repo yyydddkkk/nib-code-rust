@@ -1348,3 +1348,101 @@ fn slow_upload_gets_full_header_idle_budget_after_flush() {
         assert!(result.is_ok(), "{:?}", result.err().map(|e| e.reason));
     });
 }
+
+// Run explicitly on native Linux in an isolated test environment. A kernel
+// backlog policy that does not leave the third connection pending fails the
+// fixture, rather than counting a different I/O phase as handshake evidence.
+#[test]
+#[ignore = "requires native Linux loopback SYN_SENT observation in /proc"]
+fn native_pending_tcp_connect_cancellation_releases_socket() {
+    assert!(
+        std::path::Path::new("/proc/self/net/tcp").is_file(),
+        "native Linux fixture required"
+    );
+    let fixture_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    let listener = {
+        let _entered = fixture_runtime.enter();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        socket.listen(1).unwrap().into_std().unwrap()
+    };
+    drop(fixture_runtime);
+    let address = listener.local_addr().unwrap();
+    // Exactly two owned loopback connections fill the Linux accept queue;
+    // no external address, packet injection, routing or firewall changes.
+    let fillers = [
+        TcpStream::connect_timeout(&address, Duration::from_secs(1)).unwrap(),
+        TcpStream::connect_timeout(&address, Duration::from_secs(1)).unwrap(),
+    ];
+    let remote = format!("0100007F:{:04X}", address.port());
+    let owns = |inode: &str| {
+        let target = format!("socket:[{inode}]");
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .any(|path| path.as_os_str() == target.as_str())
+    };
+    let pending = || {
+        let table = std::fs::read_to_string("/proc/self/net/tcp").unwrap();
+        table.lines().skip(1).find_map(|line| {
+            let columns: Vec<_> = line.split_whitespace().collect();
+            // Linux TCP state 02 is SYN_SENT. Inspect only connections to
+            // this ephemeral fixture listener; ownership is checked separately.
+            (columns.len() > 9 && columns[2] == remote && columns[3] == "02")
+                .then(|| columns[9].to_owned())
+        })
+    };
+    assert!(pending().is_none());
+    let transport = Transport::new(true).unwrap();
+    let cancel = AtomicBool::new(false);
+    let endpoint = format!("http://{address}/");
+    thread::scope(|scope| {
+        let observer = scope.spawn(|| {
+            let start = Instant::now();
+            let inode = loop {
+                if let Some(inode) = pending() {
+                    break inode;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "fixture never observed SYN_SENT"
+                );
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert!(
+                owns(&inode),
+                "observed socket is not owned by transport process"
+            );
+            let observed = Instant::now();
+            while observed.elapsed() < Duration::from_millis(200) {
+                assert_eq!(
+                    pending().as_deref(),
+                    Some(inode.as_str()),
+                    "kernel handshake did not remain pending"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            cancel.store(true, Ordering::Release);
+            (inode, Instant::now())
+        });
+        let result = transport.run(transport.request(
+            &endpoint,
+            None,
+            b"{}".to_vec(),
+            &clock(&cancel),
+            &mut |_| {},
+        ));
+        let (inode, canceled) = observer.join().unwrap();
+        assert!(matches!(result, Err(e) if e.reason.contains("canceled")));
+        assert!(canceled.elapsed() < Duration::from_secs(1));
+        assert!(transport.connection.borrow().is_none());
+        assert!(!owns(&inode), "transport still owns the pending TCP socket");
+        assert!(pending().is_none());
+    });
+    drop(fillers);
+    drop(listener);
+}

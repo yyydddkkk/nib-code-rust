@@ -24,3 +24,21 @@ On macOS: format, strict Clippy, 56 Rust tests, debug build, 3 original loop tes
 - Protocol-neutral continuation, full JSON reporting and persisted records remain partial. The implementation retains Chat-specific Message representation. Later assigned integrations must not be treated as migrated.
 
 `migration/cases.json` records the evidence and the outstanding current-slice case. The passing tests are not a completed parity gate. This review does not approve or advance the slice. The reference and installed Zig nib remain unchanged.
+
+## Follow-up wire and native fixture review
+
+Re-audited the nine Chat variants of `test_stream_idle.py`, both Chat consistency/rejection cases from `test_providers.py`, and the pinned `openai.zig` request-body and `idle.zig` first-read tests. The observable Chat wire cases retain their original assertions. Persisted metrics and Codex variants have their own later-slice ownership; `test_session_metrics.py` already exercises several record scenarios but does not change that ownership.
+
+- The shared Chat encoder now treats tools, output limit and thinking independently. It omits an absent assistant content field instead of serializing `null`; nonempty and explicitly empty strings are still retained. Provider/model provenance and the durable record representation are unchanged. The exact tool-free JSON body, enabled/disabled thinking, matching and foreign reasoning, and bounded summary shape are asserted. The Session loop, compaction and resume tests independently require omission on the wire while preserving explicit null in the original records.
+- The SSE parser trims all trailing carriage returns, as the pinned parser does. An empty streamed argument is not recorded as a zero-byte arrival sample. The first-body timeout test now asserts the actual error name, prompt return, zero body bytes and absence of first-data/gap measurements. Added case-map links to these tests and the existing retry ordering and request-deadline cleanup tests; no cases were removed or moved.
+- Added `native_pending_tcp_connect_cancellation_releases_socket` as an explicitly ignored, opt-in native Linux fixture. It uses only a bounded loopback listener and owned sockets; it requires observation of the real request's owned kernel socket in `SYN_SENT` for at least 200 ms before cancellation, then asserts a canceled result, prompt return, released runtime, closed descriptor and no remaining pending socket. No external targets or machine-wide networking changes. The fixture compiles on macOS, but was **not executed on Linux**. A Linux runner with `/proc` and an accept-queue policy that leaves the connection pending is required. It fails if that state is not observed; the case remains unmapped until the native run and review.
+
+Native fixture command (on a suitable isolated Linux host, no privileged changes):
+
+```sh
+cargo test --locked native_pending_tcp_connect_cancellation_releases_socket -- --ignored --test-threads=1
+```
+
+`migrate.py check` still stops at `transport.cancel-dns-connect`. Do not remove the ignore or map the native test as passing evidence until it has been run and reviewed on Linux; the local gate and native platform acceptance remain separate. The generic tool-free encoder now has direct exact-shape unit evidence, but later public LLM integration is not implemented by this change. Remaining retry/diagnostic classifications, proxy/platform differences and later-slice integrations still require review. No acceptance, reference changes, installation or publication.
+
+Validation on macOS arm64: `cargo fmt --check`, `cargo check --locked`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` (161 passed, two explicitly ignored: existing resource soak and the new native fixture), `cargo build --locked` and all 315 Python tests across 26 scripts passed with the updated debug binary and isolated mock environments. This includes 17 streaming gate cases and the loop/Session record regressions. `cargo build --locked --release` passed (17.43 s warm build, 10,187,728-byte local binary); not a matched Zig benchmark or release approval. The official `python3 scripts/migrate.py check` still exits 1 on the unmapped native TCP case; `status` remains 0/14 accepted.

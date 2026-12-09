@@ -17,6 +17,10 @@ Repository: `/Users/derekyang/mycode/nib-code-rust`, branch `master`. Last imple
 
 ## Latest development delivery
 
+See [macOS local delivery](macos-local-delivery.md): native IUTF8 prompt restoration, quiet interactive ask status, verified arm64 archive and no-overwrite local `nib-rust` installer. The maintainer requested macOS first and will handle native Linux separately; formal parity and acceptance remain open.
+
+See the [follow-up provider streaming review](provider-streaming-review.md#follow-up-wire-and-native-fixture-review) for the unaccepted wire encoding, SSE and timing fixes and the new opt-in native Linux pending-connect fixture. The fixture is compiled on macOS, not executed on Linux; the missing evidence remains open and the formal migration gate still fails. Use the documented native test command instead of repeating macOS backlog probes.
+
 See [Session picker integration](session-picker-integration.md) for the increment after `324c2cf`: live `/resume` with full ID or project prefix, recent Session picker, failure-safe acknowledgement, restored recall, corrected `-c` and origin profile/status semantics, and fresh profile/tuning on `/new`. A new extracted Release artifact passed 315 Python tests across 26 scripts; 159 default Rust tests passed. Native pending TCP handshake cancellation remains unverified; acceptance unchanged. This supersedes the artifact/test counts below.
 
 See [Run output integration](run-output-integration.md) for the newer increment after `6715b11`: reference credential masking before clipping, masked full-output archives and live/restored presentation, historical native replay compatibility, request-deadline cleanup, and 512-cycle resource soak. The new extracted Release artifact passed 312 Python tests across 26 scripts; 158 default Rust tests and the separate soak passed. This supersedes the artifact/test counts below. Native pending TCP handshake evidence remains unavailable and acceptance is unchanged.

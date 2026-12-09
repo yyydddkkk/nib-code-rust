@@ -2,19 +2,17 @@
 
 Pinned reference: 87d4578afce2723267de4599b8df178185e200c8.
 The timing probes retain the reference byte cadence and stall behavior. This gate
-covers wire and observable JSON behavior, not the following pinned assertions:
-* Session records: model_ms, first_data_ms, max_gap_ms, max_content_gap_ms,
-  attempts/model_attempts (error names, byte counts, start/end), diagnostics,
-  no persisted assistant on failure, and legacy resume.
-* Provider internals: exact argument arrival samples/32-point downsampling,
-  attempt-reset of timing slots, sparse/final-only binding and run filtering,
-  fixed 65-slot storage, lazy allocation and failed growth, exact byte gaps,
-  retry sink's internal started/finished/data events, pre-canceled request not
-  called, and joining the canceled work/watcher (as distinct from process exit).
-* Tool-free request shape (ask always advertises tools); provider-specific
-  reasoning replay mismatch; Codex diagnostic detail concatenation.
-These require provider-level tests or later record/protocol/tool-free interfaces;
-passing this gate alone does not establish those contracts.
+covers wire and observable JSON behavior. Companion evidence includes:
+* tests/parity/test_session_metrics.py for persisted metrics and replay boundaries
+  (owned by session-log).
+* src/provider/{tests,metrics,transport_tests}.rs for argument timing, bounded
+  slots, retry event ordering, actual DNS/TLS cancellation and task cleanup.
+* src/provider/tests.rs and tests/parity/test_provider_summary.py for omitted
+  null fields, reasoning replay, and tool-free request encoding and summaries.
+  Interactive ask always advertises a tool.
+Native cancellation of a continuously pending kernel TCP handshake is still
+unverified. Provider/model reasoning mismatch and Codex diagnostic detail require
+separate review. Passing this gate alone does not establish full slice parity.
 Run with NIB_TEST_BIN or target/debug/nib, never with a configured live provider.
 """
 import http.server

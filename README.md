@@ -17,7 +17,7 @@ export NIB_MODEL=your-model
 ./target/debug/nib
 ```
 
-Sessions append completed Steps to JSONL under `$NIB_HOME/sessions`. During migration, the Rust CLI deliberately differs from Zig: `NIB_HOME` defaults to `$HOME/.nib-rust`, and `CODEX_HOME` defaults to `$NIB_HOME/codex`. This keeps the existing Zig and Codex installations out of default runtime discovery. Explicit `NIB_HOME` and `CODEX_HOME` values still take precedence; use temporary directories for tests. The config library's reference-compatible home lookup is unchanged unless callers opt into the development defaults. Use `ask -c <prompt>` to continue the current directory's latest root Session or `ask --resume <id> <prompt>` to select one explicitly. `/new` starts a new log; `/quit` or EOF exits. Chat Completions requests use SSE, with non-streaming JSON response compatibility. A failed Step does not discard earlier completed Steps. `ask --json` emits incremental text and reasoning events, retry notices, usage and Turn timing. Session compatibility is still partial.
+Sessions append completed Steps to JSONL under `$NIB_HOME/sessions`. During migration, the Rust CLI deliberately differs from Zig: `NIB_HOME` defaults to `$HOME/.nib-rust`, and `CODEX_HOME` defaults to `$NIB_HOME/codex`. This keeps the existing Zig and Codex installations out of default runtime discovery. The first-run guide can explicitly opt into reusing the local Codex CLI login; it saves `reuse_codex_cli = true` in the Rust configuration and reads the Codex CLI store without copying tokens. An explicit `CODEX_HOME` still takes precedence; use temporary directories for tests. The config library's reference-compatible home lookup is unchanged unless callers opt into the development defaults. Use `ask -c <prompt>` to continue the current directory's latest root Session or `ask --resume <id> <prompt>` to select one explicitly. `/new` starts a new log; `/quit` or EOF exits. Chat Completions requests use SSE, with non-streaming JSON response compatibility. A failed Step does not discard earlier completed Steps. `ask --json` emits incremental text and reasoning events, retry notices, usage and Turn timing. Session compatibility is still partial.
 
 ## Architecture
 
@@ -30,6 +30,40 @@ Sessions append completed Steps to JSONL under `$NIB_HOME/sessions`. During migr
 - `main.rs`: line interface, TUI adapter, `ask`, standalone `js`, and the minimal config/auth CLI adapter.
 
 The Session and QuickJS execution loop remains synchronous; Tokio is scoped to network I/O. During migration, use isolated configuration, credential and Session homes. Host tools, background tasks and full product parity remain incomplete.
+
+## Local macOS arm64 development delivery
+
+Build a fresh local release archive and verify it offline:
+
+```sh
+cargo build --locked --release
+python3 scripts/package_macos.py target/release/nib target/macos-artifact
+python3 scripts/release_artifact.py target/macos-artifact macos arm64
+```
+
+For a side-by-side trial, choose a new or empty existing directory:
+
+```sh
+mkdir -p target/local-rust-bin
+python3 scripts/install_macos.py target/macos-artifact target/local-rust-bin
+./target/local-rust-bin/nib-rust --version
+```
+
+The installer verifies the archive and ARM64 Mach-O payload, publishes only
+`nib-rust` without overwriting an existing file or symlink, and never discovers
+the installed Zig binary or changes PATH, configuration, credentials or Sessions.
+The archive is unsigned and intended for local development; checksum checks are
+not authenticity verification. The two implementations retain independent homes.
+
+On an unconfigured interactive terminal, running `nib-rust` opens the first-run
+sign-in guide. Select Codex and confirm reuse of the existing Codex CLI login, or
+choose an API-key service and enter its key privately. The selected service is
+saved in the independent Rust home and the TUI opens. Enter on an empty prompt
+or Ctrl+C cancels without creating a Session. Real Codex browser sign-in and
+real token-refresh integration remain unimplemented; the existing CLI login
+must be usable. Noninteractive `ask` still requires a configured provider and
+never prompts unexpectedly. To disable the saved Codex CLI fallback, set
+`reuse_codex_cli = false` in the Rust `config.toml`.
 
 ## Full migration
 

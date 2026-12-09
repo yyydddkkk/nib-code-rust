@@ -6,7 +6,7 @@ mod tests;
 use crate::auth::{Credential, Lookup, Store};
 use anyhow::{Context, Result, bail, ensure};
 pub use catalog::Protocol;
-pub use persist::{add_endpoint, save_effort, save_model};
+pub use persist::{add_endpoint, save_codex_reuse, save_effort, save_model};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -36,6 +36,10 @@ pub fn codex_home(env: &Env) -> Result<PathBuf> {
     if let Some(path) = env.get("CODEX_HOME") {
         return Ok(path.into());
     }
+    default_codex_home(env)
+}
+/// The Codex CLI default, independent of nib's development isolation.
+pub fn default_codex_home(env: &Env) -> Result<PathBuf> {
     Ok(user_home(env)?.join(".codex"))
 }
 /// Opt-in isolation for the Rust executable during migration. Library callers
@@ -292,6 +296,7 @@ pub struct Sandbox {
 #[derive(Clone, Default)]
 pub struct FileConfig {
     pub provider: Option<String>,
+    pub reuse_codex_cli: bool,
     pub effort: Option<Effort>,
     pub simple: bool,
     pub open: Option<String>,
@@ -385,6 +390,7 @@ impl FileConfig {
         for (key, value) in table {
             match key.as_str() {
                 "provider" => out.provider = Some(decode(value, "provider")?),
+                "reuse_codex_cli" => out.reuse_codex_cli = decode(value, "reuse_codex_cli")?,
                 "effort" => out.effort = Some(Effort::parse(&decode::<String>(value, "effort")?)?),
                 "ui" => {
                     out.simple = match value.as_str() {

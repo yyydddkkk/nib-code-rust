@@ -379,6 +379,10 @@
         {
           "path": "tests/parity/test_provider_streaming.py",
           "symbol": "test_request_shape"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "chat_wire_omits_null_fields_and_tools_for_summary"
         }
       ]
     },
@@ -391,6 +395,10 @@
         {
           "path": "tests/parity/test_provider_streaming.py",
           "symbol": "test_effort_wire"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "chat_wire_omits_null_fields_and_tools_for_summary"
         }
       ]
     },
@@ -410,6 +418,10 @@
         {
           "path": "src/provider/tests.rs",
           "symbol": "request_effort_and_sse_round_trip"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "chat_call_without_argument_bytes_has_no_timing_sample"
         }
       ]
     },
@@ -455,6 +467,10 @@
         {
           "path": "tests/parity/test_provider_streaming.py",
           "symbol": "test_main_retries_idle_attempt"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "idle_timeout_closes_socket_and_partial_lines_reset_idle"
         }
       ]
     },
@@ -495,6 +511,10 @@
         {
           "path": "tests/parity/test_provider_streaming.py",
           "symbol": "test_content_and_request_deadlines"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "request_deadline_drops_pending_work_before_return_without_setting_cancel"
         }
       ]
     },
@@ -539,6 +559,10 @@
         {
           "path": "src/provider/tests.rs",
           "symbol": "retries_unseen_failure_then_completes_with_fresh_usage"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "argument_only_stream_retries_with_fresh_timing_and_ordered_attempts"
         }
       ]
     },

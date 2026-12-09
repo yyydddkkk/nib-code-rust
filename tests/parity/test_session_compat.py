@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import test_loop
-from test_loop import answer
+from test_loop import answer, chat_wire
 
 
 def message(role, content, **fields):
@@ -262,7 +262,7 @@ class SessionCompatTest(unittest.TestCase):
         compacted = [message("user", "Earlier session summary:\nhandoff")] + recent
         expected = header["messages"] + compacted
         self.assertEqual(failed_request["messages"],
-                         expected + [message("user", "uncommitted prompt")])
+                         chat_wire(expected) + [message("user", "uncommitted prompt")])
         self.assertTrue(path.read_bytes().startswith(before))
         compact, diagnostic = self.rows(path)[-2:]
         self.assertEqual(compact["from"], 1)
@@ -275,7 +275,7 @@ class SessionCompatTest(unittest.TestCase):
         self.ask(path, "new prompt")
         self.assertEqual(len(self.requests), 3)
         self.assertEqual(self.requests[-1][2]["messages"],
-                         expected + [message("user", "new prompt")])
+                         chat_wire(expected) + [message("user", "new prompt")])
         self.assertEqual(self.rows(path)[-1]["from"], len(expected))
 
     def fork_fixture(self):
@@ -307,12 +307,12 @@ class SessionCompatTest(unittest.TestCase):
         self.ask(child, "failed child", ok=False)
         self.assertEqual(self.rows(child)[-1]["diagnostic"]["step"], 1)
         self.assertEqual(self.requests[-1][2]["messages"],
-                         header["messages"] + [message("user", "failed child")])
+                         chat_wire(header["messages"]) + [message("user", "failed child")])
         self.replies.append(answer("child answer"))
         self.ask(child, "child first")
         self.assertEqual(len(self.requests), 2)
         self.assertEqual(self.requests[-1][2]["messages"],
-                         header["messages"] + [message("user", "child first")])
+                         chat_wire(header["messages"]) + [message("user", "child first")])
         self.assertEqual(self.rows(child)[0], header)
         self.assertEqual(self.rows(child)[-1]["from"], len(header["messages"]))
         self.replies.extend([answer("handoff"), 400])

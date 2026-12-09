@@ -4,6 +4,8 @@ use std::{
     io::{self, BufRead, IsTerminal, Read, Write},
 };
 
+pub(crate) mod status;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const HELP: &str = "nib · a coding agent whose unit of work is a Run
@@ -255,15 +257,7 @@ pub fn read_prompt(prompt: Option<String>, json: bool) -> Result<Option<String>,
         }
         Some(_) => Ok(prompt),
         None if !json && stdin.is_terminal() => {
-            eprint!("nib > ");
-            io::stderr()
-                .flush()
-                .map_err(|e| Error::new(e.to_string()))?;
-            let mut bytes = Vec::new();
-            stdin
-                .lock()
-                .read_until(b'\n', &mut bytes)
-                .map_err(|e| Error::new(e.to_string()))?;
+            let bytes = read_terminal_line(&stdin).map_err(|e| Error::new(e.to_string()))?;
             let line = String::from_utf8(bytes).map_err(|_| Error::utf8())?;
             let line = line.trim_end_matches(['\r', '\n']);
             Ok((!line.trim().is_empty()).then(|| line.to_owned()))
@@ -273,6 +267,30 @@ pub fn read_prompt(prompt: Option<String>, json: bool) -> Result<Option<String>,
             code: Some("MissingPrompt"),
         }),
     }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_prompt;
+
+fn read_terminal_line(stdin: &io::Stdin) -> io::Result<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    let mode = macos_prompt::InputMode::enable(stdin)?;
+    let result = (|| {
+        eprint!("nib > ");
+        io::stderr().flush()?;
+        #[cfg(target_os = "macos")]
+        if let Some(mode) = &mode {
+            return mode.read();
+        }
+        let mut bytes = Vec::new();
+        stdin.lock().read_until(b'\n', &mut bytes)?;
+        Ok(bytes)
+    })();
+    #[cfg(target_os = "macos")]
+    if let Some(mode) = mode {
+        mode.finish()?;
+    }
+    result
 }
 
 #[cfg(test)]

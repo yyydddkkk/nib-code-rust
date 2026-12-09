@@ -19,6 +19,13 @@ def run_call(code):
     return {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{"id": "run-1", "type": "function", "function": {"name": "run", "arguments": json.dumps({"code": code})}}]}, "finish_reason": "tool_calls"}]}
 
 
+def chat_wire(messages):
+    # Zig openai.requestBody omits null optional fields, even when a legacy
+    # record explicitly stores null content. Keep the record fixture intact.
+    return [{k: v for k, v in m.items() if not (k == "content" and v is None)}
+            if m["role"] == "assistant" else m for m in messages]
+
+
 class LoopTest(unittest.TestCase):
     def setUp(self):
         self.requests = []
@@ -80,6 +87,7 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(request["tools"][0]["function"]["name"], "run")
         history = self.requests[1][2]["messages"]
         self.assertEqual([m["role"] for m in history], ["system", "user", "assistant", "tool"])
+        self.assertNotIn("content", history[2])
         self.assertEqual(history[-1]["tool_call_id"], "run-1")
         self.assertEqual(json.loads(history[-1]["content"])["value"], "42")
 

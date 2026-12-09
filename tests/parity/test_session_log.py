@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import test_loop
-from test_loop import answer, run_call
+from test_loop import answer, chat_wire, run_call
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -65,7 +65,8 @@ class SessionLogTest(unittest.TestCase):
         done = self.ask("-c", "recover")
         self.assertEqual(self.path(done), path)
         self.assertEqual(self.requests[-1][2]["messages"],
-                         header["messages"] + step["messages"] + [{"role":"user","content":"recover"}])
+                         chat_wire(header["messages"] + step["messages"]) + [{"role":"user","content":"recover"}])
+        self.assertIsNone(step["messages"][1]["content"])
         self.assertEqual(self.records(path)[-1]["turn_step"], 1)
         self.assertEqual(self.records(path)[0], header)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -120,6 +121,7 @@ class SessionLogTest(unittest.TestCase):
         self.assertEqual(request["model"], "legacy")
         self.assertEqual(request["messages"][0]["content"], "old system")
         self.assertEqual(request["messages"][2]["reasoning_content"], "old reasoning")
+        self.assertNotIn("content", request["messages"][2])
         self.assertEqual(request["messages"][2]["tool_calls"][0]["type"], "function")
         self.assertNotIn("run_ok", request["messages"][3])
         self.assertEqual(self.records(path)[0], rows[0])

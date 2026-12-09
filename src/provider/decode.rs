@@ -28,7 +28,12 @@ impl Sse {
             self.line.push(byte);
             return Ok(None);
         }
-        let line = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
+        let end = self
+            .line
+            .iter()
+            .rposition(|&b| b != b'\r')
+            .map_or(0, |i| i + 1);
+        let line = &self.line[..end];
         let result = if line.is_empty() && self.pending {
             self.pending = false;
             Some(std::mem::take(&mut self.data))
@@ -405,7 +410,8 @@ mod tests {
     fn sse_joins_data_lines_and_ignores_comments() {
         let mut s = Sse::default();
         let mut events = Vec::new();
-        for b in b": keep-alive\r\nevent: msg\ndata: {\"a\":1}\r\ndata:2\r\n\r\n\ndata: [DONE]\n\n"
+        for b in
+            b": keep-alive\r\nevent: msg\ndata: {\"a\":1}\r\ndata:2\r\r\n\r\r\n\ndata: [DONE]\n\n"
         {
             if let Some(data) = s.feed(*b).unwrap() {
                 events.push(data);

@@ -88,6 +88,7 @@ fn entry() -> Result<()> {
             json,
             prompt,
         } => {
+            let interactive_ask = prompt.is_none() && !json && io::stdin().is_terminal();
             let prompt = match cli::read_prompt(prompt, json) {
                 Ok(Some(prompt)) => prompt,
                 Ok(None) => return Ok(()),
@@ -109,19 +110,34 @@ fn entry() -> Result<()> {
             if json {
                 emit(json!({"start": {"session_id": session.id()}}));
             }
+            let status = interactive_ask
+                .then(cli::status::AskStatus::start)
+                .flatten();
             let mut stats = TurnStats::default();
             let answer =
                 session.turn_with_images(prompt, &options.images, &cancel, &mut stats, |event| {
                     if json {
                         json_event(event, &effort);
-                    } else {
+                    } else if let Some(status) = &status {
+                        status.event(event);
+                    } else if !interactive_ask {
                         show_session_event(event);
                     }
                 });
+            // Join the status worker and clear its line before final output or errors.
+            drop(status);
             match answer {
                 Ok(answer) if json => emit(
                     json!({"end": {"text": answer, "usage": stats.usage, "steps": stats.steps, "timing":stats.timing}}),
                 ),
+                Ok(answer) if interactive_ask => {
+                    let text = terminal_text(&answer);
+                    print!("{text}");
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        println!();
+                    }
+                    io::stdout().flush()?;
+                }
                 Ok(answer) => println!("{}", terminal_text(&answer)),
                 Err(error) if json => {
                     emit(
@@ -162,7 +178,24 @@ fn cancellation() -> Result<Arc<AtomicBool>> {
 // Resolve the development defaults only for commands that need a runtime home.
 // No process-global environment changes, and help/version/js remain independent.
 fn runtime_env() -> Result<Env> {
-    config::development_env(env::vars().collect())
+    let raw: Env = env::vars().collect();
+    let explicit_codex_home = raw.contains_key("CODEX_HOME");
+    let mut resolved = config::development_env(raw)?;
+    // Only a saved, explicit opt-in enables the Codex CLI fallback. Merely
+    // opening a fresh Rust installation never probes the live Codex store.
+    if !explicit_codex_home
+        && config::FileConfig::load(&config::home(&resolved)?)
+            .is_ok_and(|file| file.reuse_codex_cli)
+    {
+        let home = config::default_codex_home(&resolved)?;
+        resolved.insert(
+            "CODEX_HOME".into(),
+            home.into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("Invalid Codex home path"))?,
+        );
+    }
+    Ok(resolved)
 }
 
 fn effective_config(
@@ -256,14 +289,36 @@ fn connect(
     Ok((session, effort))
 }
 
+#[derive(Debug)]
+struct NoProvider;
+impl std::fmt::Display for NoProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let rust_alias = env::args_os().next().is_some_and(|path| {
+            std::path::Path::new(&path)
+                .file_name()
+                .is_some_and(|name| name == "nib-rust")
+        });
+        write!(
+            f,
+            "No provider · run {} login",
+            if rust_alias { "nib-rust" } else { "nib" }
+        )
+    }
+}
+impl std::error::Error for NoProvider {}
+
 fn prepare_provider(
     cfg: config::Resolved,
     env: &Env,
 ) -> Result<(ChatCompletions, session::Settings)> {
-    ensure!(
-        cfg.credential.source.available() || cfg.provider == "chat_completions",
-        "No provider · run nib login"
-    );
+    let keyless_chat = cfg.provider == "chat_completions"
+        && cfg
+            .base_url
+            .parse::<http::Uri>()
+            .is_ok_and(|uri| matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]")));
+    if !cfg.credential.source.available() && !keyless_chat {
+        return Err(NoProvider.into());
+    }
     let effort = cfg.reasoning.chat_effort().to_owned();
     let protocol = match cfg.protocol {
         nib::config::Protocol::ChatCompletions => Protocol::ChatCompletions,
@@ -329,11 +384,23 @@ fn prepare_provider(
 }
 
 fn start_interactive(effort: Option<&str>, resume: Option<&Resume>) -> Result<()> {
-    let env = runtime_env()?;
+    let mut env = runtime_env()?;
     let effort_override = effort.map(str::to_owned);
-    let (session, effort) = connect(&env, effort, resume)?;
+    let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
     let cancel = cancellation()?;
-    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+    let (session, effort) = match connect(&env, effort, resume) {
+        Ok(connected) => connected,
+        Err(error) if terminal && resume.is_none() && error.is::<NoProvider>() => {
+            if !nib::auth::cli::first_run(&env, &cancel, env::var_os("CODEX_HOME").is_none())? {
+                return Ok(());
+            }
+            // Apply the user's saved Codex CLI opt-in or newly stored API key.
+            env = runtime_env()?;
+            connect(&env, effort, resume)?
+        }
+        Err(error) => return Err(error),
+    };
+    if terminal {
         interactive_tui(session, effort, cancel, env, effort_override)
     } else {
         interactive(session, cancel, env, effort_override)

@@ -250,13 +250,17 @@ impl Clock<'_> {
         }) = result
         {
             for (index, call) in tool_calls.iter().enumerate().filter(|_| !explicit_bindings) {
-                metrics
-                    .final_arguments(
-                        index,
-                        call.function.arguments.len(),
-                        self.step_started.elapsed(),
-                    )
-                    .map_err(|_| Failure::terminal("argument timing allocation failed"))?;
+                // A Chat call without argument bytes has no arrival sample.
+                // Protocols with final-only inputs bind those explicitly.
+                if !call.function.arguments.is_empty() {
+                    metrics
+                        .final_arguments(
+                            index,
+                            call.function.arguments.len(),
+                            self.step_started.elapsed(),
+                        )
+                        .map_err(|_| Failure::terminal("argument timing allocation failed"))?;
+                }
                 metrics.bind(index, index);
             }
             metrics

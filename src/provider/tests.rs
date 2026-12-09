@@ -71,6 +71,136 @@ fn fast_limits() -> Limits {
 }
 
 #[test]
+fn chat_wire_omits_null_fields_and_tools_for_summary() {
+    let mut provider = ChatCompletions::new("http://127.0.0.1:1", "m".into(), None).unwrap();
+    let call = ToolCall {
+        id: "c1".into(),
+        kind: "function".into(),
+        function: FunctionCall {
+            name: "run".into(),
+            arguments: "{}".into(),
+        },
+    };
+    let mut messages = vec![
+        Message::User {
+            content: "hi".into(),
+            images: vec![],
+        },
+        Message::Assistant {
+            content: Some(String::new()),
+            tool_calls: vec![call],
+            reasoning_content: None,
+            continuation: None,
+        },
+        Message::Tool {
+            tool_call_id: "c1".into(),
+            content: "ok".into(),
+        },
+    ];
+    let expected = json!([
+        {"role":"user","content":"hi"},
+        {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"run","arguments":"{}"}}]},
+        {"role":"tool","content":"ok","tool_call_id":"c1"}
+    ]);
+    assert_eq!(
+        provider.chat_body(&messages, None, None, None),
+        json!({
+            "model":"m", "messages":expected, "stream":true,
+            "stream_options":{"include_usage":true}
+        })
+    );
+    let body = provider.body(&messages).unwrap();
+    assert_eq!(body["messages"], expected);
+    assert!(body.get("thinking").is_none());
+    assert!(body.get("reasoning_effort").is_none());
+    assert!(body.get("max_tokens").is_none());
+    let summary = provider
+        .body_for(&messages, RequestMode::Summary { max_tokens: 512 })
+        .unwrap();
+    assert_eq!(
+        summary,
+        json!({
+            "model":"m", "messages":expected, "stream":true,
+            "stream_options":{"include_usage":true}, "max_tokens":512,
+            "thinking":{"type":"disabled"}
+        })
+    );
+    let tag = provider.continuation(vec![]);
+    messages.push(Message::Assistant {
+        content: None,
+        tool_calls: vec![],
+        reasoning_content: Some("r".into()),
+        continuation: Some(tag),
+    });
+    provider.set_effort("max").unwrap();
+    assert_eq!(
+        provider.chat_body(&messages[3..], None, None, Some(true)),
+        json!({"model":"m","messages":[{"role":"assistant","reasoning_content":"r"}],
+            "thinking":{"type":"enabled"},"reasoning_effort":"max",
+            "stream":true,"stream_options":{"include_usage":true}})
+    );
+    let on = provider.body(&messages).unwrap();
+    assert_eq!(
+        on["messages"][3],
+        json!({"role":"assistant","reasoning_content":"r"})
+    );
+    assert_eq!(on["thinking"], json!({"type":"enabled"}));
+    assert_eq!(on["reasoning_effort"], "max");
+    provider
+        .configure_reasoning(Some(false), Some("max"), true)
+        .unwrap();
+    let off = provider.body(&messages).unwrap();
+    assert_eq!(off["thinking"], json!({"type":"disabled"}));
+    assert!(off.get("reasoning_effort").is_none());
+    let mut foreign = provider.continuation(vec![]);
+    foreign.provider = "other".into();
+    let Message::Assistant { continuation, .. } = &mut messages[3] else {
+        panic!("missing assistant")
+    };
+    *continuation = Some(foreign);
+    assert_eq!(
+        provider.body(&messages).unwrap()["messages"][3],
+        json!({"role":"assistant"})
+    );
+    // The stored Message format is untouched by the wire-only omission.
+    assert_eq!(
+        serde_json::to_value(&messages[3]).unwrap().get("content"),
+        Some(&Value::Null)
+    );
+}
+
+#[test]
+fn chat_call_without_argument_bytes_has_no_timing_sample() {
+    let (mut provider, worker) = server(|socket, _| {
+        headers(socket, "text/event-stream");
+        socket.write_all(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"run\",\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n").unwrap();
+    });
+    let mut events = Vec::new();
+    let reply = provider
+        .complete(
+            &[],
+            &mut |event| events.push(event),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    let Message::Assistant { tool_calls, .. } = reply.message else {
+        panic!("missing assistant")
+    };
+    assert_eq!(tool_calls[0].function.arguments, "");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, StreamEvent::ToolArguments { .. }))
+    );
+    let Some(StreamEvent::AttemptFinished(report)) = events.last() else {
+        panic!("missing report")
+    };
+    assert!(report.codes.is_empty());
+    assert_eq!(report.content_bytes, 0);
+    worker.join().unwrap();
+}
+
+#[test]
 fn request_effort_and_sse_round_trip() {
     let (mut provider, worker) = server(|socket, body| {
         assert_eq!(body["stream"], true);
@@ -248,12 +378,24 @@ fn idle_timeout_closes_socket_and_partial_lines_reset_idle() {
         closed(socket);
     });
     provider.set_limits(fast_limits()).unwrap();
+    let mut report = None;
+    let started = Instant::now();
     let result = provider.attempt(
         &provider.body(&[]).unwrap(),
-        &mut |_| {},
+        &mut |event| {
+            if let StreamEvent::AttemptFinished(value) = event {
+                report = Some(value);
+            }
+        },
         &AtomicBool::new(false),
     );
     assert!(matches!(result, Err(e) if e.reason.contains("Stream idle timeout")));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let report = report.unwrap();
+    assert_eq!(report.error_name, Some("StreamIdleTimeout"));
+    assert_eq!(report.bytes, 0);
+    assert_eq!(report.first_data_ms, None);
+    assert_eq!(report.max_gap_ms, None);
     worker.join().unwrap();
 
     let (mut provider, worker) = server(|socket, _| {

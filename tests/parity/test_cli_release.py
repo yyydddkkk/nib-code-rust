@@ -420,5 +420,141 @@ class ArtifactTest(unittest.TestCase):
         self.assertIn(hashlib.sha256(self.payload).hexdigest(), result.stdout)
 
 
+class TerminalAsk:
+    def __init__(self, cwd, env, clear_utf8=False):
+        import pty
+        import termios
+        self.master, slave = pty.openpty()
+        self.screen = bytearray()
+        self.iutf8 = getattr(termios, "IUTF8", 0x4000)
+        self.initial = termios.tcgetattr(slave)
+        try:
+            if clear_utf8:
+                self.initial[0] &= ~self.iutf8
+                self.initial[6][termios.VERASE] = b"\x7f"
+                termios.tcsetattr(slave, termios.TCSANOW, self.initial)
+            self.child = subprocess.Popen([str(BIN), "ask"], cwd=cwd, env=env,
+                                          stdin=slave, stderr=slave, stdout=subprocess.PIPE)
+        except BaseException:
+            os.close(self.master)
+            raise
+        finally:
+            os.close(slave)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.child.poll() is None:
+            self.child.kill()
+        self.child.communicate(timeout=5)
+        os.close(self.master)
+
+    def send(self, text):
+        os.write(self.master, text)
+
+    def until(self, text):
+        import errno
+        import select
+        import time
+        deadline = time.monotonic() + 8
+        while text is None or text not in self.screen:
+            if not select.select([self.master], [], [], max(0, deadline-time.monotonic()))[0]:
+                raise AssertionError(f"Timed out reading terminal: {self.screen!r}")
+            try:
+                chunk = os.read(self.master, 8192)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                chunk = b""
+            if not chunk:
+                if text is not None:
+                    raise AssertionError(f"Terminal closed before {text!r}: {self.screen!r}")
+                return
+            self.screen.extend(chunk)
+
+    def finish(self, code):
+        self.until(None)
+        stdout, _ = self.child.communicate(timeout=5)
+        assert self.child.returncode == code, (self.child.returncode, self.screen)
+        return stdout
+
+
+@unittest.skipUnless(sys.platform == "darwin", "requires native macOS PTY")
+class MacPromptTest(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / "tests"))
+        import test_loop
+        test_loop.LoopTest.setUp(self)
+        self.addCleanup(test_loop.LoopTest.tearDown, self)
+        self.env["TERM"] = "dumb"
+        self.replies.append(test_loop.answer("mock answer"))
+
+    def test_terminal_utf8_erase_and_restore(self):
+        import signal
+        import termios
+        for sig in (None, signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig), TerminalAsk(self.cwd, self.env, clear_utf8=True) as term:
+                term.until(b"nib > ")
+                self.assertTrue(termios.tcgetattr(term.master)[0] & term.iutf8)
+                if sig is None:
+                    term.send("中文错".encode() + b"\x7f" + "测试 again\n".encode())
+                    self.assertEqual(term.finish(0), b"mock answer\n")
+                else:
+                    term.child.send_signal(sig)
+                    self.assertEqual(term.finish(-sig), b"")
+                self.assertEqual(termios.tcgetattr(term.master), term.initial)
+        self.assertEqual(len(self.requests), 1)
+        users = [m["content"] for m in self.requests[0][2]["messages"] if m["role"] == "user"]
+        self.assertEqual(users, ["中文测试 again"])
+
+    def test_terminal_ask_status_and_final_answer(self):
+        import signal
+        from test_provider_streaming import Mock, delta
+
+        mock = Mock()
+        self.addCleanup(mock.close)
+        self.env.update(NIB_BASE_URL=f"http://127.0.0.1:{mock.server_port}/v1",
+                        NIB_PROVIDER="chat_completions", TERM="xterm-256color")
+
+        def serve(h, body, _attempt):
+            h.begin()
+            if any(m.get("role") == "tool" for m in body["messages"]):
+                h.chunk(delta(content="Final answer.\n"))
+                h.finish_stream()
+                return
+            h.pause(.65)
+            h.chunk(delta(content="intermediate model text"))
+            code = 'const start=Date.now(); while(Date.now()-start<650){}; console.log("hidden output"); 42'
+            h.chunk(delta(tool_calls=[{"index": 0, "id": "c1", "function": {
+                "name": "run", "arguments": json.dumps({"code": code})}}]))
+            h.finish_stream("tool_calls")
+
+        mock.serve = serve
+        with TerminalAsk(self.cwd, self.env) as term:
+            term.until(b"nib > ")
+            term.send(b"count it once\n")
+            term.until(b"Waiting for model")
+            term.until(b"Running script")
+            self.assertEqual(term.finish(0), b"Final answer.\n")
+            self.assertTrue(term.screen.endswith(b"\r\x1b[2K"), term.screen)
+            self.assertNotIn(b"intermediate model text", term.screen)
+            self.assertNotIn(b"hidden output", term.screen)
+            self.assertNotIn(b"turn:", term.screen)
+        requests = mock.observed()
+        self.assertEqual(len(requests), 2)
+        users = [m["content"] for m in requests[0]["body"]["messages"] if m["role"] == "user"]
+        self.assertEqual(users, ["count it once"])
+        with TerminalAsk(self.cwd, self.env) as term:
+            term.until(b"nib > ")
+            term.send(b"cancel me\n")
+            term.until(b"Running script")
+            term.child.send_signal(signal.SIGINT)
+            self.assertEqual(term.finish(1), b"")
+            self.assertIn(b"\r\x1b[2Knib:", term.screen)
+        self.assertEqual(len(mock.observed()), 3)
+        self.assertFalse(mock.errors, mock.errors)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

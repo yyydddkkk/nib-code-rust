@@ -70,6 +70,12 @@ fn set_effort(doc: &mut DocumentMut, effort: Effort) {
         set(doc.as_table_mut(), "effort", value(effort.as_str()));
     }
 }
+pub fn save_codex_reuse(home: &Path, enabled: bool) -> Result<()> {
+    edit(home, |doc, _| {
+        set(doc.as_table_mut(), "reuse_codex_cli", value(enabled));
+        Ok(())
+    })
+}
 pub fn save_effort(home: &Path, effort: Effort) -> Result<()> {
     edit(home, |doc, _| {
         set_effort(doc, effort);

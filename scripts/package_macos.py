@@ -12,15 +12,19 @@ import tempfile
 from release_artifact import MAX_BINARY, asset_name, verify
 
 
-def package(binary, destination):
+def validate_binary(payload):
     # Thin, little-endian 64-bit Mach-O, ARM64, MH_EXECUTE.
-    with binary.open('rb') as stream:
-        payload = stream.read(MAX_BINARY + 1)
     if not 32 <= len(payload) <= MAX_BINARY:
         raise ValueError('Invalid binary size')
     magic, cpu, _, kind = struct.unpack_from('<IIII', payload)
     if (magic, cpu, kind) != (0xfeedfacf, 0x0100000c, 2):
         raise ValueError('Expected an arm64 Mach-O executable')
+
+
+def package(binary, destination):
+    with binary.open('rb') as stream:
+        payload = stream.read(MAX_BINARY + 1)
+    validate_binary(payload)
     name = asset_name('macos', 'arm64')
     # Build and verify before publishing. Never overwrite an existing directory.
     if destination.exists() or destination.is_symlink():
