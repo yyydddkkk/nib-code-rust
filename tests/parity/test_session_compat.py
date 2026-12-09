@@ -252,7 +252,7 @@ class SessionCompatTest(unittest.TestCase):
         path, header = self.fixture(
             {"from": 1, "messages": [message("user", "older"), message("assistant", "x" * 3000)]},
             {"from": 3, "messages": [message("user", "old"), message("assistant", "y" * 3000)]},
-            {"from": 5, "messages": recent, "context_tokens": 2100})
+            {"from": 5, "messages": recent, "context_tokens": 2100,"effort":"low"})
         before = path.read_bytes()
         self.replies.extend([answer("handoff"), 400])
         self.ask(path, "uncommitted prompt", ok=False)
@@ -266,7 +266,12 @@ class SessionCompatTest(unittest.TestCase):
         self.assertTrue(path.read_bytes().startswith(before))
         compact, diagnostic = self.rows(path)[-2:]
         self.assertEqual(compact["from"], 1)
-        self.assertEqual(compact["messages"], compacted)
+        # A legacy null optional field is accepted on replay and the new
+        # canonical Zig-compatible replacement omits it.
+        canonical=[dict(m) for m in compacted]
+        canonical[2].pop("content")
+        canonical[2]["step_effort"]={"effort":"low"}
+        self.assertEqual(compact["messages"],canonical)
         self.assertLessEqual(compact["context_tokens"], 1000)
         self.assertNotIn("usage", compact)
         self.assertNotIn("model_ms", compact)

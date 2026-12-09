@@ -608,6 +608,8 @@ mod tests {
         let mut message = Message::Assistant {
             content: Some("visible".repeat(10)),
             phase: None,
+            step_effort: None,
+            legacy_reasoning: None,
             reasoning_content: Some("display".repeat(10)),
             tool_calls: vec![ToolCall {
                 id: "c".into(),
@@ -617,7 +619,7 @@ mod tests {
                     arguments: "{}".into(),
                 },
             }],
-            continuation: Some(Continuation {
+            continuation: Some(Box::new(Continuation {
                 provider: "codex".into(),
                 model: "m".into(),
                 protocol: Protocol::Responses,
@@ -625,7 +627,7 @@ mod tests {
                 includes_output: true,
                 effort: "high".into(),
                 response_id: None,
-            }),
+            })),
         };
         let matching = Estimator {
             identity: Some(("codex", "m", Protocol::Responses)),
@@ -831,6 +833,8 @@ mod tests {
         let assistant = |text: &str, calls: Vec<ToolCall>| Message::Assistant {
             content: Some(text.into()),
             phase: None,
+            step_effort: None,
+            legacy_reasoning: None,
             reasoning_content: None,
             continuation: None,
             tool_calls: calls,

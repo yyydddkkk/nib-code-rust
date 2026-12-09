@@ -180,20 +180,16 @@ pub(super) struct SessionSocket {
     previous: Option<Previous>,
     turn_state: Option<String>,
     used: bool,
+    reset_reason: &'static str,
 }
 
 fn ws_failure(error: tungstenite::Error, stale: bool) -> Failure {
     match error {
         tungstenite::Error::Protocol(
             tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
-        )
-        | tungstenite::Error::ConnectionClosed
-        | tungstenite::Error::AlreadyClosed => {
-            if stale {
-                Failure::immediate("WebSocketClosed: reconnecting").named("WebSocketClosed")
-            } else {
-                Failure::retry("WebSocketClosed").named("WebSocketClosed")
-            }
+        ) => closed_failure("EndOfStream", stale),
+        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => {
+            closed_failure("WebSocketClosed", stale)
         }
         tungstenite::Error::Io(ref e)
             if matches!(
@@ -204,11 +200,14 @@ fn ws_failure(error: tungstenite::Error, stale: bool) -> Failure {
                     | io::ErrorKind::ConnectionAborted
             ) =>
         {
-            if stale {
-                Failure::immediate("WebSocketClosed: reconnecting").named("WebSocketClosed")
-            } else {
-                Failure::retry("WebSocketClosed").named("WebSocketClosed")
-            }
+            closed_failure(
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    "EndOfStream"
+                } else {
+                    "WebSocketClosed"
+                },
+                stale,
+            )
         }
         tungstenite::Error::Capacity(_) => {
             Failure::fallback("WebSocketMessageTooLarge").named("WebSocketMessageTooLarge")
@@ -220,6 +219,14 @@ fn ws_failure(error: tungstenite::Error, stale: bool) -> Failure {
     }
 }
 
+fn closed_failure(name: &'static str, stale: bool) -> Failure {
+    if stale {
+        Failure::immediate(format!("{name}: reconnecting")).named(name)
+    } else {
+        Failure::retry(name).named(name)
+    }
+}
+
 impl SessionSocket {
     pub(super) fn clear_turn_state(&mut self) {
         self.turn_state = None;
@@ -227,9 +234,14 @@ impl SessionSocket {
 
     pub(super) fn clear_previous_response(&mut self) {
         self.previous = None;
+        self.reset_reason = "compaction";
     }
 
-    pub(super) async fn new(io: Upgraded, turn_state: Option<String>) -> Self {
+    pub(super) async fn new(
+        io: Upgraded,
+        turn_state: Option<String>,
+        reset_reason: &'static str,
+    ) -> Self {
         let io = Observed {
             io: TokioIo::new(io),
             clock: None,
@@ -244,6 +256,7 @@ impl SessionSocket {
             previous: None,
             turn_state,
             used: false,
+            reset_reason,
         }
     }
 
@@ -282,7 +295,7 @@ impl SessionSocket {
             .previous
             .as_ref()
             .filter(|previous| previous.matches(&properties, &input));
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let mut payload = properties.clone();
             payload["type"] = json!("response.create");
             if let Some(prev) = incremental {
@@ -291,6 +304,43 @@ impl SessionSocket {
             } else {
                 payload["input"] = json!(&input);
             }
+            let (full_reason, mismatch) = if incremental.is_some() {
+                (None, None)
+            } else if attempt != 0 {
+                (Some("previous_response_not_found"), None)
+            } else if let Some(prev) = &self.previous {
+                if prev.properties != properties {
+                    (
+                        Some(
+                            if prev.properties.get("reasoning") != properties.get("reasoning") {
+                                "effort_changed"
+                            } else {
+                                "properties_changed"
+                            },
+                        ),
+                        None,
+                    )
+                } else {
+                    (
+                        Some("input_prefix_mismatch"),
+                        Some(
+                            prev.prefix
+                                .iter()
+                                .zip(&input)
+                                .position(|(old, new)| old != new)
+                                .unwrap_or(input.len().min(prev.prefix.len())),
+                        ),
+                    )
+                }
+            } else {
+                (Some(self.reset_reason), None)
+            };
+            clock.ws_input(
+                incremental.is_some(),
+                full_reason,
+                mismatch,
+                &payload["input"],
+            );
             if let Some(turn) = &self.turn_state {
                 payload["client_metadata"] = json!({"x-codex-turn-state":turn});
             }
@@ -385,6 +435,10 @@ impl SessionSocket {
                     .any(|c| **c == "previous_response_not_found")
                 {
                     incremental = None;
+                    clock.set_fallback(super::TransportFallback::new(
+                        "previous_response_not_found",
+                        None,
+                    ));
                     clock.clear_arguments();
                     break;
                 }
@@ -393,6 +447,11 @@ impl SessionSocket {
                     emit(e);
                 })? {
                     self.previous = None;
+                    self.reset_reason = "missing_response_id";
+                    if matches!(&reply.message,Message::Assistant{continuation:Some(c),..} if c.response_id.is_some() && !c.includes_output)
+                    {
+                        self.reset_reason = "unsupported_output";
+                    }
                     if let Message::Assistant {
                         continuation: Some(c),
                         ..

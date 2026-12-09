@@ -15,6 +15,25 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub fn service_identity(header: &Value) -> Option<&str> {
+    let provider = header["provider"].as_str()?;
+    if provider == "custom" {
+        Some(header["custom_provider"].as_str().unwrap_or("custom"))
+    } else {
+        Some(provider)
+    }
+}
+
+pub fn set_provider_identity(header: &mut Value, service: &str) {
+    if nib::config::catalog::definition(service).is_some() {
+        header["provider"] = json!(service);
+        header.as_object_mut().unwrap().remove("custom_provider");
+    } else {
+        header["provider"] = json!("custom");
+        header["custom_provider"] = json!(service);
+    }
+}
+
 // Keep the writer within the offline reader's input bound.
 pub const RECORD_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -110,9 +129,14 @@ fn attempt_records(reports: &[AttemptReport]) -> Value {
             "error_name": report.error_name, "detail": report.error,
             "transport": report.transport,
         });
-        if report.transport == "sse" {
-            row["incremental"] = json!(false);
+        row["incremental"] = json!(report.metadata.incremental);
+        row["full_reason"]=json!(report.metadata.full_reason);
+        if let Some(fallback)=&report.metadata.fallback {
+            row["fallback_reason"]=json!(fallback.reason);
+            row["fallback_at"]=json!(fallback.at);
+            row["fallback_detail"]=json!(fallback.detail);
         }
+        row.as_object_mut().unwrap().retain(|_,value|!value.is_null());
         row
     }).collect::<Vec<_>>())
 }
@@ -126,8 +150,25 @@ pub fn step_metrics(record: &mut Value, reports: &[AttemptReport]) {
     // Gaps and argument progress belong only to the successful attempt.
     if let Some(last) = reports.last().filter(|r| r.error.is_none()) {
         record["transport"] = json!(last.transport);
-        if last.transport == "sse" {
-            record["incremental"] = json!(false);
+        record["incremental"] = json!(last.metadata.incremental);
+        if let Some(reason) = last.metadata.full_reason {
+            record["full_reason"] = json!(reason);
+        }
+        if let Some(items) = last.metadata.input_items {
+            record["input_items"] = json!(items);
+        }
+        if let Some(bytes) = last.metadata.input_bytes {
+            record["input_bytes"] = json!(bytes);
+        }
+        if let Some(index) = last.metadata.mismatch_index {
+            record["mismatch_index"] = json!(index);
+        }
+        if let Some(fallback) = &last.metadata.fallback {
+            record["transport_fallback"] = json!(fallback.reason);
+            record["transport_fallback_at"] = json!(fallback.at);
+            if let Some(detail) = &fallback.detail {
+                record["transport_fallback_detail"] = json!(detail);
+            }
         }
         record["code"] = json!(last.codes);
         if let Some(gap) = last.max_gap_ms {
@@ -177,6 +218,7 @@ pub struct Log {
     poisoned: bool,
     calls: Option<File>,
     recording_failed: bool,
+    last_fallback: Option<(u64, String)>,
 }
 
 fn create_directory(path: &Path) -> Result<()> {
@@ -197,35 +239,52 @@ pub fn messages_to_log(messages: &[Message], model: &str) -> Result<Value> {
     let mut result = serde_json::to_value(messages)?;
     for msg in result.as_array_mut().unwrap() {
         let obj = msg.as_object_mut().unwrap();
-        // Only Chat uses a text reasoning payload for continuation. In other
-        // protocols the ordered native items are authoritative; a separate
-        // reasoning_content string is display text, not the opaque payload.
-        let chat = obj
-            .get("continuation")
-            .is_none_or(|c| c["protocol"] == "chat_completions");
-        if chat && let Some(reasoning) = obj.remove("reasoning_content") {
-            let (provider, origin) = obj
-                .get("continuation")
-                .map(|c| {
-                    (
-                        c["provider"].as_str().unwrap_or("chat_completions"),
-                        c["model"].as_str().unwrap_or(model),
-                    )
-                })
-                .unwrap_or(("chat_completions", model));
-            obj.insert(
-                "reasoning".into(),
-                json!({"provider":provider, "model":origin, "data":reasoning}),
-            );
+        if obj.get("content").is_some_and(Value::is_null) {
+            obj.remove("content");
         }
-        // Empty Chat continuations carry no replay data unless there is reasoning.
-        if !obj.contains_key("reasoning")
-            && obj.get("continuation").is_some_and(|c| {
-                c["protocol"] == "chat_completions"
-                    && c["items"].as_array().is_some_and(Vec::is_empty)
-            })
-        {
-            obj.remove("continuation");
+        let display = obj.remove("reasoning_content");
+        if let Some(raw) = obj.remove("legacy_reasoning") {
+            obj.insert("reasoning".into(), raw);
+            continue;
+        }
+        let continuation = obj.get_mut("continuation");
+        let mut canonical = None;
+        if let Some(c) = continuation {
+            let service = c["provider"].as_str().unwrap_or("chat_completions");
+            let provider = if nib::config::catalog::definition(service).is_some() {
+                service
+            } else {
+                "custom"
+            };
+            let chat = c["protocol"] == "chat_completions";
+            let data = if chat {
+                display.and_then(|v| v.as_str().map(str::to_owned))
+            } else {
+                c["items"]
+                    .as_array()
+                    .filter(|items| !items.is_empty())
+                    .map(serde_json::to_string)
+                    .transpose()?
+            };
+            if let Some(data) = data {
+                let mut reasoning = json!({"provider":provider,"includes_output":!chat && c["includes_output"]==true,"data":data});
+                if !chat || provider == "custom" {
+                    reasoning["model"] = json!(c["model"].as_str().unwrap_or(model));
+                }
+                canonical = Some(reasoning);
+            }
+            // Canonical reasoning is the single payload. Keep only native
+            // identity/effort/response metadata for exact Rust continuation.
+            c.as_object_mut().unwrap().remove("items");
+            if chat && canonical.is_none() {
+                obj.remove("continuation");
+            }
+        } else if let Some(display) = display {
+            canonical =
+                Some(json!({"provider":"chat_completions","data":display,"includes_output":false}));
+        }
+        if let Some(reasoning) = canonical {
+            obj.insert("reasoning".into(), reasoning);
         }
     }
     Ok(result)
@@ -241,44 +300,67 @@ fn decode_messages(value: &Value, record: &Value, session_model: &str) -> Result
         if let Some(raw) = obj.remove("reasoning_content")
             && raw.is_string()
         {
-            reasoning = Some(json!({"provider":"chat_completions","data":raw}));
+            if obj
+                .get("continuation")
+                .is_some_and(|c| c["protocol"] != "chat_completions")
+            {
+                // Old Rust logs kept display text separately from opaque items.
+                obj.insert("reasoning_content".into(), raw);
+            } else {
+                reasoning = Some(json!({"provider":"chat_completions","data":raw}));
+            }
         }
-        if let Some(reasoning) =
+        if let Some(mut reasoning) =
             reasoning.filter(|_| obj.get("role").is_some_and(|role| role == "assistant"))
         {
-            if obj.get("continuation").is_some_and(|c| !c.is_null()) {
-                // Native continuation is authoritative; the separate string is
-                // only display reasoning, never an encoded output array.
-                if let Some(data) = reasoning["data"].as_str() {
+            if let Some(c) = obj.get_mut("continuation").filter(|c| !c.is_null()) {
+                if c["protocol"] == "chat_completions"
+                    && let Some(data) = reasoning["data"].as_str()
+                {
                     obj.insert("reasoning_content".into(), json!(data));
+                } else if c["protocol"] != "chat_completions"
+                    && c["items"].as_array().is_none_or(Vec::is_empty)
+                    && let Some(data) = reasoning["data"].as_str()
+                {
+                    let items = serde_json::from_str::<Vec<Value>>(data)
+                        .map_err(|_| anyhow::anyhow!("invalid legacy continuation items"))?;
+                    c["items"] = json!(items);
                 }
             } else {
                 let provider = reasoning["provider"].as_str().unwrap_or("");
-                let protocol =
-                    nib::config::catalog::definition(provider).map(|d| match d.protocol {
-                        nib::config::Protocol::ChatCompletions => Protocol::ChatCompletions,
-                        nib::config::Protocol::Responses => Protocol::Responses,
-                        nib::config::Protocol::AnthropicMessages => Protocol::AnthropicMessages,
-                    });
-                if let (Some(protocol), Some(data)) = (protocol, reasoning["data"].as_str()) {
-                    // Do not attribute an opaque legacy item to the header model:
-                    // a later compaction may have copied it from another model.
-                    let origin = reasoning["model"]
-                        .as_str()
-                        .or(record["model"].as_str())
-                        .unwrap_or(if protocol == Protocol::ChatCompletions {
-                            session_model
-                        } else {
-                            ""
+                if provider == "custom" {
+                    if reasoning.get("model").is_none()
+                        && let Some(origin) = record["model"].as_str()
+                    {
+                        reasoning["model"] = json!(origin);
+                    }
+                    obj.insert("legacy_reasoning".into(), reasoning);
+                } else {
+                    let protocol =
+                        nib::config::catalog::definition(provider).map(|d| match d.protocol {
+                            nib::config::Protocol::ChatCompletions => Protocol::ChatCompletions,
+                            nib::config::Protocol::Responses => Protocol::Responses,
+                            nib::config::Protocol::AnthropicMessages => Protocol::AnthropicMessages,
                         });
-                    let items = if protocol == Protocol::ChatCompletions {
-                        obj.insert("reasoning_content".into(), json!(data));
-                        vec![]
-                    } else {
-                        serde_json::from_str::<Vec<Value>>(data)
-                            .map_err(|_| anyhow::anyhow!("invalid legacy continuation items"))?
-                    };
-                    obj.insert(
+                    if let (Some(protocol), Some(data)) = (protocol, reasoning["data"].as_str()) {
+                        // Do not attribute an opaque legacy item to the header model:
+                        // a later compaction may have copied it from another model.
+                        let origin = reasoning["model"]
+                            .as_str()
+                            .or(record["model"].as_str())
+                            .unwrap_or(if protocol == Protocol::ChatCompletions {
+                                session_model
+                            } else {
+                                ""
+                            });
+                        let items = if protocol == Protocol::ChatCompletions {
+                            obj.insert("reasoning_content".into(), json!(data));
+                            vec![]
+                        } else {
+                            serde_json::from_str::<Vec<Value>>(data)
+                                .map_err(|_| anyhow::anyhow!("invalid legacy continuation items"))?
+                        };
+                        obj.insert(
                         "continuation".into(),
                         json!({
                             "provider":provider,"model":origin,"protocol":protocol,
@@ -286,8 +368,15 @@ fn decode_messages(value: &Value, record: &Value, session_model: &str) -> Result
                             "includes_output":reasoning["includes_output"] == true
                         }),
                     );
+                    }
                 }
             }
+        }
+        if obj.get("role").is_some_and(|r| r == "assistant")
+            && !obj.contains_key("step_effort")
+            && let Some(effort) = record["effort"].as_str()
+        {
+            obj.insert("step_effort".into(), json!({"effort":effort}));
         }
         if let Some(calls) = obj.get_mut("tool_calls") {
             if calls.is_null() {
@@ -303,6 +392,64 @@ fn decode_messages(value: &Value, record: &Value, session_model: &str) -> Result
         }
     }
     serde_json::from_value(json!(messages)).map_err(|_| anyhow::anyhow!("invalid Session messages"))
+}
+
+pub(super) fn resolve_custom_reasoning(
+    messages: &mut [Message],
+    provider: &impl crate::provider::Provider,
+) -> Result<()> {
+    use crate::provider::{Continuation, Protocol};
+    let Some((service, model, protocol)) = provider.context_identity() else {
+        return Ok(());
+    };
+    if nib::config::catalog::definition(service).is_some() {
+        return Ok(());
+    }
+    for message in messages {
+        let Message::Assistant {
+            legacy_reasoning,
+            continuation,
+            reasoning_content,
+            step_effort,
+            ..
+        } = message
+        else {
+            continue;
+        };
+        let Some(raw) = legacy_reasoning.take() else {
+            continue;
+        };
+        let data = raw["data"]
+            .as_str()
+            .context("Invalid custom reasoning data")?;
+        let origin = raw["model"]
+            .as_str()
+            .unwrap_or(if protocol == Protocol::ChatCompletions {
+                model
+            } else {
+                ""
+            });
+        let items = if protocol == Protocol::ChatCompletions {
+            *reasoning_content = Some(data.into());
+            vec![]
+        } else {
+            serde_json::from_str(data)
+                .map_err(|_| anyhow::anyhow!("Invalid custom continuation items"))?
+        };
+        *continuation = Some(Box::new(Continuation {
+            provider: service.into(),
+            model: origin.into(),
+            protocol,
+            items,
+            includes_output: raw["includes_output"] == true,
+            effort: step_effort
+                .as_ref()
+                .map(|s| s.effort.clone())
+                .unwrap_or_else(|| "default".into()),
+            response_id: None,
+        }));
+    }
+    Ok(())
 }
 
 fn valid_history(messages: &[Message]) -> bool {
@@ -488,6 +635,7 @@ impl Log {
             poisoned: false,
             calls: None,
             recording_failed: false,
+            last_fallback: None,
         };
         log.append(header)?;
         Ok(log)
@@ -632,32 +780,35 @@ impl Log {
                 .and_then(|n| usize::try_from(n).ok())
                 .context("Invalid Session log: missing or invalid from")?;
             if from == 0 {
-                ensure!(
-                    ordinal == 0
-                        && header["forked_from"].is_null()
-                        && matches!(history.as_slice(), [Message::System { .. }]),
-                    "Invalid Session log: initial history replacement after a Step"
-                );
+                let initial = ordinal == 0
+                    && header["forked_from"].is_null()
+                    && matches!(history.as_slice(), [Message::System { .. }])
+                    && record["provider"].is_string()
+                    && record["cwd"].is_string();
                 let next_model = record["model"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .context("Invalid Session log: missing initial model")?;
-                ensure!(
-                    record["provider"].is_string() && record["cwd"].is_string(),
-                    "Invalid Session log: incomplete initial replacement"
-                );
+                    .unwrap_or(&model);
                 let replacement = decode_messages(&record["messages"], &record, next_model)?;
                 ensure!(
-                    matches!(replacement.as_slice(), [Message::System { .. }]),
-                    "Invalid Session log: invalid initial replacement"
+                    valid_history(&replacement) && record["model_ms"].is_null(),
+                    "Invalid Session log: invalid full history replacement"
                 );
+                if initial {
+                    ensure!(
+                        matches!(replacement.as_slice(), [Message::System { .. }]),
+                        "Invalid Session log: invalid initial replacement"
+                    );
+                }
                 model = next_model.to_owned();
-                origin_model = Some(model.clone());
+                if initial {
+                    origin_model = Some(model.clone());
+                    header = record.clone();
+                }
                 context_tokens = record["context_tokens"]
                     .as_u64()
                     .unwrap_or_else(|| context::estimate(&replacement));
                 history = replacement;
-                header = record;
                 continue;
             }
             ensure!(
@@ -669,22 +820,22 @@ impl Log {
             let empty = json!([]);
             let replacement =
                 decode_messages(record.get("messages").unwrap_or(&empty), &record, &model)?;
-            let mut next = history[..from].to_vec();
-            next.extend(replacement);
+            let appended = from == history.len();
+            history.truncate(from);
+            history.extend(replacement);
             ensure!(
-                valid_history(&next),
+                valid_history(&history),
                 "Invalid Session log: invalid message history"
             );
-            if from == history.len() && record["forked_from"].is_null() {
-                ordinal += next[from..]
+            if appended && record["forked_from"].is_null() {
+                ordinal += history[from..]
                     .iter()
                     .filter(|m| matches!(m, Message::Assistant { .. }))
                     .count();
             }
             context_tokens = record["context_tokens"]
                 .as_u64()
-                .unwrap_or_else(|| context::estimate(&next));
-            history = next;
+                .unwrap_or_else(|| context::estimate(&history));
             if let Some(next_model) = record["model"].as_str() {
                 model = next_model.to_owned();
             }
@@ -720,6 +871,7 @@ impl Log {
             poisoned: false,
             calls: None,
             recording_failed: false,
+            last_fallback: None,
         };
         if partial {
             // Never turn a valid but unterminated JSON object into a commit.
@@ -976,12 +1128,41 @@ impl Log {
         }}))
     }
 
+    pub fn record_fallbacks(&mut self, reports: &[AttemptReport], step: usize) -> Result<()> {
+        for report in reports {
+            if let Some(fallback) = &report.metadata.fallback {
+                let key = (fallback.at, fallback.reason.clone());
+                if self.last_fallback.as_ref() == Some(&key) {
+                    continue;
+                }
+                let mut record = json!({"transport":if fallback.reason=="previous_response_not_found"{"websocket"}else{"sse"},"transport_fallback":fallback.reason,"transport_fallback_at":fallback.at,"turn_step":step,"full_reason":if fallback.reason=="previous_response_not_found"{"previous_response_not_found"}else{"sse_fallback"}});
+                if let Some(detail) = &fallback.detail {
+                    record["transport_fallback_detail"] = json!(detail);
+                }
+                self.append(record)?;
+                self.last_fallback = Some(key);
+            }
+        }
+        Ok(())
+    }
+
     pub fn append(&mut self, mut record: Value) -> Result<()> {
         ensure!(!self.poisoned, "Session log needs recovery");
         record["at"] = json!(now_ms());
         let object = record.as_object_mut().context("invalid Session record")?;
+        let tokens = object.get("context_tokens").and_then(Value::as_u64);
         object.entry("from").or_insert(json!(0));
         object.entry("messages").or_insert(json!([]));
+        object.entry("context_tokens").or_insert(json!(0));
+        object.entry("repair").or_insert(json!(false));
+        if let Some(usage) = object.get_mut("usage").and_then(Value::as_object_mut)
+            && usage
+                .get("prompt_cache_write_tokens")
+                .and_then(Value::as_u64)
+                == Some(0)
+        {
+            usage.remove("prompt_cache_write_tokens");
+        }
         let mut bytes = serde_json::to_vec(&record)?;
         bytes.push(b'\n');
         ensure!(
@@ -999,7 +1180,7 @@ impl Log {
             let _ = self.file.set_len(offset);
             return Err(error).context("append Session record");
         }
-        if let Some(tokens) = record["context_tokens"].as_u64() {
+        if let Some(tokens) = tokens {
             self.context_tokens = tokens;
         }
         Ok(())

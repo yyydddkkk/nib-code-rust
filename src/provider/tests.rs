@@ -90,6 +90,8 @@ fn chat_wire_omits_null_fields_and_tools_for_summary() {
             content: Some(String::new()),
             tool_calls: vec![call],
             phase: None,
+            step_effort: None,
+            legacy_reasoning: None,
             reasoning_content: None,
             continuation: None,
         },
@@ -131,6 +133,8 @@ fn chat_wire_omits_null_fields_and_tools_for_summary() {
         content: None,
         tool_calls: vec![],
         phase: None,
+        step_effort: None,
+        legacy_reasoning: None,
         reasoning_content: Some("r".into()),
         continuation: Some(tag),
     });

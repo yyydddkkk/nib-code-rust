@@ -876,6 +876,7 @@ impl Transport {
             let mut visible = false;
             let result: AttemptResult<Reply> = async {
                 let socket = self.websocket.borrow_mut().take();
+                let had_socket = socket.is_some();
                 // A stale idle connection is replaced before sending, within
                 // the same model attempt rather than spending a retry.
                 let socket = if let Some(mut socket) = socket
@@ -883,8 +884,14 @@ impl Transport {
                 {
                     socket
                 } else {
+                    let reason = if had_socket {
+                        "connection_closed"
+                    } else {
+                        provider.ws_reset_reason.get()
+                    };
+                    clock.set_full_reason(reason);
                     let (io, state) = self.open_websocket(provider, clock).await?;
-                    super::websocket::SessionSocket::new(io, state).await
+                    super::websocket::SessionSocket::new(io, state, reason).await
                 };
                 let (socket, reply) = socket
                     .complete(body, provider, clock, &mut |event| {
@@ -900,7 +907,12 @@ impl Transport {
             match result {
                 Err(mut failure) if failure.fallback => {
                     clock.check()?;
-                    provider.websocket_degraded.set(true);
+                    let fallback = super::TransportFallback::new(
+                        failure.error_name,
+                        Some(failure.reason.clone()),
+                    );
+                    clock.set_fallback(fallback.clone());
+                    *provider.websocket_degraded.borrow_mut() = Some(fallback);
                     if visible {
                         failure.fallback = false;
                         return Err(failure.named("WebSocketFallback"));
@@ -987,7 +999,8 @@ impl Transport {
                 401 => Failure::terminal(super::AUTH_FAILURE).named("HttpStatus"),
                 403 => Failure::terminal(format!("codex HTTP {status}; check {}", p.wire.key_hint)),
                 429 | 500..=599 => Failure::retry(format!("codex HTTP {status}")),
-                _ => Failure::fallback(format!("WebSocketHandshake: HTTP {status}")),
+                _ => Failure::fallback(format!("WebSocketHandshake: HTTP {status}"))
+                    .named("WebSocketHandshake"),
             });
         }
         let headers = response.headers();
@@ -1007,9 +1020,10 @@ impl Transport {
             || headers.contains_key("sec-websocket-extensions")
             || headers.contains_key("sec-websocket-protocol")
         {
-            return Err(Failure::fallback(
-                "WebSocketHandshake: invalid upgrade response",
-            ));
+            return Err(
+                Failure::fallback("WebSocketHandshake: invalid upgrade response")
+                    .named("WebSocketHandshake"),
+            );
         }
         let state = headers
             .get("x-codex-turn-state")
@@ -1019,7 +1033,9 @@ impl Transport {
         let io = clock
             .wait(hyper::upgrade::on(&mut response))
             .await?
-            .map_err(|_| Failure::fallback("WebSocketHandshake: upgrade failed"))?;
+            .map_err(|_| {
+                Failure::fallback("WebSocketHandshake: upgrade failed").named("WebSocketHandshake")
+            })?;
         Ok((io, state))
     }
 

@@ -44,6 +44,7 @@ fn initial_history(
     )?;
     let messages = vec![Message::System { content: system }];
     let mut header = json!({"cwd":settings.cwd,"provider":settings.provider,"model":settings.model,"family":family,"profile":family.profile(),"tuning":tuning,"system_sha":system_sha,"nib_version":env!("CARGO_PKG_VERSION"),"selected_effort":settings.selected_effort});
+    log::set_provider_identity(&mut header, &settings.provider);
     let disabled = context::disabled_patches(&settings.patches_off);
     if !disabled.is_empty() {
         header["patches_off"] = json!(disabled);
@@ -188,7 +189,7 @@ impl<P: Provider> Session<P> {
         settings: Settings,
         resumed: Option<(log::Log, Vec<Message>)>,
     ) -> Result<Self> {
-        let (log, messages, tuning, extensions) = if let Some((log, messages)) = resumed {
+        let (log, mut messages, tuning, extensions) = if let Some((log, messages)) = resumed {
             let tuning = context::Tuning::from_log(&log.header["tuning"]);
             let extensions = context::restore_extensions(&log.header)?;
             (log, messages, tuning, extensions)
@@ -197,6 +198,7 @@ impl<P: Provider> Session<P> {
             let log = log::Log::create(&settings.home.join("sessions"), header, &messages)?;
             (log, messages, tuning, extensions)
         };
+        log::resolve_custom_reasoning(&mut messages, &provider)?;
         let context_tokens = log.context_tokens;
         provider.set_cache_key(log.cache_key());
         Ok(Self {
@@ -232,7 +234,7 @@ impl<P: Provider> Session<P> {
     pub fn provider_id(&self) -> &str {
         self.log
             .as_ref()
-            .and_then(|log| log.header["provider"].as_str())
+            .and_then(|log| log::service_identity(&log.header))
             .unwrap_or("unknown")
     }
 
@@ -374,10 +376,20 @@ impl<P: Provider> Session<P> {
         if let Some(log) = &mut self.log {
             record["from"] = json!(from);
             record["model"] = log.header["model"].clone();
-            record["messages"] = log::messages_to_log(
+            let mut messages = log::messages_to_log(
                 &self.messages[from..],
                 log.header["model"].as_str().unwrap_or(""),
             )?;
+            // The Step's effective effort is recorded once. A later history
+            // replacement has no Step effort, so it retains per-message tags.
+            if record["effort"].is_string() {
+                for message in messages.as_array_mut().unwrap() {
+                    if message["role"] == "assistant" {
+                        message.as_object_mut().unwrap().remove("step_effort");
+                    }
+                }
+            }
+            record["messages"] = messages;
             record["context_tokens"] = json!(self.context_tokens);
             log.append(record)?;
         }
@@ -556,10 +568,21 @@ impl<P: Provider> Session<P> {
         };
         let request = context::summary_request(&history[..plan.cut], focus);
         self.provider.clear_previous_response();
-        let summary = self
-            .provider
-            .summarize(&request, plan.summary_tokens, cancel);
+        let mut summary_attempts = Vec::new();
+        let summary = self.provider.summarize(
+            &request,
+            plan.summary_tokens,
+            &mut |event| {
+                if let StreamEvent::AttemptFinished(report) = event {
+                    summary_attempts.push(report);
+                }
+            },
+            cancel,
+        );
         self.provider.clear_previous_response();
+        if let Some(log) = &mut self.log {
+            log.record_fallbacks(&summary_attempts, stats.steps + 1)?;
+        }
         ensure!(!cancel.load(Ordering::Acquire), "Canceled");
         let summary = summary?;
         add_usage(&mut stats.usage, &summary.usage);
@@ -650,6 +673,8 @@ impl<P: Provider> Session<P> {
             phase: None,
             reasoning_content,
             continuation,
+            step_effort: None,
+            legacy_reasoning: None,
         });
         self.context_tokens = self.context_tokens.saturating_add(
             context::Estimator::new(&self.provider).estimate(&self.messages[*committed..]),
@@ -707,11 +732,14 @@ impl<P: Provider> Session<P> {
                 cancel,
             );
             let model_ms = elapsed(start);
+            if let Some(log) = &mut self.log {
+                log.record_fallbacks(&reports, n)?;
+            }
             if cancel.load(Ordering::Acquire) {
                 self.commit_interrupted(committed, partial, partial_reasoning)?;
                 bail!("Canceled");
             }
-            let reply = match reply {
+            let mut reply = match reply {
                 Ok(reply) => reply,
                 Err(error) => {
                     if let Some(log) = &mut self.log {
@@ -858,6 +886,11 @@ impl<P: Provider> Session<P> {
                 });
             }
             ensure!(!cancel.load(Ordering::Acquire), "Canceled");
+            if let Message::Assistant { step_effort, .. } = &mut reply.message {
+                *step_effort = Some(crate::provider::StepEffort {
+                    effort: self.effort.clone(),
+                });
+            }
             self.messages.push(reply.message);
             self.messages.extend(tools);
             let tokens = reply
@@ -939,6 +972,8 @@ mod tests {
                 content: Some(text.into()),
                 tool_calls: vec![],
                 phase: None,
+                step_effort: None,
+                legacy_reasoning: None,
                 reasoning_content: None,
                 continuation: None,
             },
@@ -960,6 +995,8 @@ mod tests {
                     },
                 }],
                 phase: None,
+                step_effort: None,
+                legacy_reasoning: None,
                 reasoning_content: None,
                 continuation: None,
             },
@@ -1133,7 +1170,8 @@ mod tests {
         assert_ne!(header["system_sha"], original["system_sha"]);
         drop(session);
         let (log, history) = log::Log::resume(&temp.path().join("home/sessions"), &id).unwrap();
-        assert_eq!(log.header["provider"], "two");
+        assert_eq!(log.header["provider"], "custom");
+        assert_eq!(log.header["custom_provider"], "two");
         assert_eq!(log.header["profile"], "deepseek");
         assert!(matches!(history.as_slice(), [Message::System { .. }]));
         assert_eq!(log.ordinal, 0);

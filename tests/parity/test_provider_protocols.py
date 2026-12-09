@@ -307,6 +307,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(frame(b"\x03\xe8",opcode=8))
                     self.wfile.flush()
                     return
+                if mock.mode=="disconnect" and count==2:return
+                if mock.mode=="invalid-response" and count==1:
+                    self.wfile.write(frame(json.dumps(event("response.output_item.done",output_index=300,item={"type":"reasoning"})).encode()))
+                    self.wfile.flush()
+                    continue
                 if mock.mode == "stale" and count == 1:
                     events = responses(True, True)
                 elif mock.mode == "previous-missing" and count == 2:
@@ -344,11 +349,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Protocols(unittest.TestCase):
+    def step_records(self,mock,events):
+        path=mock.home/"sessions"/(events[0]["start"]["session_id"]+".jsonl")
+        return [row for row in map(json.loads,path.read_text().splitlines()) if "model_ms" in row]
     def setup_mock(self, provider, mode, custom, transport, model):
         mock = Mock(provider, mode, custom)
         self.addCleanup(mock.close)
         directory = tempfile.TemporaryDirectory(prefix="nib-protocol-")
         self.addCleanup(directory.cleanup)
+        mock.home=Path(directory.name)
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR", "TERM") if k in os.environ}
         env.update(HOME=directory.name, NIB_HOME=directory.name, CODEX_HOME=directory.name,
                    USERPROFILE=directory.name, NO_PROXY="127.0.0.1,localhost",
@@ -517,12 +526,17 @@ class Protocols(unittest.TestCase):
                     c = assistant["continuation"]
                     self.assertEqual((c["provider"], c["model"], c["effort"]),
                                      (provider, original_model, "high"))
-                    self.assertTrue(c["items"])
+                    self.assertNotIn("items",c)
+                    self.assertTrue(json.loads(assistant["reasoning"]["data"]))
+                    self.assertEqual(assistant["reasoning"]["provider"],provider)
+                    self.assertEqual(assistant["reasoning"]["model"],original_model)
+                    self.assertTrue(assistant["reasoning"]["includes_output"])
+                    self.assertNotIn("reasoning_content",assistant)
                     self.assertTrue(c["includes_output"])
                 if provider == "anthropic":
-                    self.assertEqual(assistants[0]["continuation"]["items"][0]["signature"], "opaque-signature")
+                    self.assertEqual(json.loads(assistants[0]["reasoning"]["data"])[0]["signature"], "opaque-signature")
                 else:
-                    self.assertEqual(assistants[0]["continuation"]["items"][0]["encrypted_content"], "opaque-response")
+                    self.assertEqual(json.loads(assistants[0]["reasoning"]["data"])[0]["encrypted_content"], "opaque-response")
                     self.assertEqual(assistants[-1]["continuation"]["response_id"], "r2")
 
                 env.update(NIB_PROVIDER="chat_completions", NIB_MODEL="other",
@@ -539,7 +553,7 @@ class Protocols(unittest.TestCase):
                     self.assertEqual(headers["x-api-key"], KEY)
                     self.assertEqual(path, "/v1/messages")
                     assistant = next(m for m in body["messages"] if m["role"] == "assistant")
-                    self.assertEqual(assistant["content"], assistants[0]["continuation"]["items"])
+                    self.assertEqual(assistant["content"], json.loads(assistants[0]["reasoning"]["data"]))
                     self.assertEqual(body["messages"][1]["output_config"], {"effort": "high"})
                     self.assertEqual(body["messages"][-1]["output_config"], {"effort": "low"})
                 else:
@@ -585,7 +599,7 @@ class Protocols(unittest.TestCase):
                 self.assertEqual(body["model"], original_model)
                 if provider == "anthropic":
                     assistant = next(m for m in body["messages"] if m["role"] == "assistant")
-                    self.assertEqual(assistant["content"], assistants[0]["continuation"]["items"])
+                    self.assertEqual(assistant["content"], json.loads(assistants[0]["reasoning"]["data"]))
                 else:
                     self.assertEqual(len([m for m in body["input"] if m.get("type") == "reasoning"]), 3)
                 self.assertFalse(mock.errors)
@@ -802,6 +816,12 @@ class Protocols(unittest.TestCase):
             self.assertEqual(mock.frames[2]["previous_response_id"],"r2")
             self.assertNotIn("client_metadata",mock.frames[2])
             self.assertEqual(mock.posts,[])
+            log,=(mock.home/"sessions").glob("*.jsonl")
+            terminal.wait(lambda:sum("model_ms" in json.loads(line) for line in log.read_text().splitlines())>=3,"idle socket Step committed")
+            last=[r for r in map(json.loads,log.read_text().splitlines()) if "model_ms" in r][-1]
+            self.assertTrue(last["incremental"])
+            self.assertEqual(last["attempts"],1)
+            self.assertEqual(last["transport"],"websocket")
         finally:
             terminal.close()
 
@@ -913,6 +933,9 @@ class Protocols(unittest.TestCase):
         self.assertEqual(len(mock.frames),2)
         self.assertNotIn("previous_response_id",mock.frames[1])
         self.assertFalse(any("retry" in e for e in events))
+        step=self.step_records(mock,events)[-1]
+        self.assertEqual(step["full_reason"],"connection_closed")
+        self.assertEqual(step["attempts"],1)
 
     def test_websocket_stale_after_send_and_visible_output_retry(self):
         for mode,count,retries in [("stale-after-send",3,[]),("stale-twice",4,[2000]),("mid-output",3,[1000])]:
@@ -925,6 +948,12 @@ class Protocols(unittest.TestCase):
                 self.assertEqual(mock.frames[1]["previous_response_id"],"r1")
                 self.assertTrue(all("previous_response_id" not in body for body in mock.frames[2:]))
                 self.assertEqual(mock.posts,[])
+                step=self.step_records(mock,events)[-1]
+                self.assertEqual(step["attempts"],3 if mode=="stale-twice" else 2)
+                self.assertEqual(step["full_reason"],"reconnect")
+                self.assertFalse(step["incremental"])
+                self.assertEqual(step["model_attempts"][0]["error_name"],"WebSocketClosed")
+                self.assertEqual(step["model_attempts"][0]["content_bytes"]>0,mode=="mid-output")
 
     def test_websocket_previous_missing_only_replays_safe_incremental_request(self):
         for mode,count in [("previous-full",1),("previous-visible",2)]:
@@ -974,10 +1003,19 @@ class Protocols(unittest.TestCase):
                     self.assertEqual(len(mock.frames),2)
                     self.assertEqual(mock.posts,[])
                     self.assertEqual(events[-1]["end"]["text"],"mock answer")
+                    step=self.step_records(mock,events)[0]
+                    failed,success=step["model_attempts"]
+                    self.assertEqual(failed["error_name"],{"idle":"StreamIdleTimeout","heartbeat":"StreamContentTimeout","metadata":"StreamContentTimeout","request-progress":"ModelRequestTimeout"}[kind])
+                    self.assertEqual(success["full_reason"],"reconnect")
+                    self.assertEqual(failed["content_bytes"]>0,kind=="request-progress")
                 else:
                     self.assert_round_trip(events)
                     self.assertFalse(retries)
                     self.assertEqual(len(mock.handshakes),1)
+                    step=self.step_records(mock,events)[0]
+                    self.assertGreaterEqual(step["model_ms"],1200)
+                    self.assertLess(step["max_content_gap_ms"],1000)
+                    self.assertEqual(step["attempts"],1)
                 if kind in ("request-progress","content-progress"):
                     self.assertTrue(any(e.get("delta",{}).get("kind")=="reasoning" and e["delta"]["text"]=="thinking" for e in events))
 

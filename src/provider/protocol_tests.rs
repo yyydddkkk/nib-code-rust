@@ -19,6 +19,8 @@ fn assistant(p: &ChatCompletions, items: Vec<Value>) -> Message {
     Message::Assistant {
         content: Some("visible".into()),
         phase: None,
+        step_effort: None,
+        legacy_reasoning: None,
         reasoning_content: Some("reasoning".into()),
         tool_calls: vec![],
         continuation: Some(p.continuation(items)),
@@ -174,6 +176,8 @@ fn responses_preserve_raw_custom_code_and_legacy_arguments_across_modes() {
             let message = |id: &str, kind: &str, args: String, continuation| Message::Assistant {
                 content: None,
                 phase: None,
+                step_effort: None,
+                legacy_reasoning: None,
                 reasoning_content: None,
                 tool_calls: vec![ToolCall {
                     id: id.into(),

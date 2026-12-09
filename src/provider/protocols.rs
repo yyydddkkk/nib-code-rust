@@ -568,6 +568,8 @@ fn reply(
             content: Some(text),
             phase: None,
             tool_calls: calls,
+            step_effort: None,
+            legacy_reasoning: None,
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
             continuation: Some(p.continuation(items)),
         },

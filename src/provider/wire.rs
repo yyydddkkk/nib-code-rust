@@ -336,6 +336,7 @@ fn anthropic(
                 content,
                 tool_calls,
                 continuation,
+                step_effort,
                 ..
             } => {
                 let mut blocks = Vec::new();
@@ -357,9 +358,10 @@ fn anthropic(
                     continue;
                 }
                 if managed {
-                    let historical = continuation
+                    let historical = step_effort
                         .as_ref()
-                        .map(|c| c.effort.as_str())
+                        .map(|value| value.effort.as_str())
+                        .or_else(|| continuation.as_ref().map(|c| c.effort.as_str()))
                         .unwrap_or("high");
                     let level = if matches!(historical, "low" | "medium" | "high" | "xhigh" | "max")
                     {

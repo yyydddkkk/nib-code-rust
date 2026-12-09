@@ -35,7 +35,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "test_main_retries_idle_attempt"
+        },
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "CodexMetrics"
+        }
+      ],
+      "note": "Actual Chat and Codex persisted attempt/Step metrics and errors; SessionMetrics and CodexMetrics run inside session-log gate."
     },
     {
       "id": "stream-idle.test_exhausted_retries_fail_clearly.chat-wire",
@@ -71,7 +81,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "test_exhausted_retries_fail_clearly"
+        },
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "CodexMetrics"
+        }
+      ],
+      "note": "Actual Chat and Codex persisted attempt/Step metrics and errors; SessionMetrics and CodexMetrics run inside session-log gate."
     },
     {
       "id": "stream-idle.test_content_and_request_deadlines.chat-wire",
@@ -107,7 +127,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "test_content_and_request_deadlines"
+        },
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "CodexMetrics"
+        }
+      ],
+      "note": "Actual Chat and Codex persisted attempt/Step metrics and errors; SessionMetrics and CodexMetrics run inside session-log gate."
     },
     {
       "id": "stream-idle.test_reasoning_progress_extends_content_deadline.chat-wire",
@@ -143,7 +173,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "test_kept_alive_and_delayed_first_body"
+        },
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "CodexMetrics"
+        }
+      ],
+      "note": "Actual Chat and Codex persisted attempt/Step metrics and errors; SessionMetrics and CodexMetrics run inside session-log gate."
     },
     {
       "id": "stream-idle.test_pauses_shorter_than_timeout.chat-wire",
@@ -179,7 +219,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "test_kept_alive_and_delayed_first_body"
+        },
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "CodexMetrics"
+        }
+      ],
+      "note": "Actual Chat and Codex persisted attempt/Step metrics and errors; SessionMetrics and CodexMetrics run inside session-log gate."
     },
     {
       "id": "stream-idle.test_heartbeats_keep_stream_alive.chat-wire",
@@ -215,7 +265,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "test_kept_alive_and_delayed_first_body"
+        },
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "CodexMetrics"
+        }
+      ],
+      "note": "Actual Chat and Codex persisted attempt/Step metrics and errors; SessionMetrics and CodexMetrics run inside session-log gate."
     },
     {
       "id": "stream-idle.test_partial_bytes_without_newline_keep_stream_alive.chat-wire",
@@ -251,7 +311,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "test_kept_alive_and_delayed_first_body"
+        },
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "CodexMetrics"
+        }
+      ],
+      "note": "Actual Chat and Codex persisted attempt/Step metrics and errors; SessionMetrics and CodexMetrics run inside session-log gate."
     },
     {
       "id": "stream-idle.test_first_body_wait_is_not_a_gap.chat-wire",
@@ -287,7 +357,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "test_kept_alive_and_delayed_first_body"
+        },
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "CodexMetrics"
+        }
+      ],
+      "note": "Actual Chat and Codex persisted attempt/Step metrics and errors; SessionMetrics and CodexMetrics run inside session-log gate."
     },
     {
       "id": "stream-idle.test_visible_partial_preserves_replay_boundary.chat-wire",
@@ -323,7 +403,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "test_visible_partial_preserves_replay_boundary"
+        },
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "test_codex_visible_partial_retry_records_only_success"
+        }
+      ],
+      "note": "Actual Chat and Codex persisted attempt/Step metrics and errors; SessionMetrics and CodexMetrics run inside session-log gate."
     },
     {
       "id": "stream-idle.test_summary_retries_without_committing_failed_text",
@@ -346,7 +436,16 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "test_resume_log_without_max_gap"
+        },
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "CodexMetrics"
+        }
+      ]
     },
     {
       "id": "stream-idle.test_tools_llm_retries_after_partial_reply",
@@ -428,7 +527,16 @@
       "reference": "tests/test_effort.py",
       "owner": "provider-streaming",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_legacy_effort_source_fields_do_not_affect_new_step"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_old_rust_native_opaque_log_and_zig_historical_effort_remain_readable"
+        }
+      ]
     },
     {
       "id": "providers.test_chat_completion_consistency",
@@ -1413,7 +1521,16 @@
       "reference": "tests/test_providers.py",
       "owner": "provider-protocols",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_legacy_custom_reasoning_resolves_by_recorded_service_and_protocol"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_durable_resume_resolves_persisted_service_and_model"
+        }
+      ]
     },
     {
       "id": "providers.custom-child-inheritance",
@@ -1516,7 +1633,21 @@
       "reference": "tests/test_codex.py",
       "owner": "provider-protocols",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "test_usage_and_argument_timing_reset_across_steps"
+        },
+        {
+          "path": "tests/parity/test_session_metrics.py",
+          "symbol": "test_codex_visible_partial_retry_records_only_success"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_stats_read_actual_records"
+        }
+      ],
+      "note": "Actual persisted model/Step results, usage/timing and stats consumption; exact host-call/Run source/replay evidence mapped to sandbox-run and replay-images."
     },
     {
       "id": "codex.child-and-llm",
@@ -1675,7 +1806,37 @@
       "reference": "tests/test_codex_websocket.py",
       "owner": "provider-protocols",
       "due": "session-log",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_websocket_record_transport_incremental_and_stats_consumption"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_websocket_records_fallback_once_and_retains_sticky_metadata"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_websocket_record_full_reason_reconnect_and_terminal_diagnostics"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_stale_after_send_and_visible_output_retry"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_idle_partial_control_frame_reconnects_before_request"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_independent_deadlines_and_reasoning_progress"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_clears_turn_metadata_without_closing_session_socket"
+        }
+      ],
+      "note": "Actual wire input bytes/count and incremental/full reason, separate fallback event and sticky metadata, named attempts, WS stats DB consumption, active and idle native reuse. TUI live property change and background-derived transport rows retain their later owners."
     },
     {
       "id": "codex-ws.tui",
@@ -2479,8 +2640,41 @@
       "reference": "tests/test_session.py",
       "owner": "session-context",
       "due": "session-log",
-      "tests": [],
-      "note": "Exact log/replay/repair/lock, timing/hash/version/usage and source records."
+      "tests": [
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_locked_session_rejects_resume_without_mutating_history"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_completed_step_survives_failure_and_resume"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_repair_does_not_commit_unterminated_json"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_stats_read_actual_records"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_full_history_snapshot_does_not_bill_steps_twice"
+        },
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_unrepaired_interior_corruption_rejected_without_mutation"
+        },
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_explicit_offline_fork_preserves_parent"
+        },
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_compact_record_replays_retained_text_and_step_ordinal"
+        }
+      ],
+      "note": "Exact record and replay boundaries, native exclusive lock, recovery, stats. Host tool-call/live background and build version metadata mapped to their owning slices."
     },
     {
       "id": "session.run-execution-and-output",
@@ -2521,6 +2715,221 @@
       "due": "cli-release",
       "tests": [],
       "note": "Full command and NDJSON product presentation compatibility."
+    },
+    {
+      "id": "log.stats-reader-pinned-assertions",
+      "reference": "tests/test_stats.py",
+      "owner": "session-log",
+      "due": "session-log",
+      "tests": [
+        {
+          "path": "tests/test_stats.py",
+          "symbol": "StatsTest"
+        },
+        {
+          "path": "tests/test_stats.py",
+          "symbol": "TransportTests"
+        }
+      ],
+      "note": "Exact unchanged pinned script and all 73 synthetic tests; imported in Session-log gate."
+    },
+    {
+      "id": "log.stats-db-pinned-assertions",
+      "reference": "tests/test_stats_db.py",
+      "owner": "session-log",
+      "due": "session-log",
+      "tests": [
+        {
+          "path": "tests/test_stats_db.py",
+          "symbol": "StatsDatabaseTest"
+        }
+      ],
+      "note": "Exact unchanged pinned script and all 11 synthetic tests; imported in Session-log gate."
+    },
+    {
+      "id": "log.stats-real-record-consumption",
+      "reference": "scripts/stats_db.py",
+      "owner": "session-log",
+      "due": "session-log",
+      "tests": [
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_stats_read_actual_records"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_websocket_record_transport_incremental_and_stats_consumption"
+        }
+      ]
+    },
+    {
+      "id": "log.canonical-reasoning-and-provider-identity",
+      "reference": "src/session/log/schema.zig",
+      "owner": "session-log",
+      "due": "session-log",
+      "tests": [
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_legacy_custom_reasoning_resolves_by_recorded_service_and_protocol"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_old_rust_native_opaque_log_and_zig_historical_effort_remain_readable"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_chat_reasoning_provenance_survives_resume_and_model_change"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_durable_resume_resolves_persisted_service_and_model"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_legacy_opaque_reasoning_and_unknown_model"
+        }
+      ],
+      "note": "Canonical Zig reasoning payload written once; native Rust metadata extension has no opaque payload duplication. Canonical custom service header, legacy raw custom reasoning resolved only using configured protocol, old Rust native payloads readable."
+    },
+    {
+      "id": "log.replay-step-effort-compaction",
+      "reference": "src/session/log/replay.zig",
+      "owner": "session-log",
+      "due": "session-log",
+      "tests": [
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_legacy_effort_source_fields_do_not_affect_new_step"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_old_rust_native_opaque_log_and_zig_historical_effort_remain_readable"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_full_history_snapshot_does_not_bill_steps_twice"
+        },
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_auto_compaction_retains_recent_user_and_tool_group_after_failed_step"
+        }
+      ]
+    },
+    {
+      "id": "log.replay-history-and-fork-boundaries",
+      "reference": "src/session/log/replay.zig",
+      "owner": "session-log",
+      "due": "session-log",
+      "tests": [
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_compact_record_replays_retained_text_and_step_ordinal"
+        },
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_explicit_offline_fork_preserves_parent"
+        },
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_offline_fork_rejects_torn_parent_without_repair"
+        },
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_fork_resume_first_request_ordinal_and_root_latest"
+        },
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_new_after_fork_is_independent_root"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_full_history_snapshot_does_not_bill_steps_twice"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_locked_session_rejects_resume_without_mutating_history"
+        }
+      ]
+    },
+    {
+      "id": "log.repair-and-bounded-records",
+      "reference": "src/session/log/lines.zig",
+      "owner": "session-log",
+      "due": "session-log",
+      "tests": [
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_compact_suffix_repair_is_idempotent"
+        },
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_oversized_record_rejected_without_repair"
+        },
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_unrepaired_interior_corruption_rejected_without_mutation"
+        },
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_invalid_compaction_cannot_discard_committed_history"
+        },
+        {
+          "path": "tests/parity/test_session_compat.py",
+          "symbol": "test_blank_lines_and_explicit_repair_do_not_change_history"
+        },
+        {
+          "path": "tests/parity/test_session_log.py",
+          "symbol": "test_repair_does_not_commit_unterminated_json"
+        }
+      ]
+    },
+    {
+      "id": "log.background-source-task-recovery",
+      "reference": "src/session/log/replay.zig",
+      "owner": "session-log",
+      "due": "background",
+      "tests": [],
+      "note": "Background source/agent mappings, FIFO completion/lost-state repair, high-water task IDs, pending byte billing, parent validation and actual lifecycle rows."
+    },
+    {
+      "id": "log.run-source-and-rerun-summary",
+      "reference": "src/session/log.zig",
+      "owner": "session-log",
+      "due": "sandbox-run",
+      "tests": [],
+      "note": "Actual Run source rows, failed source matching, rerun canonical fields and host Run summary/ok, not fabricated on pure output."
+    },
+    {
+      "id": "log.recorded-images-and-call-sidecar",
+      "reference": "src/session/output.zig",
+      "owner": "session-log",
+      "due": "replay-images",
+      "tests": [],
+      "note": "Canonical image/tool result output references and actual recorder replay sidecar."
+    },
+    {
+      "id": "log.build-version-header",
+      "reference": "tests/test_session.py",
+      "owner": "session-log",
+      "due": "cli-release",
+      "tests": [],
+      "note": "Pinned version+gitshort header and actual release artifact metadata."
+    },
+    {
+      "id": "log.recorder-microbench-artifact",
+      "reference": "scripts/bench-record.zig",
+      "owner": "session-log",
+      "due": "sandbox-run",
+      "tests": [],
+      "note": "Recorder capture benchmark requires canonical Run host Recorder and actual capture bytes/allocation/resize/hash; native Rust equivalent then measured."
+    },
+    {
+      "id": "log.recorder-host-workload-benchmark",
+      "reference": "scripts/bench-record.py",
+      "owner": "session-log",
+      "due": "final-parity",
+      "tests": [],
+      "note": "Exact read workloads, record on/off and canonical calls sidecar equality once files/Recorder/replay are implemented."
     }
   ]
 }

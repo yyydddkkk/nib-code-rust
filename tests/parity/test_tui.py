@@ -571,8 +571,8 @@ class TuiTest(unittest.TestCase):
             new, = set((home / "sessions").glob("*.jsonl")) - {old}
             self.assertEqual(old.read_bytes(), before)
             header = json.loads(new.read_bytes().splitlines()[0])
-            self.assertEqual((header["provider"], header["model"], header["profile"]),
-                             ("second", "gpt-local", "codex"))
+            self.assertEqual((header["provider"],header["custom_provider"], header["model"], header["profile"]),
+                             ("custom","second", "gpt-local", "codex"))
             self.assertEqual(len(header["messages"]), 1)
             t.send("Other service prompt\r")
             t.expect("Other service answer")

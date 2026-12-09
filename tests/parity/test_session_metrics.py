@@ -11,6 +11,11 @@ import unittest
 import test_provider_streaming as streaming
 from test_provider_streaming import timed_stream, delta, frame, usage
 
+def stored_usage(*args,**kwargs):
+    result=usage(*args,**kwargs)
+    if result["prompt_cache_write_tokens"]==0:result.pop("prompt_cache_write_tokens")
+    return result
+
 
 class SessionMetrics(unittest.TestCase):
     provider = "chat_completions"
@@ -40,9 +45,9 @@ class SessionMetrics(unittest.TestCase):
         self.assertLessEqual(gap, step["model_ms"], step)
         last = step["model_attempts"][-1]
         self.assertEqual(gap, last["max_gap_ms"])
-        self.assertEqual(step.get("max_content_gap_ms"), last["max_content_gap_ms"])
-        self.assertIsNone(last["error_name"])
-        self.assertIsNone(last["detail"])
+        self.assertEqual(step.get("max_content_gap_ms"), last.get("max_content_gap_ms"))
+        self.assertNotIn("error_name",last)
+        self.assertNotIn("detail",last)
         self.assertEqual(step["transport"], "sse")
         self.assertFalse(step["incremental"])
         self.assertEqual(step["attempts"], len(step["model_attempts"]))
@@ -104,10 +109,10 @@ class SessionMetrics(unittest.TestCase):
                 self.assertGreater(failed["bytes"], 0)
                 self.assertEqual(failed["content_bytes"] > 0, prompt == "request-progress")
                 self.assertLess(failed["end_ms"] - failed["start_ms"], 2000)
-                self.assertIsNone(success["error_name"])
+                self.assertNotIn("error_name",success)
                 self.assertEqual(step["code"], [])
                 self.assertEqual(success["content_bytes"], len("complete"))
-                self.assertEqual(step["usage"], usage())
+                self.assertEqual(step["usage"], stored_usage(hit=0 if self.provider=="codex" else 8))
 
     def test_kept_alive_and_delayed_first_body(self):
         for prompt in ("short-pauses", "heartbeats", "partial-bytes", "delayed-first-body", "content-progress"):
@@ -183,9 +188,10 @@ class SessionMetrics(unittest.TestCase):
         step, = new_log[len(log):]
         self.assert_gap(step)
         self.assertEqual(step["turn_step"], 1)
-        self.assertEqual(resumed[-1]["end"]["usage"], usage())
+        self.assertEqual(resumed[-1]["end"]["usage"], usage(hit=0 if self.provider=="codex" else 8))
+        body=self.server.observed()[-1]["body"]
         self.assertTrue(any(m.get("role") == "assistant" and m.get("content") == "complete"
-                            for m in self.server.observed()[-1]["body"]["messages"]))
+                            for m in (body["input"] if self.provider=="codex" else body["messages"])))
 
     def test_codex_visible_partial_retry_records_only_success(self):
         auth = Path(self.env["CODEX_HOME"])
@@ -223,7 +229,7 @@ class SessionMetrics(unittest.TestCase):
         self.assert_gap(step)
         self.assertEqual(step["attempts"], 2)
         self.assertEqual(step["model_attempts"][0]["error_name"], "StreamIdleTimeout")
-        self.assertEqual(step["usage"], usage(100, 7, 0))
+        self.assertEqual(step["usage"], stored_usage(100, 7, 0))
 
     def test_usage_and_argument_timing_reset_across_steps(self):
         args = json.dumps({"code": "6 * 7"})
@@ -253,8 +259,8 @@ class SessionMetrics(unittest.TestCase):
         first, second = self.steps(events)
         self.assert_gap(first)
         self.assertEqual(first["attempts"], 2)
-        self.assertEqual(first["usage"], usage(20, 3, 4, 2))
-        self.assertEqual(second["usage"], usage(30, 5, 0))
+        self.assertEqual(first["usage"], stored_usage(20, 3, 4, 2))
+        self.assertEqual(second["usage"], stored_usage(30, 5, 0))
         self.assertEqual(events[-1]["end"]["usage"], usage(50, 8, 4, 2))
         code, = first["code"]
         self.assertEqual(code["tool_call_id"], "r1")
@@ -266,6 +272,34 @@ class SessionMetrics(unittest.TestCase):
         self.assertLess(second["first_data_ms"], first["model_attempts"][-1]["start_ms"])
         for field in ("model_ms", "run_ms", "output_bytes"):
             self.assertEqual(events[-1]["end"]["timing"][field], first[field] + second[field])
+
+
+class CodexMetrics(unittest.TestCase):
+    provider="codex"
+    close_mock=SessionMetrics.close_mock
+    new_mock=SessionMetrics.new_mock
+    command=SessionMetrics.command
+    assert_events=SessionMetrics.assert_events
+    ask=SessionMetrics.ask
+    values=SessionMetrics.values
+    assert_timeout=SessionMetrics.assert_timeout
+    assert_complete=SessionMetrics.assert_complete
+    assert_retries=SessionMetrics.assert_retries
+    records=SessionMetrics.records
+    steps=SessionMetrics.steps
+    assert_gap=SessionMetrics.assert_gap
+
+    def setUp(self):
+        SessionMetrics.setUp(self)
+        auth=Path(self.env["CODEX_HOME"]);auth.mkdir()
+        (auth/"auth.json").write_text(json.dumps({"tokens":{"access_token":"synthetic-idle","account_id":"synthetic-account"}}))
+        self.env.update(NIB_PROVIDER="codex",NIB_CODEX_TRANSPORT="sse")
+
+    test_main_retries_idle_attempt=SessionMetrics.test_main_retries_idle_attempt
+    test_content_and_request_deadlines=SessionMetrics.test_content_and_request_deadlines
+    test_kept_alive_and_delayed_first_body=SessionMetrics.test_kept_alive_and_delayed_first_body
+    test_exhausted_retries_fail_clearly=SessionMetrics.test_exhausted_retries_fail_clearly
+    test_resume_log_without_max_gap=SessionMetrics.test_resume_log_without_max_gap
 
 
 if __name__ == "__main__":

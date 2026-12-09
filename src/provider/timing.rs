@@ -1,7 +1,7 @@
 //! Attempt-local deadlines and metrics, driven on the caller's async runtime.
 use super::{
-    AttemptReport, AttemptResult, Failure, Limits, Message, POLL, Reply, StreamEvent, check_cancel,
-    metrics::AttemptMetrics,
+    AttemptReport, AttemptResult, Failure, Limits, Message, POLL, Reply, StreamEvent,
+    TransportFallback, TransportMetadata, check_cancel, metrics::AttemptMetrics,
 };
 #[cfg(test)]
 use std::time::Duration;
@@ -119,6 +119,7 @@ pub(super) struct Clock<'a> {
     cancel: &'a AtomicBool,
     step_started: Instant,
     transport: std::cell::Cell<&'static str>,
+    metadata: std::cell::RefCell<TransportMetadata>,
 }
 
 // Owned by the active header observer, never by an individual attempt's
@@ -303,6 +304,7 @@ impl Clock<'_> {
             error: result.as_ref().err().map(|e| e.reason.clone()),
             error_name,
             transport: self.transport.get(),
+            metadata: Box::new(self.metadata.borrow().clone()),
             codes,
         };
         metrics.reset();
@@ -317,6 +319,7 @@ impl<'a> Clock<'a> {
             cancel,
             step_started,
             transport: std::cell::Cell::new("sse"),
+            metadata: std::cell::RefCell::new(TransportMetadata::default()),
         }
     }
 
@@ -330,7 +333,34 @@ impl<'a> Clock<'a> {
     pub(super) fn fallback_to_sse(&self) {
         self.clear_arguments();
         self.transport.set("sse");
+        let mut metadata = self.metadata.borrow_mut();
+        metadata.incremental = false;
+        metadata.full_reason = Some("sse_fallback");
+        metadata.input_items = None;
+        metadata.input_bytes = None;
+        metadata.mismatch_index = None;
         self.restart_header_monitor();
+    }
+
+    pub(super) fn set_full_reason(&self, reason: &'static str) {
+        self.metadata.borrow_mut().full_reason = Some(reason);
+    }
+    pub(super) fn set_fallback(&self, fallback: TransportFallback) {
+        self.metadata.borrow_mut().fallback = Some(fallback);
+    }
+    pub(super) fn ws_input(
+        &self,
+        incremental: bool,
+        full_reason: Option<&'static str>,
+        mismatch_index: Option<usize>,
+        input: &serde_json::Value,
+    ) {
+        let mut metadata = self.metadata.borrow_mut();
+        metadata.incremental = incremental;
+        metadata.full_reason = full_reason;
+        metadata.mismatch_index = mismatch_index;
+        metadata.input_items = input.as_array().map(Vec::len);
+        metadata.input_bytes = Some(input.to_string().len());
     }
 
     pub(super) fn restart_header_monitor(&self) {

@@ -283,10 +283,7 @@ fn connect(
         None => None,
     };
     let persisted = resumed.as_ref().map(|(log, _)| {
-        let provider = log.header["custom_provider"]
-            .as_str()
-            .or_else(|| log.header["provider"].as_str())
-            .unwrap_or("chat_completions");
+        let provider = session::log::service_identity(&log.header).unwrap_or("chat_completions");
         (provider, log.header["model"].as_str())
     });
     let selected_effort = resumed
@@ -301,7 +298,7 @@ fn connect(
     let cfg = effective_config(env, effective_effort, persisted)?;
     if let Some((log, _)) = &mut resumed {
         // Session settings and future commits must label the resolved identity.
-        log.header["provider"] = json!(cfg.provider);
+        session::log::set_provider_identity(&mut log.header, &cfg.provider);
         log.header["model"] = json!(cfg.model);
     }
     let (provider, mut settings) = prepare_provider(cfg, env)?;

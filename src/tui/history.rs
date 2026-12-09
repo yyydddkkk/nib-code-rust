@@ -47,7 +47,7 @@ impl History {
             else {
                 continue;
             };
-            if from == 0 || from > messages.len() || record["repair"] == true {
+            if from > messages.len() || record["repair"] == true {
                 continue;
             }
             let Some(replacement) = record["messages"].as_array() else {

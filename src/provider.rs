@@ -51,7 +51,12 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        continuation: Option<Continuation>,
+        continuation: Option<Box<Continuation>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_effort: Option<StepEffort>,
+        // A Zig legacy custom token has no protocol until its service is resolved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy_reasoning: Option<Value>,
     },
     Tool {
         tool_call_id: String,
@@ -60,11 +65,17 @@ pub enum Message {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepEffort {
+    pub effort: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Continuation {
     pub provider: String,
     pub model: String,
     pub protocol: Protocol,
     // Complete, ordered output, not display text.
+    #[serde(default)]
     pub items: Vec<Value>,
     // Legacy logs can contain only reasoning, rather than the entire output.
     #[serde(default = "complete_output")]
@@ -159,7 +170,39 @@ pub struct AttemptReport {
     pub error: Option<String>,
     pub error_name: Option<&'static str>,
     pub transport: &'static str,
+    pub metadata: Box<TransportMetadata>,
     pub codes: Vec<metrics::ArgumentTiming>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TransportMetadata {
+    pub incremental: bool,
+    pub full_reason: Option<&'static str>,
+    pub input_items: Option<usize>,
+    pub input_bytes: Option<usize>,
+    pub mismatch_index: Option<usize>,
+    pub fallback: Option<TransportFallback>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransportFallback {
+    pub reason: String,
+    pub at: u64,
+    pub detail: Option<String>,
+}
+
+impl TransportFallback {
+    fn new(reason: impl Into<String>, detail: Option<String>) -> Self {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        Self {
+            reason: reason.into(),
+            at,
+            detail,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -195,7 +238,7 @@ pub trait Provider {
     fn keeps_partial_reasoning(&self) -> bool {
         false
     }
-    fn partial_continuation(&self) -> Option<Continuation> {
+    fn partial_continuation(&self) -> Option<Box<Continuation>> {
         None
     }
 
@@ -215,9 +258,10 @@ pub trait Provider {
         &mut self,
         messages: &[Message],
         _max_tokens: u64,
+        on_event: &mut dyn FnMut(StreamEvent),
         cancel: &AtomicBool,
     ) -> Result<Reply> {
-        self.complete(messages, &mut |_| {}, cancel)
+        self.complete(messages, on_event, cancel)
     }
 }
 
@@ -248,7 +292,8 @@ pub struct ChatCompletions {
     deepseek: bool,
     limits: Limits,
     transport: transport::Transport,
-    websocket_degraded: std::cell::Cell<bool>,
+    websocket_degraded: std::cell::RefCell<Option<TransportFallback>>,
+    ws_reset_reason: std::cell::Cell<&'static str>,
     codex_login: Option<CodexLogin>,
 }
 
@@ -331,7 +376,8 @@ impl ChatCompletions {
             deepseek: true,
             limits: Limits::default(),
             transport: transport::Transport::new(loopback)?,
-            websocket_degraded: std::cell::Cell::new(false),
+            websocket_degraded: std::cell::RefCell::new(None),
+            ws_reset_reason: std::cell::Cell::new("first_request"),
             codex_login: None,
         })
     }
@@ -509,6 +555,8 @@ impl ChatCompletions {
                 let object = wire_message.as_object_mut().unwrap();
                 object.remove("continuation");
                 object.remove("phase");
+                object.remove("step_effort");
+                object.remove("legacy_reasoning");
                 if object.get("content").is_some_and(Value::is_null) {
                     object.remove("content");
                 }
@@ -558,8 +606,8 @@ impl ChatCompletions {
         continuation.compatible(&self.wire.provider, &self.model, self.wire.protocol)
     }
 
-    fn continuation(&self, items: Vec<Value>) -> Continuation {
-        Continuation {
+    fn continuation(&self, items: Vec<Value>) -> Box<Continuation> {
+        Box::new(Continuation {
             provider: self.wire.provider.clone(),
             model: self.model.clone(),
             protocol: self.wire.protocol,
@@ -567,7 +615,7 @@ impl ChatCompletions {
             includes_output: true,
             effort: self.effort.clone(),
             response_id: None,
-        }
+        })
     }
 
     #[cfg(test)]
@@ -590,6 +638,14 @@ impl ChatCompletions {
         check_cancel(cancel)?;
         let clock = timing::Clock::new(self.limits, cancel, step_started)
             .with_websocket(self.websocket_requested());
+        if self.wire.provider == "codex" && !self.websocket_requested() {
+            if let Some(fallback) = self.websocket_degraded.borrow().as_ref() {
+                clock.set_fallback(fallback.clone());
+                clock.set_full_reason("sse_fallback");
+            } else {
+                clock.set_full_reason("sse_configured");
+            }
+        }
         on_event(StreamEvent::AttemptStarted);
         let result = self.transport.run(async {
             clock.check()?;
@@ -607,11 +663,16 @@ impl ChatCompletions {
             }
             failure
         });
+        if result.is_err() && self.websocket_requested() {
+            self.ws_reset_reason.set("reconnect");
+        }
         clock.finish(result, on_event)
     }
 
     fn websocket_requested(&self) -> bool {
-        self.wire.provider == "codex" && self.wire.codex_websocket && !self.websocket_degraded.get()
+        self.wire.provider == "codex"
+            && self.wire.codex_websocket
+            && self.websocket_degraded.borrow().is_none()
     }
 }
 
@@ -710,7 +771,8 @@ impl Provider for ChatCompletions {
     fn set_cache_key(&mut self, key: &str) {
         if self.wire.cache_key != key {
             self.transport.reset_session_socket();
-            self.websocket_degraded.set(false);
+            self.websocket_degraded.borrow_mut().take();
+            self.ws_reset_reason.set("first_request");
             self.wire.cache_key = key.to_owned();
         }
     }
@@ -721,6 +783,7 @@ impl Provider for ChatCompletions {
 
     fn clear_previous_response(&mut self) {
         self.transport.clear_previous_response();
+        self.ws_reset_reason.set("compaction");
     }
 
     fn context_identity(&self) -> Option<(&str, &str, Protocol)> {
@@ -740,7 +803,7 @@ impl Provider for ChatCompletions {
     fn keeps_partial_reasoning(&self) -> bool {
         self.wire.protocol == Protocol::ChatCompletions && self.thinking != Some(false)
     }
-    fn partial_continuation(&self) -> Option<Continuation> {
+    fn partial_continuation(&self) -> Option<Box<Continuation>> {
         self.keeps_partial_reasoning()
             .then(|| self.continuation(vec![]))
     }
@@ -767,6 +830,7 @@ impl Provider for ChatCompletions {
         &mut self,
         messages: &[Message],
         max_tokens: u64,
+        on_event: &mut dyn FnMut(StreamEvent),
         cancel: &AtomicBool,
     ) -> Result<Reply> {
         // CompactPlan reserves at most 2048 tokens for the handoff. Protocols
@@ -778,7 +842,7 @@ impl Provider for ChatCompletions {
         let mode = RequestMode::Summary {
             max_tokens: max_tokens as u32,
         };
-        self.complete_body(self.body_for(messages, mode)?, mode, &mut |_| {}, cancel)
+        self.complete_body(self.body_for(messages, mode)?, mode, on_event, cancel)
     }
 }
 
