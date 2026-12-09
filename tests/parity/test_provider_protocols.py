@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import queue
 import struct
 import subprocess
 import sys
@@ -21,6 +22,8 @@ import threading
 import time
 import traceback
 import unittest
+import test_provider_streaming as streaming
+from test_provider_streaming import StreamIdleTests, timed_stream, frame as sse_frame
 
 BIN = Path(os.environ.get("NIB_TEST_BIN", Path(__file__).resolve().parents[2] / "target/debug/nib")).resolve()
 KEY = "synthetic-provider-key"
@@ -154,6 +157,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_status(401)
             if mock.mode == "http-retry" and len(mock.posts) == 1:
                 return self.send_status(503)
+            if mock.provider=="chat":
+                tool=not any(m["role"]=="tool" for m in body["messages"])
+                delta={"tool_calls":[{"index":0,"id":"call_1","function":{"name":"run","arguments":ARGS}}]} if tool else {"content":"mock answer"}
+                payload=("data: "+json.dumps({"choices":[{"delta":delta,"finish_reason":"tool_calls" if tool else "stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_cache_hit_tokens":8}})+"\n\ndata: [DONE]\n\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type","text/event-stream")
+                self.send_header("Content-Length",str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             if mock.provider == "anthropic":
                 tool = not any(b["type"] == "tool_result" for m in body["messages"] for b in m["content"])
                 events = messages(tool)
@@ -190,6 +203,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                           event("response.failed", response=dict(error=dict(code="server_error", message="retry later")))]
             if mock.mode == "codex-retry" and len(mock.posts) == 2:
                 events = responses(False, mock.custom)
+            if mock.mode == "codex-truncated":
+                events = [event("response.output_text.delta",delta="failed partial")] if len(mock.posts)==1 else responses(False,mock.custom)
+            if mock.mode == "codex-incomplete-terminal":
+                events = [event("response.incomplete",response={"incomplete_details":{"reason":"usage_not_included"}})]
+            if mock.mode == "codex-fatal":
+                events = [event("response.failed",response={"error":{"code":"context_length_exceeded","message":"too much context"}})]
+            if mock.mode=="summary-optin" and body.get("reasoning",{}).get("summary")=="auto":
+                events[1:1]=[event("response.reasoning_summary_text.delta",delta=part) for part in ("Mock ","reaso","ning.")*2]
+            if mock.mode=="large-reasoning":
+                for e in events:
+                    if e.get("item",{}).get("type")=="reasoning":
+                        e["item"]["encrypted_content"]="synthetic-large-"+"x"*100001
+            if mock.mode == "rate-exhausted" or (mock.mode == "rate-limit" and len(mock.posts)==1):
+                events = [event("error", code="rate_limit_exceeded",message="try again in 20ms" if mock.mode=="rate-exhausted" else "try again in 30ms")]
+            elif mock.mode == "rate-limit":
+                events = responses(False, mock.custom)
             if mock.mode == "partial-tool":
                 events = [event("response.function_call_arguments.delta", output_index=0, delta=ARGS[:3]),
                           event("response.completed", response=dict(status="completed"))]
@@ -217,7 +246,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "Upgrade")
         self.send_header("Upgrade", "websocket")
         self.send_header("Sec-WebSocket-Accept", "invalid" if mock.mode == "bad-accept" else accept)
-        self.send_header("x-codex-turn-state", "mock-turn")
+        if mock.mode!="event-state": self.send_header("x-codex-turn-state", "mock-turn")
         self.end_headers()
         self.close_connection = True
         if mock.mode == "bad-accept":
@@ -241,24 +270,61 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if self.rfile.read(1) == b"":
                         mock.socket_closed.set()
                     return
-                if mock.mode in ("frame-error", "fallback-visible"):
+                if mock.mode.startswith("invalid-frame-"):
+                    invalid={"invalid-frame-masked":b"\x81\x81\x00\x00\x00\x00x", "invalid-frame-rsv":b"\xc1\x01x", "invalid-frame-control":frame(b"x"*126,opcode=9), "invalid-frame-continuation":frame(b"x",opcode=0), "invalid-frame-utf8":frame(b"\xff")}[mock.mode]
+                    self.wfile.write(invalid)
+                    self.wfile.flush()
+                    return
+                if count==1 and mock.mode.startswith("ws-deadline-"):
+                    kind=mock.mode.removeprefix("ws-deadline-")
+                    if kind=="idle":
+                        mock.stopping.wait(10)
+                        return
+                    for _ in range(7 if kind=="content-progress" else 12):
+                        if kind=="heartbeat": self.wfile.write(frame(b"ping",opcode=9))
+                        else:
+                            payload=event("response.metadata") if kind=="metadata" else event("response.reasoning_summary_text.delta",delta="thinking")
+                            self.wfile.write(frame(json.dumps(payload).encode()))
+                        self.wfile.flush()
+                        mock.stopping.wait(.2)
+                    if kind!="content-progress": return
+                if mock.mode in ("frame-error", "fallback-visible", "fallback-step") or (mock.mode=="fallback-after-step" and count==2):
                     if mock.mode == "fallback-visible":
                         self.wfile.write(frame(json.dumps(event("response.output_text.delta", delta="failed partial")).encode()))
                     self.wfile.write(frame(b"invalid binary", opcode=2))
+                    self.wfile.flush()
+                    return
+                if mock.mode in ("stale-after-send","stale-twice","mid-output") and (count==2 or (count==3 and mock.mode=="stale-twice")):
+                    if mock.mode=="mid-output":
+                        self.wfile.write(frame(json.dumps(event("response.output_text.delta",delta="discarded visible partial")).encode()))
+                    self.wfile.write(frame(b"\x03\xe8",opcode=8))
                     self.wfile.flush()
                     return
                 if mock.mode == "stale" and count == 1:
                     events = responses(True, True)
                 elif mock.mode == "previous-missing" and count == 2:
                     events = [event("error", code="previous_response_not_found", message="missing cache")]
+                elif (mock.mode=="previous-full" and count==1) or (mock.mode=="previous-visible" and count==2):
+                    events = [event("error",code="previous_response_not_found",message="missing cache")]
+                    if mock.mode=="previous-visible": events.insert(0,event("response.output_text.delta",delta="partial"))
                 else:
                     events = responses(count == 1, True)
+                if mock.mode=="event-state" and count==1:
+                    events.insert(0,event("response.metadata",headers={"X-Codex-Turn-State":[["event-turn"]]}))
+                if mock.mode=="unsupported" and count==1:
+                    events.insert(-1,event("response.output_item.done",output_index=3,item={"type":"unreplayable_fixture"}))
                 self.wfile.write(frame(b"ping", opcode=9))
                 for e in events:
                     data = json.dumps(e).encode()
                     # Fragmented text plus ping/pong handling, like the reference.
                     self.wfile.write(frame(data[:3], fin=False) + frame(data[3:], opcode=0))
                 self.wfile.flush()
+                if mock.mode == "idle-partial" and count == 1:
+                    self.wfile.write(b"\x89")
+                    self.wfile.flush()
+                if mock.mode=="idle-ping":
+                    self.wfile.write(frame(b"ping",opcode=9))
+                    self.wfile.flush()
                 if mock.mode == "stale" and count == 1:
                     self.wfile.write(frame(b"\x03\xe8", opcode=8))
                     self.wfile.flush()
@@ -273,8 +339,9 @@ class Protocols(unittest.TestCase):
         self.addCleanup(mock.close)
         directory = tempfile.TemporaryDirectory(prefix="nib-protocol-")
         self.addCleanup(directory.cleanup)
-        env = {k: v for k,v in os.environ.items() if not k.startswith(("NIB_", "OPENAI_", "CODEX_", "ANTHROPIC_", "DEEPSEEK_", "XAI_"))}
+        env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR", "TERM") if k in os.environ}
         env.update(HOME=directory.name, NIB_HOME=directory.name, CODEX_HOME=directory.name,
+                   USERPROFILE=directory.name, NO_PROXY="127.0.0.1,localhost",
                    NIB_PROVIDER=provider, NIB_API_KEY=KEY, OPENAI_API_KEY=KEY,
                    ANTHROPIC_API_KEY=KEY, XAI_API_KEY=KEY, NIB_CONTEXT_WINDOW="128000",
                    NIB_BASE_URL=f"http://127.0.0.1:{mock.server_port}", NIB_CODEX_TRANSPORT=transport,
@@ -284,9 +351,11 @@ class Protocols(unittest.TestCase):
             (Path(directory.name) / "auth.json").write_text(json.dumps({"tokens": {"access_token": KEY, "account_id": ACCOUNT, "refresh_token": "synthetic-refresh"}}))
         return mock, directory.name, env
 
-    def execute(self, provider, *, mode="normal", custom=False, transport="sse", effort="high", model=None, ok=True, overrides=None):
+    def execute(self, provider, *, mode="normal", custom=False, transport="sse", effort="high", model=None, ok=True, overrides=None, fast=False):
         mock, cwd, env = self.setup_mock(provider, mode, custom, transport, model)
         env.update(overrides or {})
+        if fast:
+            (Path(cwd)/"config.toml").write_text("[codex]\nfast = true\n")
         result = subprocess.run([str(BIN),"ask","--json","--effort",effort,"round trip"], env=env,
                                 cwd=cwd, capture_output=True, text=True, timeout=35)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
@@ -321,6 +390,13 @@ class Protocols(unittest.TestCase):
                     self.assertEqual(body["reasoning"],{"effort":"high"})
                     self.assertFalse(body["store"])
                     self.assertEqual(body["include"],["reasoning.encrypted_content"])
+                    self.assertIs(body["stream"],True)
+                    self.assertEqual(body["prompt_cache_key"],events[0]["start"]["session_id"])
+                    if provider=="codex":
+                        self.assertEqual(headers["openai-beta"],"responses=experimental")
+                        self.assertEqual(headers["originator"],"nib")
+                        self.assertEqual(headers["session-id"],body["prompt_cache_key"])
+                        self.assertEqual(headers["x-client-request-id"],body["prompt_cache_key"])
                     if provider != "xai":
                         self.assertEqual(body["input"][0]["role"], "developer")
                 history = mock.posts[-1][2]["input"]
@@ -354,6 +430,46 @@ class Protocols(unittest.TestCase):
         result = [m for m in history if m["role"]=="user"][-1]["content"][-1]
         self.assertEqual(result["tool_use_id"],"call_1")
         self.assertEqual(result["cache_control"],{"type":"ephemeral"})
+
+    def test_custom_protocols_keyless_and_max_output(self):
+        for endpoint, protocol, path, field in [("openai","responses","/responses","max_output_tokens"),("chat","chat_completions","/chat/completions","max_tokens"),("anthropic","anthropic_messages","/v1/messages","max_tokens")]:
+            for keyed,limit in [(True,None),(False,None),(False,4096)]:
+                with self.subTest(protocol=protocol,keyed=keyed,limit=limit):
+                    mock,cwd,env=self.setup_mock(endpoint,"normal",False,"sse","custom-model")
+                    config=Path(cwd)/"config.toml"
+                    config.write_text(f'[providers.site]\nprotocol = "{protocol}"\nbase_url = "{env["NIB_BASE_URL"]}"\nmodel = "custom-model"\ncontext_window = 128000\n'+('api_key_env = "SITE_KEY"\n' if keyed else '')+(f'max_output = {limit}\n' if limit else ''))
+                    env.update(NIB_PROVIDER="site",SITE_KEY=KEY)
+                    for k in ("NIB_BASE_URL","NIB_MODEL","NIB_API_KEY"):
+                        env.pop(k,None)
+                    result=subprocess.run([str(BIN),"ask","--json","--effort","high" if keyed else "default","custom round trip"],env=env,cwd=cwd,capture_output=True,text=True,timeout=15)
+                    self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                    self.assertNotIn(KEY,result.stdout+result.stderr)
+                    events=[json.loads(line) for line in result.stdout.splitlines()]
+                    self.assertEqual(events[-1]["end"]["steps"],2)
+                    self.assertEqual(events[-1]["end"]["usage"]["prompt_tokens"],200)
+                    self.assertEqual(events[-1]["end"]["usage"]["prompt_cache_hit_tokens"],16)
+                    if protocol!="chat_completions": self.assertEqual(events[-1]["end"]["usage"]["prompt_cache_write_tokens"],8)
+                    self.assertEqual([e["run_start"] for e in events if "run_start" in e],[CODE])
+                    self.assertTrue(next(e["run_end"] for e in events if "run_end" in e)["ok"])
+                    self.assertEqual(len(mock.posts),2)
+                    for request,headers,body in mock.posts:
+                        self.assertEqual(request,path)
+                        self.assertEqual(body["model"],"custom-model")
+                        headers={k.lower():v for k,v in headers.items()}
+                        auth="x-api-key" if endpoint=="anthropic" else "authorization"
+                        self.assertEqual(headers.get(auth), (KEY if endpoint=="anthropic" else f"Bearer {KEY}") if keyed else None)
+                        if endpoint=="anthropic": self.assertEqual(body[field],limit or 128000)
+                        elif endpoint=="openai" or limit is None:self.assertNotIn(field,body)
+                        else:self.assertEqual(body[field],limit)
+                    self.assertFalse(mock.errors,mock.errors)
+                    if keyed:
+                        mock.mode="unauthorized"
+                        r=subprocess.run([str(BIN),"ask","--json","unauthorized"],env=env,cwd=cwd,capture_output=True,text=True,timeout=15)
+                        self.assertEqual(r.returncode,1)
+                        self.assertIn("401",r.stdout)
+                        self.assertIn("SITE_KEY",r.stdout)
+                        self.assertNotIn(KEY,r.stdout+r.stderr)
+                        self.assertEqual(len(mock.posts),3)
 
     def test_durable_resume_resolves_persisted_service_and_model(self):
         for provider, custom in (("openai", True), ("anthropic", False), ("codex", True)):
@@ -524,9 +640,11 @@ class Protocols(unittest.TestCase):
             self.assertTrue(all(body["reasoning"]=={"effort":"low"} for _,_,body in mock.posts))
 
     def test_errors_and_retry(self):
-        mock, events = self.execute("openai",mode="unauthorized",custom=True,ok=False)
-        self.assertEqual(len(mock.posts),1)
-        self.assertIn("401",events[-1]["error"]["message"])
+        for provider,key in [("openai","OPENAI_API_KEY"),("xai","XAI_API_KEY"),("anthropic","ANTHROPIC_API_KEY")]:
+            mock,events=self.execute(provider,mode="unauthorized",ok=False)
+            self.assertEqual(len(mock.posts),1)
+            self.assertIn("401",events[-1]["error"]["message"])
+            self.assertIn(key,events[-1]["error"]["message"])
         mock, events = self.execute("openai",mode="fatal",custom=True,ok=False)
         self.assertEqual(len(mock.posts),1)
         self.assertIn("invalid_prompt",events[-1]["error"]["message"])
@@ -568,12 +686,70 @@ class Protocols(unittest.TestCase):
         self.assertFalse(any("run_start" in e for e in events))
 
     def test_codex_replay_discards_failed_text(self):
-        mock,events = self.execute("codex",custom=True,mode="codex-retry")
-        self.assertEqual(len(mock.posts),2)
-        self.assertEqual(mock.posts[0][2],mock.posts[1][2])
-        self.assertEqual(events[-1]["end"]["text"],"mock answer")
-        self.assertEqual(events[-1]["end"]["steps"],1)
-        self.assertEqual(events[-1]["end"]["usage"]["prompt_tokens"],100)
+        for mode in ("codex-retry","codex-truncated"):
+            mock,events = self.execute("codex",custom=True,mode=mode)
+            self.assertEqual(len(mock.posts),2)
+            self.assertEqual(mock.posts[0][2],mock.posts[1][2])
+            self.assertEqual(events[-1]["end"]["text"],"mock answer")
+            self.assertEqual(events[-1]["end"]["steps"],1)
+            self.assertEqual(events[-1]["end"]["usage"]["prompt_tokens"],100)
+            self.assertEqual([e["retry"]["delay_ms"] for e in events if "retry" in e],[1000])
+        for mode,code in [("codex-incomplete-terminal","usage_not_included"),("codex-fatal","context_length_exceeded")]:
+            mock,events=self.execute("codex",mode=mode,ok=False)
+            self.assertEqual(len(mock.posts),1)
+            self.assertFalse(any("retry" in e for e in events))
+            self.assertEqual(events[-1]["error"]["steps"],0)
+            self.assertIn(code,events[-1]["error"]["message"])
+
+    def test_codex_rate_limit_hint_controls_retry_and_exhaustion(self):
+        for mode,ok,count in [("rate-limit",True,2),("rate-exhausted",False,5)]:
+            with self.subTest(mode=mode):
+                mock,events=self.execute("codex",custom=True,mode=mode,ok=ok)
+                self.assertEqual(len(mock.posts),count)
+                retries=[e["retry"] for e in events if "retry" in e]
+                self.assertEqual([r["attempt"] for r in retries],list(range(1,count)))
+                delay=30 if ok else 20
+                self.assertEqual([r["delay_ms"] for r in retries],[delay]*(count-1))
+                self.assertTrue(all(f"try again in {delay}ms" in r["reason"] for r in retries))
+                if ok:
+                    self.assertEqual(events[-1]["end"]["text"],"mock answer")
+                else:
+                    self.assertEqual(events[-1]["error"]["steps"],0)
+                    self.assertIn("rate_limit_exceeded",events[-1]["error"]["message"])
+
+    def test_codex_fast_requests_sse_websocket_and_fallback(self):
+        for mode,transport,ws_count,sse_count in [("normal","websocket",2,0),("normal","sse",0,2),("fallback-after-step","websocket",2,1)]:
+            with self.subTest(mode=mode,transport=transport):
+                mock,events=self.execute("codex",model="gpt-6.1-terra",effort="medium",custom=True,mode=mode,transport=transport,fast=True)
+                self.assert_round_trip(events)
+                self.assertEqual((len(mock.frames),len(mock.posts)),(ws_count,sse_count))
+                for body in mock.frames+[post[2] for post in mock.posts]:
+                    self.assertEqual(body["service_tier"],"priority")
+                    self.assertEqual(body["reasoning"]["effort"],"medium")
+                for _,headers in mock.handshakes:
+                    self.assertEqual({k.lower():v for k,v in headers.items()}["x-codex-routing-hint"],"model=gpt-6.1-terra;tier=priority")
+                for _,headers,_ in mock.posts:
+                    self.assertEqual({k.lower():v for k,v in headers.items()}["x-codex-routing-hint"],"model=gpt-6.1-terra;tier=priority")
+                self.assertFalse(any("retry" in e for e in events))
+
+    def test_codex_readable_summaries_are_opt_in(self):
+        for summary in ("auto","off"):
+            mock,events=self.execute("codex",custom=True,mode="summary-optin",effort="high" if summary=="auto" else "default",overrides={"NIB_REASONING_SUMMARY":summary,"NIB_THINKING":"off"})
+            self.assert_round_trip(events)
+            for _,_,body in mock.posts:
+                if summary=="auto": self.assertEqual(body["reasoning"],{"effort":"high","summary":"auto"})
+                else: self.assertNotIn("reasoning",body)
+                self.assertEqual(body["instructions"],"You are a helpful assistant.")
+                self.assertNotIn("messages",body)
+            parts=[e["delta"]["text"] for e in events if e.get("delta",{}).get("kind")=="reasoning"]
+            self.assertEqual(parts,["Mock ","reaso","ning."]*4 if summary=="auto" else [])
+
+    def test_codex_large_streamed_opaque_reasoning_is_replayed_without_display(self):
+        mock,events=self.execute("codex",custom=True,mode="large-reasoning")
+        self.assert_round_trip(events)
+        opaque="synthetic-large-"+"x"*100001
+        self.assertNotIn(opaque,json.dumps(events))
+        self.assertTrue(any(m.get("encrypted_content")==opaque for m in mock.posts[1][2]["input"]))
 
     def test_websocket_incremental_and_turn_state(self):
         mock,events = self.execute("codex",custom=True,transport="websocket")
@@ -594,6 +770,30 @@ class Protocols(unittest.TestCase):
         self.assertEqual(len(mock.frames[1]["input"]),1)
         self.assertEqual(mock.frames[1]["input"][0]["type"],"custom_tool_call_output")
         self.assertGreaterEqual(mock.pongs,1)
+
+    @unittest.skipUnless(os.name == "posix", "Native PTY fixture")
+    def test_websocket_clears_turn_metadata_without_closing_session_socket(self):
+        from test_tui import Terminal
+        mock, cwd, env = self.setup_mock("codex", "normal", True, "websocket", None)
+        env.update(TERM="xterm-256color",TERM_PROGRAM="Apple_Terminal")
+        terminal = Terminal(Path(cwd),env)
+        try:
+            terminal.expect("Ask about this project")
+            terminal.send("first prompt\r")
+            terminal.expect("mock answer")
+            terminal.wait(lambda: len(mock.frames)==2 and not terminal.shown("Generating response") and not terminal.shown("Waiting for model"),"first Turn completed")
+            self.assertEqual(mock.frames[1]["client_metadata"],{"x-codex-turn-state":"mock-turn"})
+            # The pinned idle-alive scenario leaves a completed socket idle
+            # for >50s. Keep the actual time boundary, not a mocked clock.
+            time.sleep(51)
+            terminal.send("second prompt\r")
+            terminal.wait(lambda: len(mock.frames)==3,"second Turn request")
+            self.assertEqual(len(mock.handshakes),1)
+            self.assertEqual(mock.frames[2]["previous_response_id"],"r2")
+            self.assertNotIn("client_metadata",mock.frames[2])
+            self.assertEqual(mock.posts,[])
+        finally:
+            terminal.close()
 
     def test_websocket_previous_missing_and_stale(self):
         mock,events = self.execute("codex",custom=True,transport="websocket",mode="previous-missing")
@@ -640,6 +840,41 @@ class Protocols(unittest.TestCase):
                 process.kill()
                 process.communicate()
 
+    def test_websocket_idle_retry_cancels_before_second_handshake(self):
+        mock,cwd,env=self.setup_mock("codex","ws-deadline-idle",True,"websocket",None)
+        env.update(NIB_STREAM_IDLE_TIMEOUT_S="1",NIB_STREAM_CONTENT_TIMEOUT_S="5",NIB_REQUEST_TIMEOUT_S="5")
+        process=subprocess.Popen([str(BIN),"ask","--json","cancel retry"],cwd=cwd,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        output=queue.Queue()
+        def read():
+            for line in process.stdout: output.put(line)
+            output.put(None)
+        thread=threading.Thread(target=read,daemon=True)
+        thread.start()
+        try:
+            until=time.monotonic()+6
+            events=[]
+            while True:
+                line=output.get(timeout=max(.01,until-time.monotonic()))
+                self.assertIsNotNone(line,"process exited before retry")
+                e=json.loads(line); events.append(e)
+                if "retry" in e: break
+            self.assertIn("Stream idle",e["retry"]["reason"])
+            start=time.monotonic()
+            process.send_signal(signal.SIGINT)
+            process.wait(timeout=2)
+            self.assertLess(time.monotonic()-start,2)
+            thread.join(timeout=1)
+            while not output.empty():
+                line=output.get_nowait()
+                if line is not None: events.append(json.loads(line))
+            self.assertIn("canceled",events[-1]["error"]["message"].lower())
+            self.assertEqual((len(mock.handshakes),len(mock.frames),len(mock.posts)),(1,1,0))
+        finally:
+            if process.poll() is None:
+                process.kill(); process.wait()
+            thread.join(timeout=2)
+            process.stdout.close(); process.stderr.close()
+
     def test_websocket_fallback(self):
         for mode in ("fallback","bad-accept","frame-error","fallback-visible"):
             with self.subTest(mode=mode):
@@ -650,6 +885,155 @@ class Protocols(unittest.TestCase):
                 self.assertEqual(events[-1]["end"]["steps"],1)
                 self.assertFalse(any("run_start" in e for e in events))
                 self.assertNotIn("previous_response_id",mock.posts[0][2])
+                retries = [event["retry"] for event in events if "retry" in event]
+                self.assertEqual([retry["delay_ms"] for retry in retries], [1000] if mode=="fallback-visible" else [])
+
+    def test_websocket_no_output_fallback_is_sticky_within_turn(self):
+        mock, events = self.execute("codex", custom=True, transport="websocket", mode="fallback-step")
+        self.assert_round_trip(events)
+        self.assertEqual(len(mock.handshakes),1)
+        self.assertEqual(len(mock.frames),1)
+        self.assertEqual(len(mock.posts),2)
+        self.assertFalse(any("retry" in event for event in events))
+
+    def test_websocket_idle_partial_control_frame_reconnects_before_request(self):
+        mock, events = self.execute("codex",custom=True,transport="websocket",mode="idle-partial", overrides={"NIB_STREAM_IDLE_TIMEOUT_S":"1"})
+        self.assert_round_trip(events)
+        self.assertEqual(len(mock.handshakes),2)
+        self.assertEqual(len(mock.frames),2)
+        self.assertNotIn("previous_response_id",mock.frames[1])
+        self.assertFalse(any("retry" in e for e in events))
+
+    def test_websocket_stale_after_send_and_visible_output_retry(self):
+        for mode,count,retries in [("stale-after-send",3,[]),("stale-twice",4,[2000]),("mid-output",3,[1000])]:
+            with self.subTest(mode=mode):
+                mock,events=self.execute("codex",custom=True,transport="websocket",mode=mode)
+                self.assert_round_trip(events)
+                self.assertEqual(len(mock.frames),count)
+                self.assertEqual(len(mock.handshakes),count-1)
+                self.assertEqual([e["retry"]["delay_ms"] for e in events if "retry" in e],retries)
+                self.assertEqual(mock.frames[1]["previous_response_id"],"r1")
+                self.assertTrue(all("previous_response_id" not in body for body in mock.frames[2:]))
+                self.assertEqual(mock.posts,[])
+
+    def test_websocket_previous_missing_only_replays_safe_incremental_request(self):
+        for mode,count in [("previous-full",1),("previous-visible",2)]:
+            with self.subTest(mode=mode):
+                mock,events=self.execute("codex",custom=True,transport="websocket",mode=mode,ok=False)
+                self.assertEqual(len(mock.frames),count)
+                self.assertEqual(len(mock.handshakes),1)
+                self.assertFalse(any("retry" in e for e in events))
+                self.assertIn("previous_response_not_found",events[-1]["error"]["message"])
+
+    def test_websocket_event_state_and_unsupported_continuation(self):
+        mock,events=self.execute("codex",custom=True,transport="websocket",mode="event-state")
+        self.assert_round_trip(events)
+        self.assertEqual(mock.frames[1]["client_metadata"],{"x-codex-turn-state":"event-turn"})
+        mock,events=self.execute("codex",custom=True,transport="websocket",mode="unsupported")
+        self.assert_round_trip(events)
+        self.assertEqual(len(mock.handshakes),1)
+        self.assertNotIn("previous_response_id",mock.frames[1])
+        self.assertTrue(any(item.get("type")=="custom_tool_call" for item in mock.frames[1]["input"]))
+        self.assertFalse(any(item.get("type")=="unreplayable_fixture" for item in mock.frames[1]["input"]))
+
+    def test_websocket_idle_ping_keeps_original_connection(self):
+        mock,events=self.execute("codex",custom=True,transport="websocket",mode="idle-ping")
+        self.assert_round_trip(events)
+        self.assertEqual((len(mock.handshakes),len(mock.frames)),(1,2))
+        self.assertEqual(mock.frames[1]["previous_response_id"],"r1")
+        self.assertGreaterEqual(mock.pongs,3)
+
+    def test_websocket_frame_contract_invalid_frames_fallback(self):
+        for name in ("masked","rsv","control","continuation","utf8"):
+            with self.subTest(name=name):
+                mock,events=self.execute("codex",custom=True,transport="websocket",mode="invalid-frame-"+name)
+                self.assert_round_trip(events)
+                self.assertEqual((len(mock.handshakes),len(mock.frames),len(mock.posts)),(1,1,2))
+                self.assertFalse(any("retry" in e for e in events))
+
+    def test_websocket_independent_deadlines_and_reasoning_progress(self):
+        for kind,expected in [("idle","Stream idle"),("heartbeat","Stream content idle"),("metadata","Stream content idle"),("request-progress","Model request"),("content-progress",None)]:
+            with self.subTest(kind=kind):
+                limits={"NIB_STREAM_IDLE_TIMEOUT_S":"1" if kind=="idle" else "3","NIB_STREAM_CONTENT_TIMEOUT_S":"3" if kind in ("idle","request-progress") else "1","NIB_REQUEST_TIMEOUT_S":"1" if kind=="request-progress" else "5"}
+                mock,events=self.execute("codex",custom=True,transport="websocket",mode="ws-deadline-"+kind,overrides=limits)
+                retries=[e["retry"] for e in events if "retry" in e]
+                if expected:
+                    self.assertEqual(len(retries),1)
+                    self.assertIn(expected,retries[0]["reason"])
+                    self.assertEqual(len(mock.handshakes),2)
+                    self.assertEqual(len(mock.frames),2)
+                    self.assertEqual(mock.posts,[])
+                    self.assertEqual(events[-1]["end"]["text"],"mock answer")
+                else:
+                    self.assert_round_trip(events)
+                    self.assertFalse(retries)
+                    self.assertEqual(len(mock.handshakes),1)
+                if kind in ("request-progress","content-progress"):
+                    self.assertTrue(any(e.get("delta",{}).get("kind")=="reasoning" and e["delta"]["text"]=="thinking" for e in events))
+
+
+class CodexStreamingTests(StreamIdleTests, unittest.TestCase):
+    provider = "codex"
+    cancel_on = streaming.ProviderStreamingTests.cancel_on
+
+    def setUp(self):
+        super().setUp()
+        auth = Path(self.env["CODEX_HOME"])
+        auth.mkdir()
+        (auth / "auth.json").write_text(json.dumps({"tokens": {
+            "access_token": self.env["NIB_API_KEY"], "account_id": ACCOUNT,
+            "refresh_token":"synthetic-refresh"}}))
+        self.env.update(NIB_PROVIDER="codex", NIB_CODEX_TRANSPORT="sse")
+
+    def test_visible_partial_preserves_replay_boundary(self):
+        self.server.serve = timed_stream("visible-partial")
+        events = self.ask("visible-partial")
+        self.assert_complete(events)
+        self.assert_retries(events, 1)
+        self.assertEqual(len(self.server.observed()), 2)
+        self.assertEqual(self.text(events), "discarded visible partialcomplete")
+        self.assertEqual(self.server.observed()[0]["body"], self.server.observed()[1]["body"])
+
+    def test_codex_effort_wire(self):
+        cases = [("gpt-6.1-terra", value, False) for value in
+                 ("high", "medium", "low", "default", "off", "none", "minimal", "xhigh", "max")]
+        cases += [("gpt-6.1-terra", "default", True), ("gpt-6.1-sol", "off", False)]
+        for model, effort, implicit in cases:
+            with self.subTest(model=model, effort=effort, implicit=implicit):
+                self.new_mock(timed_stream("normal"))
+                env = dict(self.env, NIB_MODEL=model)
+                if implicit:
+                    env.pop("NIB_REASONING_EFFORT")
+                args = [] if implicit else ["--effort", effort]
+                events = self.ask("effort wire", *args, env=env)
+                base = ("low" if model == "gpt-6.1-sol" else "none") if effort == "off" else effort
+                self.assert_complete(events)
+                request, = self.server.observed()
+                self.assertEqual(request["path"], "/v1/codex/responses")
+                body = request["body"]
+                self.assertEqual(body["model"], model)
+                if base == "default":
+                    self.assertNotIn("reasoning", body)
+                else:
+                    self.assertEqual(body["reasoning"]["effort"], base)
+                tools = json.dumps(body["tools"])
+                self.assertNotIn("effort", tools)
+                self.assertNotIn("@run", tools)
+                for removed in ("run's effort", "effort-specific", "step_effort", "effort_source"):
+                    self.assertNotIn(removed, json.dumps(body))
+
+    def test_codex_rate_limit_backoff_cancellation(self):
+        def serve(h, body, attempt):
+            h.begin()
+            h.chunk(sse_frame(type="error",code="rate_limit_exceeded",message="try again in 10s"))
+            h.wfile.write(b"0\r\n\r\n")
+            h.wfile.flush()
+        self.server.serve=serve
+        events=self.cancel_on("rate limit",lambda e:"retry" in e)
+        self.assertEqual(len(self.server.observed()),1)
+        self.assertEqual([r["delay_ms"] for r in self.values(events,"retry")],[10000])
+        self.assertRegex(events[-1]["error"]["message"],r"(?i)cancel")
+        self.assertEqual(events[-1]["error"]["steps"],0)
 
 
 if __name__ == "__main__":

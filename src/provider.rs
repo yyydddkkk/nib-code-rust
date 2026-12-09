@@ -44,6 +44,8 @@ pub enum Message {
     },
     Assistant {
         content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,6 +173,8 @@ pub trait Provider {
     // Session owns the stable cache identity, including inherited fork routes.
     fn set_cache_key(&mut self, _key: &str) {}
 
+    fn begin_turn(&mut self) {}
+
     fn supports_images(&self) -> bool {
         false
     }
@@ -220,6 +224,7 @@ pub struct ChatCompletions {
     deepseek: bool,
     limits: Limits,
     transport: transport::Transport,
+    websocket_degraded: std::cell::Cell<bool>,
 }
 
 /// A summary has a caller-planned output budget and no externally visible deltas.
@@ -294,6 +299,7 @@ impl ChatCompletions {
             deepseek: true,
             limits: Limits::default(),
             transport: transport::Transport::new(loopback)?,
+            websocket_degraded: std::cell::Cell::new(false),
         })
     }
 
@@ -412,6 +418,7 @@ impl ChatCompletions {
             if let Message::Assistant { continuation, .. } = message {
                 let object = wire_message.as_object_mut().unwrap();
                 object.remove("continuation");
+                object.remove("phase");
                 if object.get("content").is_some_and(Value::is_null) {
                     object.remove("content");
                 }
@@ -495,7 +502,7 @@ impl ChatCompletions {
     ) -> AttemptResult<Reply> {
         check_cancel(cancel)?;
         let clock = timing::Clock::new(self.limits, cancel, step_started)
-            .with_websocket(self.wire.provider == "codex" && self.wire.codex_websocket);
+            .with_websocket(self.websocket_requested());
         on_event(StreamEvent::AttemptStarted);
         let result = self.transport.run(async {
             clock.check()?;
@@ -514,6 +521,10 @@ impl ChatCompletions {
             failure
         });
         clock.finish(result, on_event)
+    }
+
+    fn websocket_requested(&self) -> bool {
+        self.wire.provider == "codex" && self.wire.codex_websocket && !self.websocket_degraded.get()
     }
 }
 
@@ -612,8 +623,13 @@ impl Provider for ChatCompletions {
     fn set_cache_key(&mut self, key: &str) {
         if self.wire.cache_key != key {
             self.transport.reset_session_socket();
+            self.websocket_degraded.set(false);
             self.wire.cache_key = key.to_owned();
         }
+    }
+
+    fn begin_turn(&mut self) {
+        self.transport.clear_turn_state();
     }
 
     fn supports_images(&self) -> bool {
@@ -696,14 +712,6 @@ impl ChatCompletions {
             match result {
                 Err(failure) if cancel.load(Ordering::Acquire) || !failure.is_transient() => {
                     bail!(failure.reason)
-                }
-                Err(failure) if failure.fallback && attempt < MAX_ATTEMPTS => {
-                    self.wire.codex_websocket = false;
-                    on_event(StreamEvent::Retry {
-                        attempt,
-                        delay_ms: 0,
-                        reason: failure.reason,
-                    });
                 }
                 Err(failure) if failure.immediate && !immediate_used && attempt < MAX_ATTEMPTS => {
                     immediate_used = true;

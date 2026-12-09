@@ -1,6 +1,6 @@
 # Zig to Rust migration loop
 
-The target is full behavioral parity with nib 0.34.0, followed by a separately approved cutover. The current Rust Session loop is a prototype, not an accepted parity slice. The Zig reference is the sibling `../nib-code` at `87d4578afce2723267de4599b8df178185e200c8`. Read committed reference files with `git -C ../nib-code show <commit>:<path>` so the reference does not drift while Zig development continues. Do not edit the Zig repository.
+The target is full behavioral parity with nib 0.34.0, followed by a separately approved cutover. The independent Rust implementation contains both reviewed slices and work awaiting acceptance; `migrate.py status` reports their authoritative state. The Zig reference is the sibling `../nib-code` at `87d4578afce2723267de4599b8df178185e200c8`. Read committed reference files with `git -C ../nib-code show <commit>:<path>` so the reference does not drift while Zig development continues. Do not edit the Zig repository.
 
 For linked Git worktrees, the runner first looks for the configured reference relative to that checkout, then falls back to the primary checkout's directory if the local path is absent. At each location, if `../nib-code` is absent, the runner also recognizes the renamed sibling `../nibcode`. The pinned commit and inventory checks are unchanged.
 
@@ -58,4 +58,4 @@ The final slice is more than a local green check:
 - Measure the full Rust and Zig agents on the same host, same workload and equivalent features using the reference memory, scheduler and prompt fixtures. Record cold/warm builds and target disk usage as well as release bytes, idle and working PSS/RSS, and latency. Never treat prototype measurements as parity measurements.
 - Preserve the dependency audit and release/install checks. Do not replace the installed Zig binary or publish a release without separate approval.
 
-`progress.json` records accepted slices, not an estimated completion percentage. The streaming Chat Completions gate now passes on native Linux (see [Linux validation](linux-native-validation.md)); assertion-equivalence review and maintainer acceptance remain separate.
+`progress.json` records accepted slices, not an estimated completion percentage. See [Linux validation](linux-native-validation.md) and the [streaming](provider-streaming-review.md) and [protocol](provider-protocols-review.md) reviews for the recorded evidence. Assertion-equivalence review and maintainer acceptance remain separate.

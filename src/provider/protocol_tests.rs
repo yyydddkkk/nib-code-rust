@@ -18,6 +18,7 @@ fn provider(id: &str, model: &str, protocol: Protocol) -> ChatCompletions {
 fn assistant(p: &ChatCompletions, items: Vec<Value>) -> Message {
     Message::Assistant {
         content: Some("visible".into()),
+        phase: None,
         reasoning_content: Some("reasoning".into()),
         tool_calls: vec![],
         continuation: Some(p.continuation(items)),
@@ -45,7 +46,7 @@ fn reasoning_continuation_matches_provider_and_model() {
         let body = other.body(&history).unwrap();
         assert_eq!(
             body["input"],
-            json!([{"role":"assistant","content":"visible"}])
+            json!([{"role":"assistant","content":"visible","phase":"commentary"}])
         );
     }
     let chat = provider("chat_completions", "gpt-6.2-sol", Protocol::ChatCompletions);
@@ -72,6 +73,44 @@ fn reasoning_continuation_matches_provider_and_model() {
     assert_eq!(
         other.body(&history).unwrap()["messages"][0]["content"],
         json!([{"type":"text","text":"visible"}])
+    );
+}
+
+#[test]
+fn responses_restored_reasoning_serializes_independent_messages() {
+    let p = provider("openai", "gpt-6.2-sol", Protocol::Responses);
+    let first = assistant(
+        &p,
+        vec![
+            json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"first\n"},{"type":"refusal","refusal":"second"}],"phase":"commentary"}),
+        ],
+    );
+    let mut second = assistant(
+        &p,
+        vec![json!({"type":"reasoning","encrypted_content":"secondA"})],
+    );
+    if let Message::Assistant {
+        content,
+        continuation,
+        ..
+    } = &mut second
+    {
+        *content = Some("final text".into());
+        continuation.as_mut().unwrap().includes_output = false;
+    }
+    let body = p
+        .body(&[
+            first,
+            second,
+            Message::User {
+                content: "next".into(),
+                images: vec![],
+            },
+        ])
+        .unwrap();
+    assert_eq!(
+        body["input"],
+        json!([{"role":"assistant","content":"first\nsecond","phase":"commentary"},{"type":"reasoning","encrypted_content":"secondA"},{"role":"assistant","content":"final text"},{"role":"user","content":"next"}])
     );
 }
 
@@ -115,6 +154,152 @@ fn historical_call_types_survive_tool_mode_change() {
         assert_eq!(body["input"][2]["type"], "function_call");
         assert_eq!(body["input"][3]["type"], "custom_tool_call_output");
         assert_eq!(body["input"][4]["type"], "function_call_output");
+        if mode {
+            assert_eq!(
+                body["tools"][0]["format"],
+                json!({"type":"grammar","syntax":"lark","definition":"start: SOURCE\nSOURCE: /[\\s\\S]+/"})
+            );
+        }
+    }
+}
+
+#[test]
+fn responses_preserve_raw_custom_code_and_legacy_arguments_across_modes() {
+    let mut p = provider("codex", "gpt-6.2-sol", Protocol::Responses);
+    let code = "// @run: {\"effort\":\"low\"}\nconst text = `line one\n${1}\\path`; text";
+    let old_args = r#"{"code":"42","effort":"high"}"#;
+    for mode in [false, true] {
+        p.wire.custom_run = mode;
+        for includes_output in [false, true] {
+            let message = |id: &str, kind: &str, args: String, continuation| Message::Assistant {
+                content: None,
+                phase: None,
+                reasoning_content: None,
+                tool_calls: vec![ToolCall {
+                    id: id.into(),
+                    kind: kind.into(),
+                    function: FunctionCall {
+                        name: "run".into(),
+                        arguments: args,
+                    },
+                }],
+                continuation,
+            };
+            let history=[message("old","function",old_args.into(),None),Message::Tool{tool_call_id:"old".into(),content:"42".into()},message("new","custom",json!({"code":code}).to_string(),includes_output.then(|| p.continuation(vec![json!({"type":"custom_tool_call","id":"server-id","status":"completed","call_id":"new","name":"run","input":code})]))),Message::Tool{tool_call_id:"new".into(),content:"result".into()}];
+            let body = p.body(&history).unwrap();
+            assert_eq!(
+                body["input"],
+                json!([{"type":"function_call","call_id":"old","name":"run","arguments":old_args},{"type":"function_call_output","call_id":"old","output":"42"},{"type":"custom_tool_call","call_id":"new","name":"run","input":code},{"type":"custom_tool_call_output","call_id":"new","output":"result"}])
+            );
+            let tool = &body["tools"][0];
+            if mode {
+                assert!(tool.get("parameters").is_none());
+            } else {
+                assert!(tool.get("parameters").is_some());
+                assert_eq!(tool["strict"], false);
+            }
+        }
+    }
+}
+
+#[test]
+fn provider_definitions_cover_every_builtin_once() {
+    use nib::config::catalog::DEFINITIONS;
+    assert_eq!(DEFINITIONS.len(), 6);
+    for id in [
+        "codex",
+        "chat_completions",
+        "openai",
+        "anthropic",
+        "deepseek",
+        "xai",
+    ] {
+        let matching: Vec<_> = DEFINITIONS.iter().filter(|entry| entry.id == id).collect();
+        assert_eq!(matching.len(), 1);
+        assert!(!matching[0].base_url.is_empty());
+        assert!(!matching[0].default_model.is_empty());
+    }
+}
+
+#[test]
+fn responses_fast_only_for_enabled_supported_codex_models() {
+    for (id, model, enabled, priority) in [
+        ("codex", "gpt-6.2-sol", true, true),
+        ("codex", "gpt-6.1-sol", false, false),
+        ("codex", "unknown-model", true, false),
+        ("openai", "gpt-6.1-sol", true, false),
+        ("xai", "grok-4.7", true, false),
+    ] {
+        let mut p = provider(id, model, Protocol::Responses);
+        p.wire.fast = enabled;
+        let body = p.body(&[]).unwrap();
+        assert_eq!(
+            body.get("service_tier"),
+            priority.then_some(&json!("priority"))
+        );
+    }
+}
+
+#[test]
+fn responses_system_placement_and_thinking_defaults() {
+    let messages = [
+        Message::System {
+            content: "first".into(),
+        },
+        Message::User {
+            content: "quoted \"text\"".into(),
+            images: vec![],
+        },
+        Message::System {
+            content: "last\nsystem".into(),
+        },
+    ];
+    for (id, model, developer) in [
+        ("codex", "gpt-6.2-sol", true),
+        ("codex", "gpt-6.2-astra", true),
+        ("openai", "gpt-6.2-sol", true),
+        ("openai", "openai/gpt-6.3-pro", true),
+        ("codex", "gpt-7-sol", true),
+        ("codex", "gpt-6.1-sol", false),
+        ("codex", "gpt-6-sol", false),
+        ("codex", "gpt-5.6-sol", false),
+        ("xai", "grok-4.7", false),
+        ("custom", "gpt-6.2-sol", false),
+    ] {
+        let mut p = provider(id, model, Protocol::Responses);
+        p.wire.reasoning_summary = true;
+        let body = p.body(&messages).unwrap();
+        assert_eq!(
+            body["instructions"],
+            if developer {
+                "You are a helpful assistant."
+            } else {
+                "last\nsystem"
+            }
+        );
+        assert_eq!(
+            body["input"],
+            if developer {
+                json!([{"role":"developer","content":"first"},{"role":"user","content":"quoted \"text\""},{"role":"developer","content":"last\nsystem"}])
+            } else {
+                json!([{"role":"user","content":"quoted \"text\""}])
+            }
+        );
+        assert_eq!(body["reasoning"], json!({"summary":"auto"}));
+        p.wire.reasoning_summary = false;
+        assert!(p.body(&messages).unwrap().get("reasoning").is_none());
+        p.configure_reasoning(Some(true), None, false).unwrap();
+        assert_eq!(
+            p.body(&messages).unwrap()["reasoning"],
+            json!({"effort":"medium"})
+        );
+        if developer {
+            let mut extra = messages.to_vec();
+            extra.push(Message::System {
+                content: String::new(),
+            });
+            assert_eq!(p.body(&extra).unwrap()["input"], body["input"]);
+        }
     }
 }
 
@@ -162,6 +347,60 @@ fn responses_argument_timing_tracks_sparse_output_and_raw_custom_bytes() {
 }
 
 #[test]
+fn responses_argument_timing_initial_final_and_non_run_slots() {
+    let p = provider("codex", "gpt-6.2-sol", Protocol::Responses);
+    let cancel = AtomicBool::new(false);
+    let clock = timing::Clock::new(Limits::default(), &cancel, Instant::now());
+    let mut decoder = Decoder::new(Protocol::Responses);
+    let mut push = |event: Value| {
+        decoder.push(event.to_string().as_bytes(), &p, &clock, &mut |e| {
+            assert!(!matches!(
+                e,
+                StreamEvent::Text(_) | StreamEvent::Reasoning(_)
+            ))
+        })
+    };
+    for index in 0..70 {
+        push(json!({"type":"response.output_item.done","output_index":index,"item":{"type":"reasoning"}})).unwrap();
+    }
+    push(json!({"type":"response.output_item.added","output_index":70,"item":{"type":"function_call","name":"run","call_id":"streamed","arguments":"{"}})).unwrap();
+    push(json!({"type":"response.function_call_arguments.delta","output_index":70,"delta":"}"}))
+        .unwrap();
+    for (index, id, name, args) in [
+        (70, "streamed", "run", "{}"),
+        (71, "final", "run", "{ }"),
+        (72, "other", "search", "{}"),
+    ] {
+        push(json!({"type":"response.output_item.done","output_index":index,"item":{"type":"function_call","name":name,"call_id":id,"arguments":args}})).unwrap();
+    }
+    let reply = push(json!({"type":"response.completed","response":{"status":"completed"}}))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(&reply.message,Message::Assistant{tool_calls,..} if tool_calls.len()==3));
+    clock
+        .finish(Ok(reply), &mut |e| {
+            let StreamEvent::AttemptFinished(report) = e else {
+                panic!("missing report")
+            };
+            assert_eq!(report.codes.len(), 2);
+            assert_eq!(report.codes[0].tool_call_id, "streamed");
+            assert_eq!(
+                report.codes[0]
+                    .progress
+                    .iter()
+                    .map(|p| p[1])
+                    .collect::<Vec<_>>(),
+                [1, 2]
+            );
+            assert_eq!(report.codes[1].tool_call_id, "final");
+            assert_eq!(report.codes[1].progress.len(), 1);
+            assert_eq!(report.codes[1].first_ms, report.codes[1].last_ms);
+            assert_eq!(report.codes[1].progress[0][1], 3);
+        })
+        .unwrap();
+}
+
+#[test]
 fn anthropic_effort_budgets_and_paired_results() {
     let mut p = provider(
         "anthropic",
@@ -201,6 +440,58 @@ fn anthropic_effort_budgets_and_paired_results() {
         p.body(&history).unwrap()["thinking"],
         json!({"type":"disabled"})
     );
+    p.configure_reasoning(Some(true), None, false).unwrap();
+    assert_eq!(
+        p.body(&history).unwrap()["thinking"],
+        json!({"type":"enabled","budget_tokens":16384})
+    );
+}
+
+#[test]
+fn anthropic_restored_history_and_adaptive_effort_matrix() {
+    let mut p = provider(
+        "anthropic",
+        "claude-sonnet-4-6",
+        Protocol::AnthropicMessages,
+    );
+    p.set_effort("off").unwrap();
+    let user = |text: &str| Message::User {
+        content: text.into(),
+        images: vec![],
+    };
+    let history = [
+        user("first"),
+        assistant(
+            &p,
+            vec![json!({"type":"thinking","thinking":"ab","signature":"one"})],
+        ),
+        user("next"),
+        assistant(
+            &p,
+            vec![json!({"type":"thinking","thinking":"cd","signature":"two"})],
+        ),
+        user("last"),
+    ];
+    let body = p.body(&history).unwrap();
+    assert_eq!(
+        body["messages"],
+        json!([{"role":"user","content":[{"type":"text","text":"first"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"ab","signature":"one"}]},{"role":"user","content":[{"type":"text","text":"next"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"cd","signature":"two"}]},{"role":"user","content":[{"type":"text","text":"last","cache_control":{"type":"ephemeral"}}]}])
+    );
+    assert_eq!(body["thinking"], json!({"type":"disabled"}));
+    for (model, effort, kind, level) in [
+        ("claude-sonnet-5-5", "off", "adaptive", Some("low")),
+        ("claude-haiku-5-5", "off", "disabled", None),
+        ("claude-fable-5-1", "minimal", "adaptive", Some("low")),
+        ("claude-opus-5-5-20261106", "high", "adaptive", Some("low")),
+        ("claude-opus-5-50", "minimal", "enabled", None),
+        ("claude-sonnet-4-6", "xhigh", "adaptive", Some("high")),
+    ] {
+        let mut p = provider("anthropic", model, Protocol::AnthropicMessages);
+        p.set_effort(effort).unwrap();
+        let body = p.body(&[user("task")]).unwrap();
+        assert_eq!(body["thinking"]["type"], kind);
+        assert_eq!(body["output_config"]["effort"].as_str(), level);
+    }
 }
 
 #[test]
@@ -254,6 +545,158 @@ fn codex_error_detail_is_byte_bounded_and_keeps_retry_hint() {
     assert_eq!(failure.delay_ms, Some(250));
     assert!(failure.reason.len() < 400);
     assert!(failure.reason.contains("rate_limit_exceeded"));
+    assert_eq!(failure.error_name, "RateLimited");
+    assert_eq!(protocols::retry_delay_ms(&failure.reason), Some(250));
+}
+
+#[test]
+fn codex_error_classification_and_prior_event_diagnostic() {
+    let p = provider("codex", "gpt-6.2-sol", Protocol::Responses);
+    let cancel = AtomicBool::new(false);
+    let clock = timing::Clock::new(Limits::default(), &cancel, Instant::now());
+    for (event, name, code, message) in [
+        (
+            json!({"type":"error","code":"server_error","message":"service broke"}),
+            "ProviderTransient",
+            "server_error",
+            "service broke",
+        ),
+        (
+            json!({"type":"response.failed","response":{"error":{"code":"context_length_exceeded","message":"too much context"}}}),
+            "ProviderFailed",
+            "context_length_exceeded",
+            "too much context",
+        ),
+        (
+            json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"usage_not_included"}}}),
+            "ProviderFailed",
+            "usage_not_included",
+            "usage_not_included",
+        ),
+        (
+            json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}),
+            "ProviderTransient",
+            "max_output_tokens",
+            "max_output_tokens",
+        ),
+        (
+            json!({"type":"error","code":"rate_limit_exceeded","message":"try again in 30ms"}),
+            "RateLimited",
+            "rate_limit_exceeded",
+            "try again in 30ms",
+        ),
+        (
+            json!({"type":"response.completed","response":{"status":"failed","error":{"code":"invalid_prompt","message":"bad prompt"}}}),
+            "ProviderFailed",
+            "invalid_prompt",
+            "bad prompt",
+        ),
+        (
+            json!({"type":"error","code":400,"message":"bad request"}),
+            "ProviderFailed",
+            "400",
+            "bad request",
+        ),
+        (
+            json!({"type":"error","status_code":403,"message":"denied"}),
+            "ProviderFailed",
+            "unknown",
+            "check credentials",
+        ),
+        (
+            json!({"type":"error","code":"new_server_code","message":"unknown issue"}),
+            "ProviderTransient",
+            "new_server_code",
+            "unknown issue",
+        ),
+        (
+            json!({"type":"error","code":"previous_response_not_found","message":"missing previous"}),
+            "ProviderFailed",
+            "previous_response_not_found",
+            "missing previous",
+        ),
+        (
+            json!({"type":"error","code":"websocket_connection_limit_reached","message":"limit"}),
+            "WebSocketConnectionLimit",
+            "websocket_connection_limit_reached",
+            "limit",
+        ),
+    ] {
+        let mut decoder = Decoder::new(Protocol::Responses);
+        let error = decoder
+            .push(event.to_string().as_bytes(), &p, &clock, &mut |_| {})
+            .err()
+            .unwrap();
+        assert_eq!(error.error_name, name);
+        assert_eq!(error.is_transient(), name != "ProviderFailed");
+        assert_eq!(
+            error.reason,
+            format!("Codex stream failed: {code}: {message}; the Step was not committed.")
+        );
+    }
+    let mut decoder = Decoder::new(Protocol::Responses);
+    decoder
+        .push(
+            br#"{"type":"response.created","output_index":2}"#,
+            &p,
+            &clock,
+            &mut |_| {},
+        )
+        .unwrap();
+    let error = decoder
+        .push(
+            br#"{"type":"response.custom_tool_call_input.delta","delta":42,"private":"hidden"}"#,
+            &p,
+            &clock,
+            &mut |_| {},
+        )
+        .err()
+        .unwrap();
+    assert_eq!(error.error_name, "InvalidResponse");
+    assert_eq!(
+        error.reason,
+        "Codex event decode failed: InvalidResponse; last event=response.created, output_index=2"
+    );
+    assert!(!error.reason.contains("hidden"));
+    let error=decoder.push(br#"{"type":"response.output_item.done","output_index":300,"item":{"type":"reasoning","private":"hidden"}}"#,&p,&clock,&mut |_|{}).err().unwrap();
+    assert_eq!(error.error_name, "InvalidResponse");
+    assert!(error.reason.contains("response.output_item.done"));
+    assert!(error.reason.contains("output_index=300"));
+    assert!(!error.reason.contains("hidden"));
+}
+
+#[test]
+fn anthropic_unfinished_tool_input_never_commits() {
+    let p = provider(
+        "anthropic",
+        "claude-sonnet-5-5",
+        Protocol::AnthropicMessages,
+    );
+    let cancel = AtomicBool::new(false);
+    let clock = timing::Clock::new(Limits::default(), &cancel, Instant::now());
+    for (stop, expected) in [
+        ("tool_use", "IncompleteResponse"),
+        ("max_tokens", "ProviderFailed"),
+    ] {
+        let mut decoder = Decoder::new(Protocol::AnthropicMessages);
+        for event in [
+            json!({"type":"message_start","message":{}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"run","input":{}}}),
+            json!({"type":"message_delta","delta":{"stop_reason":stop}}),
+        ] {
+            assert!(
+                decoder
+                    .push(event.to_string().as_bytes(), &p, &clock, &mut |_| {})
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let error = decoder
+            .push(br#"{"type":"message_stop"}"#, &p, &clock, &mut |_| {})
+            .err()
+            .unwrap();
+        assert_eq!(error.error_name, expected);
+    }
 }
 
 #[test]
@@ -342,7 +785,7 @@ fn responses_unreplayable_output_preserves_portable_history() {
     let mut decoder = Decoder::new(Protocol::Responses);
     let items = [
         json!({"type":"reasoning","encrypted_content":"opaque"}),
-        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}),
+        json!({"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"hello"}]}),
         json!({"type":"future_output","data":"unsupported"}),
     ];
     for (i, item) in items.iter().enumerate() {
@@ -374,7 +817,7 @@ fn responses_unreplayable_output_preserves_portable_history() {
     assert_eq!(c.items, [items[0].clone()]);
     assert_eq!(
         p.body(&[reply.message]).unwrap()["input"],
-        json!([items[0], {"role":"assistant","content":"hello"}])
+        json!([items[0], {"role":"assistant","content":"hello","phase":"final_answer"}])
     );
 }
 

@@ -817,6 +817,12 @@ impl Transport {
         self.websocket.borrow_mut().take();
     }
 
+    pub(super) fn clear_turn_state(&self) {
+        if let Some(socket) = self.websocket.borrow_mut().as_mut() {
+            socket.clear_turn_state();
+        }
+    }
+
     pub(super) async fn request_provider(
         &self,
         provider: &ChatCompletions,
@@ -824,21 +830,45 @@ impl Transport {
         clock: &Clock<'_>,
         emit: &mut dyn FnMut(StreamEvent),
     ) -> AttemptResult<Reply> {
-        if provider.wire.provider == "codex" && provider.wire.codex_websocket {
+        if provider.websocket_requested() {
             let body = serde_json::from_slice(&bytes)
                 .map_err(|_| Failure::terminal("invalid provider request"))?;
-            let socket = self.websocket.borrow_mut().take();
-            let socket = if let Some(socket) = socket {
-                socket
-            } else {
+            let mut visible = false;
+            let result: AttemptResult<Reply> = async {
+                let socket = self.websocket.borrow_mut().take();
+                // A stale idle connection is replaced before sending, within
+                // the same model attempt rather than spending a retry.
+                let socket = if let Some(mut socket) = socket
+                    && socket.reusable(clock).await?
                 {
+                    socket
+                } else {
                     let (io, state) = self.open_websocket(provider, clock).await?;
                     super::websocket::SessionSocket::new(io, state).await
+                };
+                let (socket, reply) = socket
+                    .complete(body, provider, clock, &mut |event| {
+                        visible |=
+                            matches!(event, StreamEvent::Text(_) | StreamEvent::Reasoning(_));
+                        emit(event);
+                    })
+                    .await?;
+                *self.websocket.borrow_mut() = Some(socket);
+                Ok(reply)
+            }
+            .await;
+            match result {
+                Err(mut failure) if failure.fallback => {
+                    clock.check()?;
+                    provider.websocket_degraded.set(true);
+                    if visible {
+                        failure.fallback = false;
+                        return Err(failure.named("WebSocketFallback"));
+                    }
+                    clock.fallback_to_sse();
                 }
-            };
-            let (socket, reply) = socket.complete(body, provider, clock, emit).await?;
-            *self.websocket.borrow_mut() = Some(socket);
-            return Ok(reply);
+                _ => return result,
+            }
         }
         self.request_wire(
             &provider.endpoint,

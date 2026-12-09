@@ -369,6 +369,7 @@ impl<P: Provider> Session<P> {
             }
         }
         on_event(SessionEvent::Usage(&stats.usage));
+        self.provider.begin_turn();
         let start = Instant::now();
         let mut committed = self.messages.len();
         self.messages.push(Message::User {
@@ -543,6 +544,7 @@ impl<P: Provider> Session<P> {
                 format!("{text}\n\n[interrupted by user]")
             }),
             tool_calls: vec![],
+            phase: None,
             reasoning_content: None,
             continuation: None,
         });
@@ -813,6 +815,7 @@ mod tests {
             message: Message::Assistant {
                 content: Some(text.into()),
                 tool_calls: vec![],
+                phase: None,
                 reasoning_content: None,
                 continuation: None,
             },
@@ -833,6 +836,7 @@ mod tests {
                         arguments: r#"{"code":"6 * 7"}"#.into(),
                     },
                 }],
+                phase: None,
                 reasoning_content: None,
                 continuation: None,
             },

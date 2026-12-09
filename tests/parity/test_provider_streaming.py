@@ -51,7 +51,8 @@ def usage(prompt=100, completion=7, hit=8, write=0):
 class Mock(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self):
+    def __init__(self, provider="chat_completions"):
+        self.provider = provider
         self.lock = threading.Lock()
         self.stopping = threading.Event()
         self.requests = []
@@ -153,8 +154,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def timed_stream(prompt):
-    """Chat-only subset of pinned tests/mock_stream_idle.py."""
+    """Shared Chat and Codex wire probes from pinned mock_stream_idle.py."""
     def serve(h, _body, attempt):
+        codex = h.server.provider == "codex"
+
+        def text(value):
+            return frame(type="response.output_text.delta", delta=value) if codex else delta(content=value)
+
+        def reasoning(value):
+            return frame(type="response.reasoning_summary_text.delta", delta=value) if codex else delta(reasoning_content=value)
+
+        def complete():
+            if not codex:
+                return h.finish_stream()
+            h.chunk(frame(type="response.output_item.done", output_index=0, item={
+                "type":"message", "role":"assistant",
+                "content":[{"type":"output_text", "text":"complete"}]}))
+            h.chunk(frame(type="response.completed", response={"status":"completed",
+                "usage":{"input_tokens":100,"output_tokens":7}}))
+            h.wfile.write(b"0\r\n\r\n")
+            h.wfile.flush()
+
         if prompt == "request-before-headers" and attempt == 1:
             h.pause(10)
             return
@@ -164,19 +184,19 @@ def timed_stream(prompt):
                 if prompt == "content-heartbeats":
                     data = b": heartbeat\n\n"
                 elif prompt == "content-metadata":
-                    data = frame(choices=[])
+                    data = frame(type="response.metadata") if codex else frame(choices=[])
                 else:
                     # Argument bytes count as content but are not emitted text/reasoning.
-                    data = delta(tool_calls=[{"index": 0, "function": {"arguments": "thinking"}}])
+                    data = reasoning("thinking") if codex else delta(tool_calls=[{"index": 0, "function": {"arguments": "thinking"}}])
                 h.chunk(data)
                 h.pause(.2)
             return
         if prompt == "content-progress":
             for _ in range(7):
-                h.chunk(delta(reasoning_content="thinking"))
+                h.chunk(reasoning("thinking"))
                 h.pause(.2)
-        if prompt == "visible-partial":
-            h.chunk(delta(content="discarded visible partial"))
+        if prompt == "visible-partial" and (not codex or attempt == 1):
+            h.chunk(text("discarded visible partial"))
             h.pause(10)
             return
         if (prompt == "retry" and attempt == 1) or prompt == "exhausted":
@@ -187,33 +207,35 @@ def timed_stream(prompt):
             return
         if prompt == "delayed-first-body":
             h.pause(.65)
-            h.chunk(delta(content="complete"))
+            h.chunk(text("complete"))
             h.pause(.15)
-            h.finish_stream()
+            complete()
             return
         if prompt == "heartbeats":
             for _ in range(4):
                 h.chunk(b": heartbeat\n\n")
                 h.pause(.35)
         elif prompt == "partial-bytes":
-            data = delta(content="complete")
+            data = text("complete")
             for part in (data[:1], data[1:3], data[3:5], data[5:7]):
                 h.chunk(part)
                 h.pause(.35)
             h.chunk(data[7:])
-            h.finish_stream()
+            complete()
             return
         else:
             h.chunk(b": ready\n\n")
             h.pause(.2)
-        h.chunk(delta(content="complete"))
+        h.chunk(text("complete"))
         if prompt == "short-pauses":
             h.pause(.25)
-        h.finish_stream()
+        complete()
     return serve
 
 
-class ProviderStreamingTests(unittest.TestCase):
+class StreamIdleTests:
+    provider = "chat_completions"
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="nib-provider-stream-")
         self.addCleanup(temporary.cleanup)
@@ -247,7 +269,7 @@ class ProviderStreamingTests(unittest.TestCase):
 
     def new_mock(self, serve=None):
         self.close_mock()
-        self.server = Mock()
+        self.server = Mock(self.provider)
         self.server.serve = serve
         self.env["NIB_BASE_URL"] = f"http://127.0.0.1:{self.server.server_port}/v1"
 
@@ -326,7 +348,7 @@ class ProviderStreamingTests(unittest.TestCase):
         self.assertGreaterEqual(gap, 1.75, attempts)
         self.assertLess(gap, 4, attempts)
         self.assertEqual(attempts[0]["body"], attempts[1]["body"])
-        self.assert_usage(events[-1]["end"]["usage"], usage())
+        self.assert_usage(events[-1]["end"]["usage"], usage(hit=0 if self.provider == "codex" else 8))
 
     def test_exhausted_retries_fail_clearly(self):
         self.server.serve = timed_stream("exhausted")
@@ -361,7 +383,10 @@ class ProviderStreamingTests(unittest.TestCase):
                 self.assertLess(gap, 3, attempts)
                 self.assertEqual(attempts[0]["body"], attempts[1]["body"])
                 self.assertEqual(self.text(events), "complete")
-                self.assertEqual(self.text(events, "reasoning"), "")
+                if self.provider == "codex" and prompt == "request-progress":
+                    self.assertRegex(self.text(events, "reasoning"), r"^(thinking)+$")
+                else:
+                    self.assertEqual(self.text(events, "reasoning"), "")
 
     def test_reasoning_progress_extends_content_deadline(self):
         self.server.serve = timed_stream("content-progress")
@@ -398,6 +423,8 @@ class ProviderStreamingTests(unittest.TestCase):
         # distinction needs timing telemetry (the pinned test used Session records).
         self.assert_kept_alive("delayed-first-body", .6)
 
+
+class ProviderStreamingTests(StreamIdleTests, unittest.TestCase):
     def test_visible_partial_preserves_replay_boundary(self):
         self.server.serve = timed_stream("visible-partial")
         events = self.ask("visible-partial", ok=False)

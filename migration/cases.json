@@ -18,7 +18,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "provider-protocols",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "CodexStreamingTests"
+        },
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_main_retries_idle_attempt"
+        }
+      ],
+      "note": "CodexStreamingTests runs the shared wire fixture with Codex events; persisted assertions remain due session-log."
     },
     {
       "id": "stream-idle.test_main_retries_idle_attempt.records",
@@ -44,7 +54,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "provider-protocols",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "CodexStreamingTests"
+        },
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_exhausted_retries_fail_clearly"
+        }
+      ],
+      "note": "CodexStreamingTests runs the shared wire fixture with Codex events; persisted assertions remain due session-log."
     },
     {
       "id": "stream-idle.test_exhausted_retries_fail_clearly.records",
@@ -70,7 +90,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "provider-protocols",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "CodexStreamingTests"
+        },
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_content_and_request_deadlines"
+        }
+      ],
+      "note": "CodexStreamingTests runs the shared wire fixture with Codex events; persisted assertions remain due session-log."
     },
     {
       "id": "stream-idle.test_content_and_request_deadlines.records",
@@ -96,7 +126,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "provider-protocols",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "CodexStreamingTests"
+        },
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_reasoning_progress_extends_content_deadline"
+        }
+      ],
+      "note": "CodexStreamingTests runs the shared wire fixture with Codex events; persisted assertions remain due session-log."
     },
     {
       "id": "stream-idle.test_reasoning_progress_extends_content_deadline.records",
@@ -122,7 +162,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "provider-protocols",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "CodexStreamingTests"
+        },
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_pauses_shorter_than_timeout"
+        }
+      ],
+      "note": "CodexStreamingTests runs the shared wire fixture with Codex events; persisted assertions remain due session-log."
     },
     {
       "id": "stream-idle.test_pauses_shorter_than_timeout.records",
@@ -148,7 +198,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "provider-protocols",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "CodexStreamingTests"
+        },
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_heartbeats_keep_stream_alive"
+        }
+      ],
+      "note": "CodexStreamingTests runs the shared wire fixture with Codex events; persisted assertions remain due session-log."
     },
     {
       "id": "stream-idle.test_heartbeats_keep_stream_alive.records",
@@ -174,7 +234,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "provider-protocols",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "CodexStreamingTests"
+        },
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_partial_bytes_without_newline_keep_stream_alive"
+        }
+      ],
+      "note": "CodexStreamingTests runs the shared wire fixture with Codex events; persisted assertions remain due session-log."
     },
     {
       "id": "stream-idle.test_partial_bytes_without_newline_keep_stream_alive.records",
@@ -200,7 +270,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "provider-protocols",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "CodexStreamingTests"
+        },
+        {
+          "path": "tests/parity/test_provider_streaming.py",
+          "symbol": "test_first_body_wait_is_not_a_gap"
+        }
+      ],
+      "note": "CodexStreamingTests runs the shared wire fixture with Codex events; persisted assertions remain due session-log."
     },
     {
       "id": "stream-idle.test_first_body_wait_is_not_a_gap.records",
@@ -226,7 +306,17 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "provider-protocols",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "CodexStreamingTests"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_visible_partial_preserves_replay_boundary"
+        }
+      ],
+      "note": "CodexStreamingTests runs the shared wire fixture with Codex events; persisted assertions remain due session-log."
     },
     {
       "id": "stream-idle.test_visible_partial_preserves_replay_boundary.records",
@@ -280,7 +370,13 @@
       "reference": "tests/test_effort.py",
       "owner": "provider-streaming",
       "due": "provider-protocols",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_effort_wire"
+        }
+      ],
+      "note": "All nine explicit efforts, implicit default and off for both disable-capable and non-disable-capable models. Normalized Step event effort remains due with effort.step-constant / session-log; Rust currently reports requested off."
     },
     {
       "id": "effort.precedence",
@@ -583,7 +679,16 @@
       "reference": "src/provider/retry.zig",
       "owner": "provider-streaming",
       "due": "provider-protocols",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_replay_discards_failed_text"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_visible_partial_preserves_replay_boundary"
+        }
+      ]
     },
     {
       "id": "retry.limit-detail",
@@ -618,7 +723,25 @@
       "reference": "src/provider/retry.zig",
       "owner": "provider-streaming",
       "due": "provider-protocols",
-      "tests": []
+      "tests": [
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "codex_retry_hints_and_fatal_stream_errors"
+        },
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "codex_error_detail_is_byte_bounded_and_keeps_retry_hint"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_rate_limit_hint_controls_retry_and_exhaustion"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_rate_limit_backoff_cancellation"
+        }
+      ],
+      "note": "Actual 30/20ms retry delays and long backoff cancellation, bounded detail and hint parsing."
     },
     {
       "id": "retry.cancel-backoff",
@@ -743,7 +866,12 @@
       "reference": "src/provider.zig",
       "owner": "provider-streaming",
       "due": "provider-protocols",
-      "tests": []
+      "tests": [
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "provider_definitions_cover_every_builtin_once"
+        }
+      ]
     },
     {
       "id": "provider.model-catalogs",
@@ -909,6 +1037,611 @@
         }
       ],
       "note": "HTTP/HTTPS forwarding and CONNECT with verified independent TLS hops, pooling and NO_PROXY. Retain the Rust system matcher, loopback direct policy, and fail-closed unsupported schemes rather than copying Zig standard-library quirks, as delegated by maintainer."
+    },
+    {
+      "id": "responses.system-placement",
+      "reference": "src/provider/responses.zig",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "responses_system_placement_and_thinking_defaults"
+        }
+      ],
+      "note": "Exact structural messages and instructions across the pinned model matrix; JSON member order is not a wire distinction for HTTP."
+    },
+    {
+      "id": "responses.thinking-and-summary",
+      "reference": "src/provider/responses.zig",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "responses_system_placement_and_thinking_defaults"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_effort_wire"
+        }
+      ]
+    },
+    {
+      "id": "responses.restored-reasoning",
+      "reference": "src/provider/responses.zig",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "responses_restored_reasoning_serializes_independent_messages"
+        },
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "reasoning_continuation_matches_provider_and_model"
+        },
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "responses_unreplayable_output_preserves_portable_history"
+        }
+      ],
+      "note": "Mixed refusal/output_text, exact independent payloads, matching opaque origin and portable phase when continuation unavailable."
+    },
+    {
+      "id": "responses.session-cache-key",
+      "reference": "src/provider/responses.zig",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_responses_round_trip"
+        }
+      ],
+      "note": "Actual prompt_cache_key and stable wire headers equal Session id. Inherited cache route due session-context."
+    },
+    {
+      "id": "responses.tool-history-and-grammar",
+      "reference": "src/provider/responses.zig",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "historical_call_types_survive_tool_mode_change"
+        },
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "responses_preserve_raw_custom_code_and_legacy_arguments_across_modes"
+        }
+      ],
+      "note": "Exact grammar and legacy arguments, raw custom source escapes and normalization of server id/status across modes."
+    },
+    {
+      "id": "responses.fast-supported-models",
+      "reference": "src/provider/responses.zig",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "responses_fast_only_for_enabled_supported_codex_models"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_fast_requests_sse_websocket_and_fallback"
+        }
+      ],
+      "note": "Supported model matrix, exact priority tier and routing hints on all transports."
+    },
+    {
+      "id": "responses.error-classes-and-diagnostics",
+      "reference": "src/provider/responses.zig",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "codex_error_classification_and_prior_event_diagnostic"
+        },
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "codex_retry_hints_and_fatal_stream_errors"
+        },
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "codex_error_detail_is_byte_bounded_and_keeps_retry_hint"
+        },
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "malformed_protocol_fields_do_not_complete_or_echo_payload"
+        }
+      ],
+      "note": "Named terminal/transient classes, qualified bounded diagnostics, prior malformed event and semantic invalid index, auth body redaction retained."
+    },
+    {
+      "id": "responses.activity-and-argument-timing",
+      "reference": "src/provider/responses.zig",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "CodexStreamingTests"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_independent_deadlines_and_reasoning_progress"
+        },
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "responses_argument_timing_initial_final_and_non_run_slots"
+        },
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "responses_argument_timing_tracks_sparse_output_and_raw_custom_bytes"
+        }
+      ],
+      "note": "Activity tested by byte/content deadlines. Sparse 70+ timing, initial/final-only and run-only filtering. Persisted metrics due session-log."
+    },
+    {
+      "id": "responses.tool-free-json",
+      "reference": "src/provider/responses.zig",
+      "owner": "provider-protocols",
+      "due": "background",
+      "tests": [],
+      "note": "Tool-free named JSON Schema belongs public LLM integration."
+    },
+    {
+      "id": "responses.images",
+      "reference": "src/provider/responses.zig",
+      "owner": "provider-protocols",
+      "due": "replay-images",
+      "tests": []
+    },
+    {
+      "id": "responses.catalog",
+      "reference": "src/provider/responses.zig",
+      "owner": "provider-protocols",
+      "due": "config-auth",
+      "tests": []
+    },
+    {
+      "id": "anthropic.request-caching-effort",
+      "reference": "src/provider/anthropic.zig",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "anthropic_effort_budgets_and_paired_results"
+        },
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "anthropic_restored_history_and_adaptive_effort_matrix"
+        },
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "reasoning_continuation_matches_provider_and_model"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_anthropic_signed_continuation_and_usage"
+        }
+      ],
+      "note": "Adaptive/managed capability and history ownership, cache breakpoint and paired tool results."
+    },
+    {
+      "id": "anthropic.stream-signature-usage",
+      "reference": "src/provider/anthropic.zig",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "anthropic_usage_signature_and_explicit_stop"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_anthropic_signed_continuation_and_usage"
+        }
+      ]
+    },
+    {
+      "id": "anthropic.incomplete-tool-input",
+      "reference": "src/provider/anthropic.zig",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "anthropic_unfinished_tool_input_never_commits"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_partial_visible_not_replayed"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_malformed_completion_never_commits"
+        }
+      ],
+      "note": "Truncated stream and unfinished input cannot execute; max_tokens terminal status wins."
+    },
+    {
+      "id": "anthropic.images",
+      "reference": "src/provider/anthropic.zig",
+      "owner": "provider-protocols",
+      "due": "replay-images",
+      "tests": []
+    },
+    {
+      "id": "providers.builtin-wire",
+      "reference": "tests/test_providers.py",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_responses_round_trip"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_anthropic_signed_continuation_and_usage"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_errors_and_retry"
+        }
+      ],
+      "note": "Default selection and configured auth remain config-auth. Chat gate already accepted."
+    },
+    {
+      "id": "providers.custom-wire-and-output-cap",
+      "reference": "tests/test_providers.py",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_custom_protocols_keyless_and_max_output"
+        }
+      ],
+      "note": "Three protocols, key/no key, two-step cache usage, max-output omission vs field, custom 401 guidance."
+    },
+    {
+      "id": "providers.custom-identity-and-selection",
+      "reference": "tests/test_providers.py",
+      "owner": "provider-protocols",
+      "due": "config-auth",
+      "tests": []
+    },
+    {
+      "id": "providers.custom-durable-resume",
+      "reference": "tests/test_providers.py",
+      "owner": "provider-protocols",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "providers.custom-child-inheritance",
+      "reference": "tests/test_providers.py",
+      "owner": "provider-protocols",
+      "due": "background",
+      "tests": []
+    },
+    {
+      "id": "providers.help-active-provider",
+      "reference": "tests/test_providers.py",
+      "owner": "provider-protocols",
+      "due": "cli-release",
+      "tests": []
+    },
+    {
+      "id": "codex.sse-retry-errors",
+      "reference": "tests/test_codex.py",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_replay_discards_failed_text"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_rate_limit_hint_controls_retry_and_exhaustion"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_rate_limit_backoff_cancellation"
+        },
+        {
+          "path": "src/provider/protocol_tests.rs",
+          "symbol": "codex_error_classification_and_prior_event_diagnostic"
+        }
+      ],
+      "note": "Transient, truncation, terminal and hinted backoff including cancellation."
+    },
+    {
+      "id": "codex.sse-request-headers-and-summary",
+      "reference": "tests/test_codex.py",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_responses_round_trip"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_readable_summaries_are_opt_in"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_large_streamed_opaque_reasoning_is_replayed_without_display"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_effort_wire"
+        }
+      ],
+      "note": "Exact provider headers/cache identity, opt-in summary deltas/default omission, streamed >100KB opaque reasoning replay."
+    },
+    {
+      "id": "codex.credentials",
+      "reference": "tests/test_codex.py",
+      "owner": "provider-protocols",
+      "due": "config-auth",
+      "tests": []
+    },
+    {
+      "id": "codex.run-and-record-observations",
+      "reference": "tests/test_codex.py",
+      "owner": "provider-protocols",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "codex.child-and-llm",
+      "reference": "tests/test_codex.py",
+      "owner": "provider-protocols",
+      "due": "background",
+      "tests": []
+    },
+    {
+      "id": "codex.prompt-and-summary",
+      "reference": "tests/test_codex.py",
+      "owner": "provider-protocols",
+      "due": "session-context",
+      "tests": []
+    },
+    {
+      "id": "codex-ws.normal-incremental-frames",
+      "reference": "tests/test_codex_websocket.py",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_incremental_and_turn_state"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_clears_turn_metadata_without_closing_session_socket"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_event_state_and_unsupported_continuation"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "verified_websocket_upgrade_over_https_proxy"
+        }
+      ],
+      "note": "Socket reuse across Turn with fresh metadata, server metadata nested arrays, prefix and continuation. Verified TLS upgrade via a separately verified HTTPS proxy with synthetic credentials."
+    },
+    {
+      "id": "codex-ws.idle-and-stale-reconnect",
+      "reference": "tests/test_codex_websocket.py",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_clears_turn_metadata_without_closing_session_socket"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_previous_missing_and_stale"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_idle_partial_control_frame_reconnects_before_request"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_stale_after_send_and_visible_output_retry"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_idle_ping_keeps_original_connection"
+        },
+        {
+          "path": "src/provider/websocket.rs",
+          "symbol": "frame_progress_detects_buffered_partial_frames_and_fragmented_messages"
+        }
+      ],
+      "note": "Native >50s idle reuse, closed and partial control, stale before/after-send, stale twice, mid-output, pings."
+    },
+    {
+      "id": "codex-ws.fallback-and-previous-missing",
+      "reference": "tests/test_codex_websocket.py",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_fallback"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_no_output_fallback_is_sticky_within_turn"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_previous_missing_and_stale"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_previous_missing_only_replays_safe_incremental_request"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_fast_requests_sse_websocket_and_fallback"
+        }
+      ],
+      "note": "No-output immediate same-attempt fallback, visible output real retry, sticky SSE and safe incremental full resend only."
+    },
+    {
+      "id": "codex-ws.deadlines-and-cancellation",
+      "reference": "tests/test_codex_websocket.py",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_independent_deadlines_and_reasoning_progress"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_cancellation_closes_socket"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_idle_retry_cancels_before_second_handshake"
+        }
+      ],
+      "note": "Byte, metadata, control heartbeat, content and request timeout plus active and backoff cancellation."
+    },
+    {
+      "id": "codex-ws.fast",
+      "reference": "tests/test_codex_websocket.py",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_codex_fast_requests_sse_websocket_and_fallback"
+        }
+      ],
+      "note": "Exact Fast payload and routing header on normal WS/SSE and fallback."
+    },
+    {
+      "id": "codex-ws.transport-records",
+      "reference": "tests/test_codex_websocket.py",
+      "owner": "provider-protocols",
+      "due": "session-log",
+      "tests": []
+    },
+    {
+      "id": "codex-ws.tui",
+      "reference": "tests/test_codex_websocket.py",
+      "owner": "provider-protocols",
+      "due": "tui",
+      "tests": []
+    },
+    {
+      "id": "codex-ws.images",
+      "reference": "tests/test_codex_websocket.py",
+      "owner": "provider-protocols",
+      "due": "replay-images",
+      "tests": []
+    },
+    {
+      "id": "codex-ws.fork-background",
+      "reference": "tests/test_codex_websocket.py",
+      "owner": "provider-protocols",
+      "due": "background",
+      "tests": []
+    },
+    {
+      "id": "codex-ws.prefix-payload",
+      "reference": "src/provider/codex_ws.zig",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "src/provider/websocket.rs",
+          "symbol": "previous_response_requires_equivalent_properties_and_ordered_prefix"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_incremental_and_turn_state"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_event_state_and_unsupported_continuation"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_previous_missing_and_stale"
+        }
+      ],
+      "note": "Structural property matching and ordered prefix, actual incremental tail and full input on unsupported output/reconnect."
+    },
+    {
+      "id": "websocket.frame-contract",
+      "reference": "src/provider/websocket.zig",
+      "owner": "provider-protocols",
+      "due": "provider-protocols",
+      "tests": [
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_incremental_and_turn_state"
+        },
+        {
+          "path": "tests/parity/test_provider_protocols.py",
+          "symbol": "test_websocket_frame_contract_invalid_frames_fallback"
+        },
+        {
+          "path": "src/provider/websocket.rs",
+          "symbol": "frame_progress_detects_buffered_partial_frames_and_fragmented_messages"
+        }
+      ],
+      "note": "Masked client frames, fragmented text/ping/pong, malformed server frame handling using Tungstenite."
+    },
+    {
+      "id": "codex-usage.parser-and-consumer",
+      "reference": "src/provider/codex_usage.zig",
+      "owner": "provider-protocols",
+      "due": "tui",
+      "tests": [],
+      "note": "Only consumer is TUI /usage; parse both windows and bounds, absent windows."
+    },
+    {
+      "id": "codex.rerun-and-legacy-run",
+      "reference": "tests/test_codex.py",
+      "owner": "provider-protocols",
+      "due": "sandbox-run",
+      "tests": [],
+      "note": "Advertised rerun capability, legacy Run outcomes, typed Run lifecycle."
+    },
+    {
+      "id": "codex.host-isolation",
+      "reference": "tests/test_codex.py",
+      "owner": "provider-protocols",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Harmless local isolation/cleanup assertions."
+    },
+    {
+      "id": "codex-ws.native-memory",
+      "reference": "scripts/codex_ws_memory.py",
+      "owner": "provider-protocols",
+      "due": "final-parity",
+      "tests": [],
+      "note": "Equivalent-feature native memory and latency evidence."
     }
   ]
 }

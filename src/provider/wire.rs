@@ -87,7 +87,9 @@ fn responses(
         match message {
             Message::System { content } => {
                 if developer {
-                    input.push(json!({"role":"developer","content":content}));
+                    if !content.is_empty() {
+                        input.push(json!({"role":"developer","content":content}));
+                    }
                 } else {
                     instructions = content;
                 }
@@ -112,6 +114,7 @@ fn responses(
                 content,
                 tool_calls,
                 continuation,
+                phase,
                 ..
             } => {
                 if let Some(c) = continuation
@@ -131,7 +134,20 @@ fn responses(
                     }
                 }
                 if let Some(text) = content.as_ref().filter(|t| !t.is_empty()) {
-                    input.push(json!({"role":"assistant","content":text}));
+                    let mut item = json!({"role":"assistant","content":text});
+                    let phase = phase.as_deref().or_else(|| {
+                        continuation.as_ref().and_then(|c| {
+                            c.items
+                                .iter()
+                                .rev()
+                                .filter(|item| item["type"] == "message")
+                                .find_map(|item| item["phase"].as_str())
+                        })
+                    });
+                    if let Some(phase) = phase {
+                        item["phase"] = json!(phase);
+                    }
+                    input.push(item);
                 }
                 for call in tool_calls {
                     if call.kind == "custom" {
@@ -155,7 +171,7 @@ fn responses(
         }
     }
     let tool = if p.wire.custom_run {
-        json!({"type":"custom","name":tool["name"],"description":tool["description"],"format":{"type":"grammar","syntax":"lark","definition":r"SOURCE: /[\s\S]+/"}})
+        json!({"type":"custom","name":tool["name"],"description":tool["description"],"format":{"type":"grammar","syntax":"lark","definition":"start: SOURCE\nSOURCE: /[\\s\\S]+/"}})
     } else {
         json!({"type":"function","name":tool["name"],"description":tool["description"],"parameters":tool["parameters"],"strict":false})
     };
@@ -167,8 +183,10 @@ fn responses(
     if !p.wire.cache_key.is_empty() {
         body["prompt_cache_key"] = json!(p.wire.cache_key);
     }
-    let requested_effort = if summary_tokens.is_some() {
+    let requested_effort = if summary_tokens.is_some() || p.thinking == Some(false) {
         "off"
+    } else if p.effort == "default" && p.thinking == Some(true) {
+        "medium"
     } else {
         p.effort.as_str()
     };
@@ -240,8 +258,10 @@ fn anthropic(
         "claude-mythos-5",
         "claude-mythos-5-1",
     ]);
-    let requested_effort = if summary_tokens.is_some() {
+    let requested_effort = if summary_tokens.is_some() || p.thinking == Some(false) {
         "off"
+    } else if p.effort == "default" && p.thinking == Some(true) {
+        "high"
     } else {
         p.effort.as_str()
     };

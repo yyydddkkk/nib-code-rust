@@ -243,6 +243,7 @@ impl Accumulator {
         Ok(Reply {
             message: Message::Assistant {
                 content: Some(self.text),
+                phase: None,
                 tool_calls: calls,
                 reasoning_content: (!self.reasoning.is_empty()).then_some(self.reasoning),
                 continuation: None,
@@ -310,7 +311,9 @@ pub(super) async fn stream(
     let mut total = 0;
     loop {
         let Some(chunk) = read(response, clock).await? else {
-            return Err(Failure::retry(if other.is_some() {
+            return Err(Failure::retry(if provider.is_some_and(|p| p.wire.provider == "codex") {
+                "Codex stream failed: IncompleteResponse: the stream ended before a complete response; the Step was not committed."
+            } else if other.is_some() {
                 "IncompleteResponse: missing provider completion event"
             } else {
                 "incomplete provider response: missing [DONE]"

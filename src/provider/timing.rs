@@ -118,7 +118,7 @@ pub(super) struct Clock<'a> {
     state: HeaderClock,
     cancel: &'a AtomicBool,
     step_started: Instant,
-    transport: &'static str,
+    transport: std::cell::Cell<&'static str>,
 }
 
 // Owned by the active header observer, never by an individual attempt's
@@ -302,7 +302,7 @@ impl Clock<'_> {
             max_content_gap_ms: metrics.max_content_gap_ms,
             error: result.as_ref().err().map(|e| e.reason.clone()),
             error_name,
-            transport: self.transport,
+            transport: self.transport.get(),
             codes,
         };
         metrics.reset();
@@ -316,15 +316,21 @@ impl<'a> Clock<'a> {
             state: HeaderClock(Arc::new(Mutex::new(State::new(limits, Instant::now())))),
             cancel,
             step_started,
-            transport: "sse",
+            transport: std::cell::Cell::new("sse"),
         }
     }
 
-    pub(super) fn with_websocket(mut self, enabled: bool) -> Self {
+    pub(super) fn with_websocket(self, enabled: bool) -> Self {
         if enabled {
-            self.transport = "websocket";
+            self.transport.set("websocket");
         }
         self
+    }
+
+    pub(super) fn fallback_to_sse(&self) {
+        self.clear_arguments();
+        self.transport.set("sse");
+        self.state.0.lock().unwrap().monitoring = false;
     }
 
     pub(super) fn finish(

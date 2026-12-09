@@ -8,6 +8,10 @@
     "provider-streaming": {
       "review": "Maintainer explicitly approved this slice after source and assertion review. All 41 due groups mapped; native Linux gate passed including observed pending TCP release, HTTP/HTTPS proxy forwarding and independently verified TLS hops, terminal retry taxonomy and 413 no-retry regression (16/40 failures under single-core contention before fix, 0/40 after). Chat reasoning matches by service as approved. Retain Rust system proxy/NO_PROXY and secure CONNECT policy and concurrent transport boundary as reviewed language/library differences; deferred protocol, record and native platform evidence remains assigned to later slices. See migration/provider-streaming-review.md.",
       "accepted_at": "2026-12-09T05:49:35.136654+00:00"
+    },
+    "provider-protocols": {
+      "review": "Maintainer explicitly approved provider-protocols after the passing gate. All 35 due protocol case groups plus 41 streaming groups have real offline tests; source/assertion review recorded in migration/provider-protocols-review.md. Verified Codex SSE deadlines/effort/error and rate replay, Responses phase/opaque grammar/history, Anthropic signed continuation and terminal input, three custom protocol/keyless/cap cases, native >50s WS reuse and turn metadata, partial/stale/prefix/invalid-frame/retry and sticky same-attempt fallback, Fast routing and verified HTTPS-proxy WebSocket upgrade. Full 26-script native Linux Release regression passed; retained explicit safe redaction and legacy adapter choices; auth, records, Run/background/images/TUI and multi-platform parity remain assigned to later gates.",
+      "accepted_at": "2026-12-09T06:19:38.357297+00:00"
     }
   }
 }

@@ -20,7 +20,10 @@ use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
         self, Message as Frame,
-        protocol::{Role, WebSocketConfig},
+        protocol::{
+            Role, WebSocketConfig,
+            frame::{FrameHeader, coding::OpCode},
+        },
     },
 };
 
@@ -30,6 +33,73 @@ const MAX_STREAM: usize = 16 * 1024 * 1024;
 struct Observed {
     io: TokioIo<Upgraded>,
     clock: Option<HeaderClock>,
+    progress: FrameProgress,
+}
+
+// Tungstenite can read ahead into an unfinished idle frame and return Pending
+// without another socket read. Track only frame boundaries, using its parser.
+#[derive(Default)]
+struct FrameProgress {
+    header: [u8; 14],
+    used: usize,
+    remaining: u64,
+    fragmented: bool,
+    invalid: bool,
+}
+
+impl FrameProgress {
+    fn observe(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() && !self.invalid {
+            if self.remaining != 0 {
+                let take = self.remaining.min(bytes.len() as u64) as usize;
+                self.remaining -= take as u64;
+                bytes = &bytes[take..];
+                continue;
+            }
+            if self.used == self.header.len() {
+                self.invalid = true;
+                break;
+            }
+            self.header[self.used] = bytes[0];
+            self.used += 1;
+            bytes = &bytes[1..];
+            match FrameHeader::parse(&mut io::Cursor::new(&self.header[..self.used])) {
+                Ok(Some((header, len))) => {
+                    self.used = 0;
+                    self.remaining = len;
+                    if matches!(header.opcode, OpCode::Data(_)) {
+                        self.fragmented = !header.is_final;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => self.invalid = true,
+            }
+        }
+    }
+
+    fn at_boundary(&self) -> bool {
+        !self.invalid && self.used == 0 && self.remaining == 0 && !self.fragmented
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn frame_progress_detects_buffered_partial_frames_and_fragmented_messages() {
+    let mut progress = FrameProgress::default();
+    progress.observe(b"\x81\x02ok\x89");
+    assert!(!progress.at_boundary());
+    progress.observe(b"\x01");
+    assert!(!progress.at_boundary());
+    progress.observe(b"p");
+    assert!(progress.at_boundary());
+    progress.observe(b"\x01\x01a\x89\x00");
+    assert!(!progress.at_boundary());
+    progress.observe(b"\x80\x01b");
+    assert!(progress.at_boundary());
+    progress.observe(b"\x81\x7e\x00\x80");
+    assert!(!progress.at_boundary());
+    progress.observe(&[b'x'; 128]);
+    assert!(progress.at_boundary());
 }
 
 impl AsyncRead for Observed {
@@ -40,11 +110,11 @@ impl AsyncRead for Observed {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.io).poll_read(cx, buf);
-        if matches!(result, Poll::Ready(Ok(())))
-            && buf.filled().len() > before
-            && let Some(clock) = &self.clock
-        {
-            clock.received();
+        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.progress.observe(&buf.filled()[before..]);
+            if let Some(clock) = &self.clock {
+                clock.received();
+            }
         }
         result
     }
@@ -71,6 +141,40 @@ struct Previous {
     prefix: Vec<Value>,
 }
 
+impl Previous {
+    fn matches(&self, properties: &Value, input: &[Value]) -> bool {
+        self.properties == *properties && input.starts_with(&self.prefix)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn previous_response_requires_equivalent_properties_and_ordered_prefix() {
+    let prev = Previous {
+        id: "r".into(),
+        properties: json!({"model":"m","reasoning":{"effort":"high","summary":"auto"}}),
+        prefix: vec![
+            json!({"role":"user","content":"hello"}),
+            json!({"type":"reasoning","encrypted_content":"opaque"}),
+            json!({"role":"assistant","content":"done"}),
+        ],
+    };
+    let reordered: Value =
+        serde_json::from_str(r#"{"reasoning":{"summary":"auto","effort":"high"},"model":"m"}"#)
+            .unwrap();
+    let mut input = prev.prefix.clone();
+    input.push(json!({"role":"user","content":"next"}));
+    assert!(prev.matches(&reordered, &input));
+    assert_eq!(
+        &input[prev.prefix.len()..],
+        &[json!({"role":"user","content":"next"})]
+    );
+    input.swap(0, 1);
+    assert!(!prev.matches(&reordered, &input));
+    assert!(!prev.matches(&json!({"model":"other"}), &prev.prefix));
+    assert!(!prev.matches(&reordered, &prev.prefix[..2]));
+}
+
 pub(super) struct SessionSocket {
     stream: WebSocketStream<Observed>,
     previous: Option<Previous>,
@@ -86,23 +190,46 @@ fn ws_failure(error: tungstenite::Error, stale: bool) -> Failure {
         | tungstenite::Error::ConnectionClosed
         | tungstenite::Error::AlreadyClosed => {
             if stale {
-                Failure::immediate("WebSocketClosed: reconnecting")
+                Failure::immediate("WebSocketClosed: reconnecting").named("WebSocketClosed")
             } else {
-                Failure::retry("WebSocketClosed")
+                Failure::retry("WebSocketClosed").named("WebSocketClosed")
             }
         }
-        tungstenite::Error::Protocol(_)
-        | tungstenite::Error::Utf8(_)
-        | tungstenite::Error::Capacity(_) => Failure::fallback("WebSocketProtocol: invalid frame"),
+        tungstenite::Error::Io(ref e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            if stale {
+                Failure::immediate("WebSocketClosed: reconnecting").named("WebSocketClosed")
+            } else {
+                Failure::retry("WebSocketClosed").named("WebSocketClosed")
+            }
+        }
+        tungstenite::Error::Capacity(_) => {
+            Failure::fallback("WebSocketMessageTooLarge").named("WebSocketMessageTooLarge")
+        }
+        tungstenite::Error::Protocol(_) | tungstenite::Error::Utf8(_) => {
+            Failure::fallback("WebSocketProtocol: invalid frame").named("WebSocketProtocol")
+        }
         _ => Failure::retry("WebSocket connection failed"),
     }
 }
 
 impl SessionSocket {
+    pub(super) fn clear_turn_state(&mut self) {
+        self.turn_state = None;
+    }
+
     pub(super) async fn new(io: Upgraded, turn_state: Option<String>) -> Self {
         let io = Observed {
             io: TokioIo::new(io),
             clock: None,
+            progress: FrameProgress::default(),
         };
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
@@ -116,6 +243,22 @@ impl SessionSocket {
         }
     }
 
+    pub(super) async fn reusable(&mut self, clock: &Clock<'_>) -> AttemptResult<bool> {
+        self.stream.get_mut().clock = Some(clock.header_clock());
+        loop {
+            match self.stream.next().now_or_never() {
+                None => return Ok(self.stream.get_ref().progress.at_boundary()),
+                Some(Some(Ok(Frame::Ping(_)))) => {
+                    if clock.wait(self.stream.flush()).await?.is_err() {
+                        return Ok(false);
+                    }
+                }
+                Some(Some(Ok(Frame::Pong(_)))) => {}
+                _ => return Ok(false),
+            }
+        }
+    }
+
     pub(super) async fn complete(
         mut self,
         mut body: Value,
@@ -125,31 +268,16 @@ impl SessionSocket {
     ) -> AttemptResult<(Self, Reply)> {
         self.stream.get_mut().clock = Some(clock.header_clock());
         clock.header_clock().activate();
-        // Nonblocking preflight: answer queued pings and discard stale or
-        // unexpectedly active connections before sending another request.
-        if self.used {
-            while let Some(frame) = self.stream.next().now_or_never() {
-                match frame {
-                    Some(Ok(Frame::Ping(_))) => {
-                        clock
-                            .wait(self.stream.flush())
-                            .await?
-                            .map_err(|e| ws_failure(e, true))?;
-                    }
-                    Some(Ok(Frame::Pong(_))) => {}
-                    _ => return Err(Failure::immediate("WebSocketClosed: reconnecting")),
-                }
-            }
-        }
         let input = body
             .as_object_mut()
             .and_then(|o| o.remove("input"))
             .and_then(|v| v.as_array().cloned())
             .ok_or_else(|| Failure::terminal("invalid WebSocket request"))?;
         let properties = body;
-        let mut incremental = self.previous.as_ref().filter(|previous| {
-            previous.properties == properties && input.starts_with(&previous.prefix)
-        });
+        let mut incremental = self
+            .previous
+            .as_ref()
+            .filter(|previous| previous.matches(&properties, &input));
         for _ in 0..2 {
             let mut payload = properties.clone();
             payload["type"] = json!("response.create");
@@ -177,8 +305,9 @@ impl SessionSocket {
                     .ok_or_else(|| {
                         if stale {
                             Failure::immediate("WebSocketClosed: reconnecting")
+                                .named("WebSocketClosed")
                         } else {
-                            Failure::retry("WebSocketClosed")
+                            Failure::retry("WebSocketClosed").named("WebSocketClosed")
                         }
                     })?
                     .map_err(|e| ws_failure(e, stale))?;
@@ -199,27 +328,30 @@ impl SessionSocket {
                     Frame::Close(_) => {
                         return Err(if stale {
                             Failure::immediate("WebSocketClosed: reconnecting")
+                                .named("WebSocketClosed")
                         } else {
-                            Failure::retry("WebSocketClosed")
+                            Failure::retry("WebSocketClosed").named("WebSocketClosed")
                         });
                     }
                     _ => {
-                        return Err(Failure::fallback(
-                            "WebSocketProtocol: expected text message",
-                        ));
+                        return Err(
+                            Failure::fallback("WebSocketProtocol: expected text message")
+                                .named("WebSocketProtocol"),
+                        );
                     }
                 };
                 received = true;
                 total += data.len();
                 if total > MAX_STREAM {
-                    return Err(Failure::fallback("WebSocketMessageTooLarge"));
+                    return Err(Failure::fallback("WebSocketMessageTooLarge")
+                        .named("WebSocketMessageTooLarge"));
                 }
                 clock.bytes(data.len())?;
                 if !data.is_empty() {
                     emit(StreamEvent::Data(data.len()));
                 }
-                let v: Value = serde_json::from_str(data.as_str())
-                    .map_err(|_| Failure::retry("InvalidResponse: invalid WebSocket event"))?;
+                // The decoder owns sensitive-data-safe malformed-event diagnostics.
+                let v: Value = serde_json::from_str(data.as_str()).unwrap_or(Value::Null);
                 if v["type"] == "response.metadata"
                     && self.turn_state.is_none()
                     && let Some(headers) = v["headers"].as_object()
@@ -227,7 +359,10 @@ impl SessionSocket {
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("x-codex-turn-state"))
                 {
-                    let value = value.as_array().and_then(|a| a.first()).unwrap_or(value);
+                    let mut value = value;
+                    while let Some(first) = value.as_array().and_then(|a| a.first()) {
+                        value = first;
+                    }
                     self.turn_state = value
                         .as_str()
                         .filter(|s| !s.contains(['\r', '\n']))

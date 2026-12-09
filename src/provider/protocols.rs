@@ -10,12 +10,12 @@ use super::decode::{MAX_EVENT, MAX_STREAM};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn invalid() -> Failure {
-    Failure::retry("InvalidResponse: invalid provider response")
+    Failure::retry("InvalidResponse: invalid provider response").named("InvalidResponse")
 }
 fn incomplete() -> Failure {
     Failure::retry(
         "IncompleteResponse: the stream ended before a complete response; the Step was not committed",
-    )
+    ).named("IncompleteResponse")
 }
 fn string<'a>(v: &'a Value, key: &str) -> AttemptResult<&'a str> {
     v[key].as_str().ok_or_else(invalid)
@@ -115,9 +115,37 @@ impl Decoder {
         if *total > MAX_STREAM {
             return Err(Failure::terminal("provider stream exceeds limit"));
         }
-        let v: Value = serde_json::from_slice(data).map_err(|_| invalid())?;
+        let v: Value = serde_json::from_slice(data).map_err(|_| match self {
+            Self::Responses(r) if p.wire.provider == "codex" => r.decode_failure(),
+            _ => invalid(),
+        })?;
         match self {
-            Self::Responses(r) => r.push(v, p, clock, emit),
+            Self::Responses(r) => {
+                let event = v["type"]
+                    .as_str()
+                    .filter(|s| {
+                        s.len() <= 80
+                            && s.starts_with("response.")
+                            && s.bytes()
+                                .all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_')
+                    })
+                    .unwrap_or("other_event");
+                let event = safe_detail(event, p);
+                let index = v["output_index"].as_u64().unwrap_or(0);
+                let result = r.push(v, p, clock, emit).map_err(|failure| {
+                    if p.wire.provider != "codex" { return failure; }
+                    match failure.error_name {
+                        "InvalidResponse" if index>256 => Failure::retry(format!("InvalidResponse: Codex event={event}, output_index={index}")).named("InvalidResponse"),
+                        "InvalidResponse" => r.decode_failure(),
+                        "IncompleteResponse" => Failure::retry("Codex stream failed: IncompleteResponse: the stream ended before a complete response; the Step was not committed.").named("IncompleteResponse"),
+                        _ => failure,
+                    }
+                });
+                if result.is_ok() {
+                    r.last_event = Some((event, index));
+                }
+                result
+            }
             Self::Anthropic(a) => a.push(v, p, clock, emit),
         }
     }
@@ -131,9 +159,22 @@ pub(super) struct Responses {
     items: BTreeMap<usize, Value>,
     text: String,
     reasoning: String,
+    last_event: Option<(String, u64)>,
 }
 
 impl Responses {
+    fn decode_failure(&self) -> Failure {
+        let (event, index) = self
+            .last_event
+            .as_ref()
+            .map(|(event, index)| (event.as_str(), *index))
+            .unwrap_or(("before_event", 0));
+        Failure::retry(format!(
+            "Codex event decode failed: InvalidResponse; last event={event}, output_index={index}"
+        ))
+        .named("InvalidResponse")
+    }
+
     fn push(
         &mut self,
         v: Value,
@@ -165,6 +206,19 @@ impl Responses {
                 let i = index(&v, "output_index")?;
                 if self.items.contains_key(&i) || !self.pending.insert(i) {
                     return Err(invalid());
+                }
+                let item = &v["item"];
+                let field = match item["type"].as_str() {
+                    Some("function_call") => "arguments",
+                    Some("custom_tool_call") => "input",
+                    _ => "",
+                };
+                if let Some(args) = item
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .filter(|args| !args.is_empty())
+                {
+                    clock.arguments(i, args.len())?;
                 }
             }
             "response.output_item.done" => {
@@ -213,6 +267,7 @@ impl Responses {
                 }
                 let mut calls = Vec::new();
                 let mut final_text = String::new();
+                let mut phase = None;
                 let mut items = Vec::new();
                 let mut replayable = true;
                 for (i, item) in std::mem::take(&mut self.items) {
@@ -224,7 +279,9 @@ impl Responses {
                     }
                     match string(&item, "type")? {
                         "message" => {
-                            optional_string(&item, "phase")?;
+                            if let Some(value) = optional_string(&item, "phase")? {
+                                phase = Some(value.to_owned());
+                            }
                             let content = item["content"].as_array().ok_or_else(invalid)?;
                             for part in content {
                                 match string(part, "type")? {
@@ -283,11 +340,13 @@ impl Responses {
                 );
                 if let Message::Assistant {
                     continuation: Some(c),
+                    phase: output_phase,
                     ..
                 } = &mut completed.message
                 {
                     c.response_id = response_id;
                     c.includes_output = replayable;
+                    *output_phase = phase;
                 }
                 return Ok(Some(completed));
             }
@@ -309,7 +368,11 @@ fn response_error(v: &Value, p: &ChatCompletions) -> Failure {
         .as_str()
         .or_else(|| e["code"].as_str())
         .or(numeric.as_deref())
-        .or_else(|| e["type"].as_str())
+        .or_else(|| {
+            error
+                .and_then(|object| object.get("type"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or("unknown");
     let status = e["status_code"]
         .as_u64()
@@ -344,9 +407,16 @@ fn response_error(v: &Value, p: &ChatCompletions) -> Failure {
                 | "unsupported_media_type"
                 | "unprocessable_entity"
                 | "cyber_policy"
+                | "previous_response_not_found"
         );
+    let limited = !fatal && (status == 429 || code == "rate_limit_exceeded");
+    let delay_ms = if limited && p.wire.provider == "codex" {
+        e["message"].as_str().and_then(retry_delay_ms)
+    } else {
+        None
+    };
     // Error messages are untrusted. Omit auth bodies and redact selected credentials.
-    let detail = if matches!(status, 401 | 403)
+    let mut detail = if matches!(status, 401 | 403)
         || matches!(
             code,
             "unauthorized"
@@ -357,24 +427,41 @@ fn response_error(v: &Value, p: &ChatCompletions) -> Failure {
         ) {
         "check credentials".into()
     } else {
-        safe_detail(e["message"].as_str().unwrap_or(code), p)
+        safe_detail(
+            e["message"]
+                .as_str()
+                .or_else(|| v["response"]["incomplete_details"]["reason"].as_str())
+                .unwrap_or("No error message was provided"),
+            p,
+        )
     };
+    if let Some(ms) = delay_ms
+        && retry_delay_ms(&detail).is_none()
+    {
+        detail.truncate(detail.floor_char_boundary(260));
+        detail.push_str(&format!("… try again in {ms}ms"));
+    }
     Failure {
-        error_name: "ProviderFailure",
+        error_name: if fatal {
+            "ProviderFailed"
+        } else if limited {
+            "RateLimited"
+        } else if code == "websocket_connection_limit_reached" {
+            "WebSocketConnectionLimit"
+        } else {
+            "ProviderTransient"
+        },
         retry: !fatal,
         fallback: false,
         immediate: false,
-        delay_ms: if !fatal
-            && p.wire.provider == "codex"
-            && (status == 429 || code == "rate_limit_exceeded")
-        {
-            e["message"].as_str().and_then(retry_delay_ms)
-        } else {
-            None
-        },
+        delay_ms,
         reason: format!(
-            "{} stream failed: {}: {}; the Step was not committed",
-            p.wire.provider,
+            "{} stream failed: {}: {}; the Step was not committed.",
+            if p.wire.provider == "codex" {
+                "Codex"
+            } else {
+                &p.wire.provider
+            },
             safe_detail(code, p),
             detail
         ),
@@ -434,7 +521,10 @@ fn push_call(
 ) -> AttemptResult<()> {
     let id = string(item, id_key)?;
     let name = string(item, "name")?;
-    if id.is_empty() || name.is_empty() || calls.len() >= 64 || calls.iter().any(|c| c.id == id) {
+    if calls.len() >= 64 {
+        return Err(Failure::terminal("too many provider tool calls").named("TooManyToolCalls"));
+    }
+    if id.is_empty() || name.is_empty() || calls.iter().any(|c| c.id == id) {
         return Err(invalid());
     }
     calls.push(ToolCall {
@@ -466,6 +556,7 @@ fn reply(
         usage,
         message: Message::Assistant {
             content: Some(text),
+            phase: None,
             tool_calls: calls,
             reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
             continuation: Some(p.continuation(items)),
@@ -515,9 +606,17 @@ impl Anthropic {
         match string(&v, "type")? {
             "error" => {
                 let kind = v["error"]["type"].as_str().unwrap_or("api_error");
+                let transient =
+                    matches!(kind, "overloaded_error" | "api_error" | "rate_limit_error");
                 return Err(Failure {
-                    error_name: "ProviderFailure",
-                    retry: matches!(kind, "overloaded_error" | "api_error" | "rate_limit_error"),
+                    error_name: if kind == "rate_limit_error" {
+                        "RateLimited"
+                    } else if transient {
+                        "ProviderTransient"
+                    } else {
+                        "ProviderFailed"
+                    },
+                    retry: transient,
                     fallback: false,
                     immediate: false,
                     delay_ms: None,
@@ -622,9 +721,6 @@ impl Anthropic {
                 self.merge_usage(&v["usage"])?;
                 optional_object(&v["delta"])?;
                 if let Some(reason) = optional_string(&v["delta"], "stop_reason")? {
-                    if self.blocks.iter().any(|b| !b.done) {
-                        return Err(incomplete());
-                    }
                     if self.reason.as_deref().is_some_and(|old| old != reason) {
                         return Err(invalid());
                     }
@@ -632,7 +728,7 @@ impl Anthropic {
                 }
             }
             "message_stop" => {
-                if !self.started || self.blocks.iter().any(|b| !b.done) {
+                if !self.started {
                     return Err(incomplete());
                 }
                 let reason = self.reason.as_deref().ok_or_else(incomplete)?;
@@ -641,7 +737,11 @@ impl Anthropic {
                         "{} incomplete output: {}",
                         p.wire.provider,
                         safe_detail(reason, p)
-                    )));
+                    ))
+                    .named("ProviderFailed"));
+                }
+                if self.blocks.iter().any(|b| !b.done) {
+                    return Err(incomplete());
                 }
                 let mut text = String::new();
                 let mut reasoning = String::new();

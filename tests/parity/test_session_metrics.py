@@ -13,6 +13,7 @@ from test_provider_streaming import timed_stream, delta, frame, usage
 
 
 class SessionMetrics(unittest.TestCase):
+    provider = "chat_completions"
     setUp = streaming.ProviderStreamingTests.setUp
     close_mock = streaming.ProviderStreamingTests.close_mock
     new_mock = streaming.ProviderStreamingTests.new_mock

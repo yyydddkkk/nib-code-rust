@@ -1347,6 +1347,84 @@ fn cancellation_closes_https_proxy_waiting_for_connect_response() {
 }
 
 #[test]
+fn verified_websocket_upgrade_over_https_proxy() {
+    use crate::provider::Provider;
+    use tokio_tungstenite::tungstenite::{self, Message as WsMessage};
+    let mut roots = rustls::RootCertStore::empty();
+    let proxy_config = test_certificate(&mut roots, "127.0.0.1");
+    let origin_config = test_certificate(&mut roots, "provider.invalid");
+    let client = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let matcher = Matcher::builder()
+        .all(format!(
+            "https://user:secret@{}",
+            listener.local_addr().unwrap()
+        ))
+        .build();
+    let mut provider = ChatCompletions::resolved(
+        "https://provider.invalid",
+        "gpt-6.2-sol".into(),
+        Some("synthetic-model-key".into()),
+        WireConfig {
+            provider: "codex".into(),
+            protocol: Protocol::Responses,
+            account_id: Some("synthetic-account".into()),
+            codex_websocket: true,
+            ..WireConfig::default()
+        },
+    )
+    .unwrap();
+    provider.transport = Transport {
+        websocket: RefCell::new(None),
+        loopback: false,
+        connection: RefCell::new(Some(
+            Connection::with_tls(Dns::system(), Some(Arc::new(matcher)), client).unwrap(),
+        )),
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut proxy=rustls::StreamOwned::new(rustls::ServerConnection::new(proxy_config).unwrap(),accept(&listener));
+            let head=proxy_head(&mut proxy);
+            assert!(head.starts_with("CONNECT provider.invalid:443 HTTP/1.1\r\n"));
+            assert!(!head.contains("synthetic-model-key"));
+            proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            proxy.flush().unwrap();
+            let origin=rustls::StreamOwned::new(rustls::ServerConnection::new(origin_config).unwrap(),proxy);
+            let mut socket=tungstenite::accept_hdr(origin,|request: &tungstenite::handshake::server::Request,response: tungstenite::handshake::server::Response| {
+                assert_eq!(request.uri().path(),"/codex/responses");
+                assert_eq!(request.headers()["authorization"],"Bearer synthetic-model-key");
+                assert_eq!(request.headers()["chatgpt-account-id"],"synthetic-account");
+                assert!(!request.headers().contains_key("proxy-authorization"));
+                Ok(response)
+            }).unwrap();
+            let WsMessage::Text(payload)=socket.read().unwrap() else { panic!("missing request") };
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&payload).unwrap()["type"],"response.create");
+            for event in [r#"{"type":"response.output_text.delta","delta":"hello"}"#,r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}}"#,r#"{"type":"response.completed","response":{"status":"completed"}}"#] {
+                socket.send(WsMessage::Text(event.into())).unwrap();
+            }
+        });
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let reply = provider
+            .complete(&[], &mut |event| events.push(event), &cancel)
+            .unwrap();
+        assert!(
+            matches!(reply.message,crate::provider::Message::Assistant{content:Some(text),..} if text=="hello")
+        );
+        assert!(
+            matches!(events.last(),Some(StreamEvent::AttemptFinished(report)) if report.transport=="websocket" && report.error_name.is_none())
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Retry { .. }))
+        );
+    });
+}
+
+#[test]
 fn early_rejection_detail_survives_undrained_upload_and_peer_close() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/", listener.local_addr().unwrap());

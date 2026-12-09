@@ -89,6 +89,7 @@ fn chat_wire_omits_null_fields_and_tools_for_summary() {
         Message::Assistant {
             content: Some(String::new()),
             tool_calls: vec![call],
+            phase: None,
             reasoning_content: None,
             continuation: None,
         },
@@ -129,6 +130,7 @@ fn chat_wire_omits_null_fields_and_tools_for_summary() {
     messages.push(Message::Assistant {
         content: None,
         tool_calls: vec![],
+        phase: None,
         reasoning_content: Some("r".into()),
         continuation: Some(tag),
     });
