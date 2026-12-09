@@ -623,7 +623,36 @@ impl<P: Provider> Session<P> {
                 }
                 let run_start = Instant::now();
                 let start_ms = recording_id.as_ref().map(|_| log::now_ms());
-                let (result, owned) = execute(call, cancel.clone(), self.run_output_bytes);
+                let (mut result, owned) = execute(call, cancel.clone(), self.run_output_bytes);
+                if let (Some(log), Some(owned)) = (&self.log, &owned)
+                    && owned.needs_archive(&result)
+                {
+                    // Archive the masked complete output, independent of opt-in raw
+                    // call recording. A failed archive must not invent a reference.
+                    let (text, partial) = owned.archive_output();
+                    let saved = (|| -> Result<Option<sandbox::RunResult>> {
+                        let path = context::evidence_path(&log.output_directory()?, &text);
+                        let label = if partial {
+                            "full output (prefix)"
+                        } else {
+                            "full output"
+                        };
+                        let reference = format!("[{label}: {}]", path.display());
+                        let Some(preview) =
+                            owned.preview_with_reference(self.run_output_bytes, &reference)
+                        else {
+                            return Ok(None);
+                        };
+                        log.save_evidence(&text)?;
+                        Ok(Some(preview))
+                    })();
+                    match saved {
+                        Ok(Some(preview)) => result = preview,
+                        Ok(None) | Err(_) => {
+                            on_event(SessionEvent::Notice("Full Run output could not be saved"))
+                        }
+                    }
+                }
                 let mut content = serde_json::to_string(&result)?;
                 let remaining = self.max_steps - n;
                 // Preserve the prototype's JSON result; explicit limits add the reference hint.
@@ -640,6 +669,9 @@ impl<P: Provider> Session<P> {
                 let mut record = json!({"tool_call_id":call.id,"ok":result.ok,"run_ms":ms,"tool_bytes":0,"output_bytes":bytes,"calls_omitted":0});
                 if self.explicit_cap {
                     record["remaining_steps"] = json!(remaining);
+                }
+                if let Some(reference) = &result.full_output {
+                    record["full_output"] = json!(reference);
                 }
                 if let (Some(id), Some(start_ms), Some(owned)) = (&recording_id, start_ms, owned) {
                     match log::encode_pure_run(
@@ -732,6 +764,7 @@ fn execute(
                 value: None,
                 error: Some(error.into()),
                 truncated: false,
+                full_output: None,
             },
             None,
         ),

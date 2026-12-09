@@ -29,7 +29,9 @@ This module is an independent runtime slice, not an accepted migration gate.
   on JS values returned by capabilities. Standalone `js --record <code>`
   emits the in-memory record as diagnostic JSON, not Zig recording JSONL.
   This opt-in command writes only stdout, and is intended for isolated
-  pure scripts. The record can include user-supplied source and output.
+  pure scripts. The record can include raw user-supplied source and output.
+  Normal previews mask recognized credential forms before clipping;
+  diagnostic `--record` remains raw.
 - The default `NoCapabilities` installs an empty, frozen tools object.
   The private `Capabilities` trait has an explicit name list and a
   synchronous owned JSON-result/error interface for bounded pure
@@ -88,13 +90,24 @@ Remaining differences:
   accesses are flagged and outputs can diverge. Introspection of these
   substituted APIs, resource timing and cancellation positions may differ.
 - Preview truncation alone need not lose evidence: if the full capture is
-  retained, replay compares both exact data and the unchanged bounded
-  preview. Source rejection, capture loss, timeout or cancellation mark
-  a native record incomplete; an unfinished footer is not a recording.
-  No new artifact or full-output renderer is introduced.
+  retained, replay compares both exact data and the bounded preview.
+  Source rejection, capture loss, timeout or cancellation mark a native
+  record incomplete; an unfinished footer is not a recording. Session saves
+  a masked, content-addressed output (up to 16 MiB) for truncated previews
+  or console output beyond 64 KiB, including when raw recording is off.
+  A reference is included within the preview budget and persisted with its
+  Run result. Saving failure is nonfatal and no reference is published.
+  Replay compares the recorded preview and raw result without reading or
+  recreating the artifact; replacement scripts do not reference old output.
 - The sidecar contains raw captured JS data, not encrypted or redacted.
   It is opt-in and never sent to the provider or read into resume context.
-  The Rust masking policy remains partial, as does Zig output parity.
+  New native footers use output policy 2: console entries, completions and
+  errors are masked before presentation clipping using the pinned credential
+  families and token boundaries. Old native policy 0 recordings retain the
+  historical private comparison; replay reports masked output. This is
+  accidental-disclosure protection, not a security boundary. Source, raw
+  values and old logs remain untouched. Exact Zig diagnostic/source excerpt
+  and formatted output parity remain incomplete.
 - No durable host-call rows, call hashes, deduplication, settlement order,
   background/child recording, rerun sources or image integration are
   implemented here. These need downstream owned interfaces and tests.
@@ -127,11 +140,11 @@ Remaining differences:
   and replay once real owned call delivery is available. The in-memory
   call tally only records delivered mock results/error text and capped
   metadata (256 entries); no durable call recording is claimed.
-- **Presentation:** use the resolved Run output budget (plus Step
-  countdown outside that budget). Add credential masking before
-  capture, source excerpts/caret, full-output artifact retention,
-  structured stop and completion summaries, and exact reference
-  formatter boundaries. Current renderer intentionally retains the
+- **Presentation:** the resolved Run output budget (plus Step
+  countdown outside that budget), pre-clipping credential masking and
+  bounded full-output artifacts are integrated. Remaining work includes
+  source excerpts/caret, structured stop and completion summaries, and exact
+  reference formatter boundaries. Current renderer intentionally retains the
   prototype envelope and reserves conservative marker space; very
   small internal budgets may collapse entries. Stack text includes
   `<run>` locations but not source excerpts. Do not persist or publish

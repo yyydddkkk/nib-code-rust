@@ -129,13 +129,5 @@ fn describe(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
 }
 
 pub(super) fn mask(text: &str) -> String {
-    // Conservatively mask known credential families, including escaped JSON text.
-    // The pinned exact token boundary/diagnostic location algorithm is deferred.
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(r"(?:gh[pous]_[A-Za-z0-9]{36}|sk-(?:proj|svcacct)-[A-Za-z0-9_-]{24,})")
-            .unwrap()
-    })
-    .replace_all(text, "[REDACTED]")
-    .into_owned()
+    crate::sandbox::redaction::mask(text, crate::sandbox::redaction::Text::Rendered).into_owned()
 }

@@ -1,4 +1,5 @@
 mod output;
+pub(crate) mod redaction;
 
 use output::Capture;
 use rquickjs::{
@@ -52,6 +53,8 @@ pub struct RunResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_output: Option<String>,
 }
 
 impl RunResult {
@@ -63,6 +66,10 @@ impl RunResult {
         }
         if let Some(error) = &self.error {
             text.push_str(error);
+        }
+        if let Some(reference) = &self.full_output {
+            text.push('\n');
+            text.push_str(reference);
         }
         text
     }
@@ -147,13 +154,87 @@ impl RunRecord {
     }
 
     pub fn preview_with_budget(&self, budget: usize) -> RunResult {
+        self.preview_with_policy(budget, true)
+    }
+
+    /// Masked evidence, bounded independently of the model preview.
+    /// Do not append the completion after a lost console suffix: the archive
+    /// is explicitly a prefix in that case.
+    pub fn archive_output(&self) -> (String, bool) {
+        use redaction::{Text, mask};
+        const LIMIT: usize = 16 * 1024 * 1024;
+        let console = self.console.presentation();
+        let mut text = console.full.clone();
+        if console.full_truncated {
+            return (text, true);
+        }
+        let completion = self
+            .value
+            .as_deref()
+            .map(|value| ("result: ", value, Text::Rendered))
+            .or_else(|| self.error.as_deref().map(|error| ("", error, Text::Plain)));
+        if let Some((prefix, value, mode)) = completion {
+            let value = mask(value, mode);
+            let total = text
+                .len()
+                .saturating_add(prefix.len())
+                .saturating_add(value.len());
+            let n = (LIMIT - text.len()).min(prefix.len());
+            text.push_str(&prefix[..n]);
+            let n = value.floor_char_boundary((LIMIT - text.len()).min(value.len()));
+            text.push_str(&value[..n]);
+            return (text, total > LIMIT);
+        }
+        (text, false)
+    }
+
+    pub fn needs_archive(&self, preview: &RunResult) -> bool {
+        preview.truncated || self.console.presentation().bytes > 64 * 1024
+    }
+
+    pub fn preview_with_reference(&self, budget: usize, reference: &str) -> Option<RunResult> {
+        let remaining = budget.checked_sub(reference.len() + 1)?;
+        // A path cannot consume the whole preview.
+        if remaining < 1024 {
+            return None;
+        }
+        let mut preview = self.preview_with_budget(remaining);
+        preview.full_output = Some(reference.to_owned());
+        Some(preview)
+    }
+
+    // Historical native recordings used unmasked previews. Compare them
+    // privately without changing the presentation shown to the user.
+    pub(crate) fn preview_with_policy(&self, budget: usize, redact: bool) -> RunResult {
+        use redaction::{Text, mask};
+        use std::borrow::Cow;
         let ok = self.end == End::Ok;
         let completion = self
             .value
             .as_deref()
-            .map(|v| ("result", v))
-            .or_else(|| self.error.as_deref().map(|e| ("error", e)));
-        let (logs, completion, truncated) = self.console.preview(completion, budget);
+            .map(|v| ("result", v, Text::Rendered))
+            .or_else(|| self.error.as_deref().map(|e| ("error", e, Text::Plain)))
+            .map(|(kind, text, mode)| {
+                (
+                    kind,
+                    if redact {
+                        mask(text, mode)
+                    } else {
+                        Cow::Borrowed(text)
+                    },
+                )
+            });
+        let console = if redact {
+            self.console.presentation()
+        } else {
+            &self.console
+        };
+        let (logs, completion, truncated) = console.preview(
+            completion
+                .as_ref()
+                .map(|(kind, text)| (*kind, text.as_ref())),
+            budget,
+        );
         let (value, error) = if ok {
             (completion, None)
         } else {
@@ -165,6 +246,7 @@ impl RunRecord {
             value,
             error,
             truncated,
+            full_output: None,
         }
     }
 }

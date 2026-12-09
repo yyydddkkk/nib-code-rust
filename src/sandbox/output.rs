@@ -4,7 +4,7 @@ const ENTRY_LIMIT: usize = 64;
 const ENTRY_BYTES: usize = 64 * 1024;
 const FULL_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct Entry {
     first: usize,
     last: usize,
@@ -132,17 +132,37 @@ fn omitted_lines(text: &str, start: usize, end: usize) -> String {
     }
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub(super) struct Capture {
     pub full: String,
     pub bytes: usize,
     pub full_truncated: bool,
     pub count: usize,
     entries: Vec<Entry>,
+    // Raw capture remains available for opted-in recording and legacy replay.
+    // Allocate an independent presentation capture only on first redaction.
+    #[serde(skip)]
+    masked: Option<Box<Capture>>,
 }
 
 impl Capture {
     pub fn append(&mut self, text: &str) {
+        use super::redaction::{Text, mask};
+        let visible = mask(text, Text::Plain);
+        if self.masked.is_none() && matches!(visible, std::borrow::Cow::Owned(_)) {
+            self.masked = Some(Box::new(self.clone()));
+        }
+        if let Some(masked) = &mut self.masked {
+            masked.append_raw(&visible);
+        }
+        self.append_raw(text);
+    }
+
+    pub fn presentation(&self) -> &Self {
+        self.masked.as_deref().unwrap_or(self)
+    }
+
+    fn append_raw(&mut self, text: &str) {
         self.count += 1;
         self.bytes = self.bytes.saturating_add(text.len());
         if self.full.len() < FULL_BYTES && self.bytes - text.len() == self.full.len() {

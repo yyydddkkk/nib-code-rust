@@ -117,9 +117,22 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
         let (record, time, random) = crate::sandbox::replay(script.unwrap_or(&run.code), rec.start);
         report.uses_time = time;
         report.uses_random = random;
-        let preview = record.preview_with_budget(rec.budget);
+        let preview = if let Some(reference) = run.full_output.as_ref().filter(|_| script.is_none())
+        {
+            let Some(preview) = record.preview_with_reference(rec.budget, reference) else {
+                return report;
+            };
+            preview
+        } else {
+            record.preview_with_budget(rec.budget)
+        };
         report.output = engine::mask(&preview.display());
-        let mut content = serde_json::to_string(&preview).expect("serialize Run preview");
+        let comparison = if rec.policy == 0 {
+            record.preview_with_policy(rec.budget, false)
+        } else {
+            preview
+        };
+        let mut content = serde_json::to_string(&comparison).expect("serialize Run preview");
         if let Some(left) = run.remaining_steps.filter(|n| *n <= 3) {
             content.push_str(&format!("\n[{left} Steps left in this Turn]"));
         }
@@ -166,17 +179,17 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
             .expected
             .as_deref()
             .is_some_and(|s| s.contains("[full output"));
-    if text.len() > rec.budget {
-        let marker = "\n[bytes omitted]";
-        text.truncate(text.floor_char_boundary(rec.budget - marker.len()));
-        text.push_str(marker);
-    }
     report.incomplete = rec.incomplete || eval.incomplete || run.expected.is_none() || oversized;
     report.divergence = eval.divergence;
     report.uses_time = eval.uses_time;
     report.uses_random = eval.uses_random;
     // Legacy comparison takes place on raw text, but reports use masking.
-    let masked = engine::mask(&text);
+    let mut masked = engine::mask(&text);
+    if masked.len() > rec.budget {
+        let marker = "\n[bytes omitted]";
+        masked.truncate(masked.floor_char_boundary(rec.budget - marker.len()));
+        masked.push_str(marker);
+    }
     if script.is_none() && !report.incomplete {
         let comparison = if rec.policy == 0 { &text } else { &masked };
         let equal = report.divergence.is_none() && run.expected.as_ref() == Some(comparison);

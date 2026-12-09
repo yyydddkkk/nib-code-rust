@@ -80,6 +80,43 @@ fn failed_run_drops_detached_async_work_but_success_keeps_runtime() {
     assert!(dropped.load(Ordering::Acquire));
 }
 
+#[test]
+fn request_deadline_drops_pending_work_before_return_without_setting_cancel() {
+    let transport = Transport::new(true).unwrap();
+    let cancel = AtomicBool::new(false);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let worker_dropped = Arc::new(AtomicBool::new(false));
+    let guard = DropFlag(dropped.clone());
+    let worker_guard = DropFlag(worker_dropped.clone());
+    let start = Instant::now();
+    let clock = Clock::new(
+        Limits {
+            idle: TEST_TIMEOUT,
+            content: TEST_TIMEOUT,
+            request: Duration::from_millis(100),
+        },
+        &cancel,
+        start,
+    );
+    let result = transport.run(clock.wait(async move {
+        let _guard = guard;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _guard = worker_guard;
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready.await.unwrap();
+        std::future::pending::<()>().await
+    }));
+    assert!(matches!(result, Err(e) if e.reason.contains("Model request timeout")));
+    assert!(dropped.load(Ordering::Acquire));
+    assert!(worker_dropped.load(Ordering::Acquire));
+    assert!(!cancel.load(Ordering::Acquire));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(transport.connection.borrow().is_none());
+}
+
 // A minimal test-only resolver: issue a DNS A query over real loopback UDP
 // and await a reply. This tests the injectable resolver/connector path and
 // verifies both the lookup and resolver-owned task are dropped.
@@ -497,7 +534,7 @@ fn macos_transport_resource_soak() {
     let baseline = descriptors();
     // The fixture owns one listener; canceled attempts own neither a
     // connection nor a runtime. The peer may still be closing one socket.
-    reuse_cancel_cycles(64, || assert!(descriptors() <= baseline + 2));
+    reuse_cancel_cycles(512, || assert!(descriptors() <= baseline + 2));
     assert_eq!(descriptors(), baseline);
 }
 

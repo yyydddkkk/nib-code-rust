@@ -75,7 +75,7 @@ pub fn encode_pure_run(
             end,
             elapsed_ms,
             run_output_bytes,
-            output_policy: 0,
+            output_policy: 2,
             incomplete,
             rust_pure: Pure { id, result },
         },

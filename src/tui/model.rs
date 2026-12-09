@@ -63,6 +63,7 @@ impl Event {
                     result.value.as_deref(),
                     result.error.as_deref(),
                     result.truncated,
+                    result.full_output.as_deref(),
                 ),
             },
             SessionEvent::Usage(u) => Self::Usage(u.clone()),
@@ -73,7 +74,13 @@ impl Event {
 }
 
 // The live event and the persisted envelope share the same display formatting.
-fn run_output(logs: &str, value: Option<&str>, error: Option<&str>, truncated: bool) -> String {
+fn run_output(
+    logs: &str,
+    value: Option<&str>,
+    error: Option<&str>,
+    truncated: bool,
+    full_output: Option<&str>,
+) -> String {
     let mut parts = vec![logs.to_owned()];
     if let Some(v) = value {
         parts.push(format!("result: {v}"));
@@ -83,6 +90,9 @@ fn run_output(logs: &str, value: Option<&str>, error: Option<&str>, truncated: b
     }
     if truncated {
         parts.push("Run output truncated".into());
+    }
+    if let Some(reference) = full_output {
+        parts.push(reference.into());
     }
     parts.join("\n")
 }
@@ -105,6 +115,7 @@ fn restored_output(message: &serde_json::Value) -> (bool, String) {
                 v["value"].as_str(),
                 v["error"].as_str(),
                 truncated,
+                v["full_output"].as_str(),
             ),
         );
     }
@@ -670,6 +681,7 @@ mod tests {
             value: None,
             error: Some("error".into()),
             truncated: true,
+            full_output: Some("[full output: /fixture/record.txt]".into()),
         };
         let content = format!(
             "{}\n[2 Steps left in this Turn]",

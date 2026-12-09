@@ -21,6 +21,7 @@ pub(super) struct Run {
     pub source_reference: bool,
     pub remaining_steps: Option<u64>,
     pub recording_id: Option<String>,
+    pub full_output: Option<String>,
     background: Option<String>,
 }
 
@@ -183,6 +184,7 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
                     source_reference: source.is_some_and(|s| s.1),
                     remaining_steps: None,
                     recording_id: None,
+                    full_output: None,
                     background: None,
                 };
                 if let Some(result) = row["run_results"]
@@ -193,6 +195,7 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
                     run.summary = string(result, "completion_summary");
                     run.remaining_steps = result["remaining_steps"].as_u64();
                     run.recording_id = string(result, "rust_recording_id");
+                    run.full_output = string(result, "full_output");
                     if run.background.is_some() {
                         expected = None;
                     } else if let Some(own) = string(result, "output") {
@@ -300,7 +303,7 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
             }
             if let Some(pure) = meta.get("rust_pure") {
                 ensure!(
-                    r.entries.is_empty() && r.policy == 0,
+                    r.entries.is_empty() && matches!(r.policy, 0 | 2),
                     "InvalidReplayLog: invalid pure recording"
                 );
                 let pure: PureRecording = serde_json::from_value(pure.clone())?;

@@ -222,3 +222,30 @@ fn tiny_internal_budgets_and_utf8_cuts_are_bounded() {
         }
     }
 }
+
+#[test]
+fn masks_before_capture_and_budget_without_changing_raw_record() {
+    let r = record(
+        "let t='ghp_'+'a'.repeat(36); console.log('x'.repeat(32750)+' '+t+' '+'y'.repeat(32750)); console.log('tail'); ({key:'\\n'+t})",
+    );
+    let token = format!("ghp_{}", "a".repeat(36));
+    assert!(r.console.full.contains(&token));
+    let visible = r.console.presentation();
+    assert!(!visible.full.contains(&token));
+    assert_eq!(
+        visible.bytes,
+        r.console.bytes - token.len() + "[REDACTED]".len()
+    );
+    assert!(visible.full.contains("[REDACTED]"));
+    for budget in [16 * 1024, 32 * 1024, 128 * 1024] {
+        let preview = r.preview_with_budget(budget);
+        assert_budget(&preview, budget);
+        assert!(!preview.display().contains(&token));
+        assert!(!preview.display().contains("ghp_"));
+        assert!(preview.display().contains("tail"));
+        assert!(preview.value.unwrap().contains("[REDACTED]"));
+    }
+    let raw = r.preview_with_policy(128 * 1024, false);
+    assert!(raw.display().contains(&token));
+    assert!(r.into_pure_result().unwrap().console.contains(&token));
+}

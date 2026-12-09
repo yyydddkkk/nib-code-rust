@@ -266,7 +266,12 @@ class Replay(unittest.TestCase):
         self.assertEqual((report["total"], report["matched"], report["undetermined"]), (4, 4, 0), report)
         self.assertEqual(report["reports"][0]["output"], '计算 42\nresult: {"n":42}')
         self.assertEqual(report["reports"][2]["output"], "only\n")
-        self.assertEqual(report["reports"][3]["output"], previews[3]["logs"] + "result: " + previews[3]["value"])
+        self.assertEqual(report["reports"][3]["output"], previews[3]["logs"] + "result: " + previews[3]["value"] + "\n" + previews[3]["full_output"])
+        reference = previews[3]["full_output"]
+        self.assertTrue(reference.startswith("[full output: "))
+        archive = Path(reference[len("[full output: "):-1])
+        self.assertEqual(archive.parent, self.sessions / (self.id + ".outputs"))
+        self.assertEqual(archive.read_text(), "x" * 40000 + "\nresult: 7")
         self.assertEqual([event["run_end"]["output"] for event in events if "run_end" in event],
                          [r["output"] for r in report["reports"]])
         self.assertEqual(self.native_replay("--run", "1:0"), report["reports"][0])
@@ -278,6 +283,45 @@ class Replay(unittest.TestCase):
         self.assertTrue(diagnostic["uses_random"])
         self.assertTrue(diagnostic["output"].endswith(" []\nresult: 5"))
         self.assertEqual(len(mock[1]), 2)
+
+    def test_live_masking_and_native_policy_compatibility(self):
+        mock = self.mock()
+        token = "ghp_" + "a" * 36
+        codes = [
+            "let t='ghp_'+'a'.repeat(36); console.log(t); ({key:'\\n'+t})",
+            "throw new Error('sk-proj-'+'b'.repeat(24))",
+        ]
+        events, messages = self.ask(mock, codes, "on")
+        preview = [e["run_end"]["output"] for e in events if "run_end" in e]
+        self.assertIn("[REDACTED]", preview[0])
+        self.assertIn("[REDACTED]", preview[1])
+        for text in [json.dumps(events), json.dumps(messages), self.main.read_text()]:
+            self.assertNotIn(token, text)
+            self.assertNotIn("sk-proj-" + "b" * 24, text)
+        rows = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual([r["meta"]["output_policy"] for r in rows], [2, 2])
+        self.assertEqual(rows[0]["meta"]["rust_pure"]["result"]["console"], token + "\n")
+        self.assertIn("sk-proj-" + "b" * 24, rows[1]["meta"]["rust_pure"]["result"]["error"])
+        report = self.native_replay("--all")
+        self.assertEqual((report["matched"], report["undetermined"]), (2, 0), report)
+        self.assertEqual([r["output"] for r in report["reports"]], preview)
+
+        # Pre-redaction native logs retain their historical raw comparison,
+        # but replay must not show their credentials to the user.
+        main = [json.loads(line) for line in self.main.read_text().splitlines()]
+        for row in main:
+            for msg in row.get("messages", []):
+                if msg.get("role") == "tool" and msg["tool_call_id"] == "r0":
+                    result = json.loads(msg["content"])
+                    result["logs"] = token + "\n"
+                    result["value"] = json.dumps({"key": "\n" + token}, separators=(",", ":"))
+                    msg["content"] = json.dumps(result, separators=(",", ":"), ensure_ascii=False)
+        rows[0]["meta"]["output_policy"] = 0
+        self.write(main, rows)
+        report = self.native_replay("--run", "1:0")
+        self.assertTrue(report["match"], report)
+        self.assertNotIn(token, report["output"])
+        self.assertEqual(report["output"], preview[0])
 
     def test_record_opt_in_resume_and_orphan_recovery(self):
         mock = self.mock()
@@ -327,6 +371,38 @@ class Replay(unittest.TestCase):
         report = self.native_replay("--run", "1:0")
         self.assertTrue(report["match"], report)
         self.assertEqual(report["output"], preview)
+
+    def test_full_output_archive_is_masked_deduplicated_and_independent_of_recording(self):
+        mock = self.mock()
+        code = "console.log('ghp_'+'a'.repeat(36), 'x'.repeat(40000)); 42"
+        events, messages = self.ask(mock, [code, code], "off")
+        self.assertFalse(self.calls.exists())
+        results = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["full_output"], results[1]["full_output"])
+        path = Path(results[0]["full_output"][len("[full output: "):-1])
+        self.assertEqual(path.parent, self.sessions / (self.id + ".outputs"))
+        self.assertEqual(path.read_text(), "[REDACTED] " + "x" * 40000 + "\nresult: 42")
+        self.assertEqual(list(path.parent.iterdir()), [path])
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        for event in events:
+            if "run_end" in event:
+                output = event["run_end"]["output"]
+                self.assertIn(results[0]["full_output"], output)
+                self.assertNotIn("ghp_" + "a"*36, output)
+                self.assertLessEqual(len(output.encode()), 32768)
+        # When the output directory is not usable, the model Step still commits
+        # but no phantom reference is published.
+        path.unlink()
+        path.parent.rmdir()
+        path.parent.write_text("fixture obstruction")
+        events, messages = self.ask(mock, [code], "on", resume=True)
+        latest = json.loads(messages[-1]["content"])
+        self.assertNotIn("full_output", latest)
+        self.assertTrue(latest["truncated"])
+        self.assertEqual(path.parent.read_text(), "fixture obstruction")
+        self.assertTrue(self.native_replay("--run", "3:0")["match"])
 
     def test_recording_failure_is_nonfatal(self):
         mock = self.mock()
