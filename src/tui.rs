@@ -73,6 +73,7 @@ pub enum Command {
     Status,
     Resume(String),
     Reset,
+    Undo,
     Quit,
 }
 
@@ -139,6 +140,7 @@ impl Drop for ScreenGuard {
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/new", "New Session"),
+    ("/undo", "Restore files from latest edited Turn"),
     ("/resume", "Resume a Session"),
     ("/compact", "Compact context, optionally with focus"),
     ("/quit", "Exit"),
@@ -570,6 +572,14 @@ impl Ui {
                     self.turn += 1;
                     self.ghost = None;
                     tx(Command::Reset);
+                }
+            }
+            "/undo" => {
+                if self.model.active {
+                    self.panel(vec!["Turn running · retry command when it ends".into()]);
+                } else {
+                    self.selection_pending = true;
+                    tx(Command::Undo);
                 }
             }
             "/help" => self.panel(vec![
@@ -1105,6 +1115,10 @@ pub fn run(
                     ui.status_panel(lines);
                     dirty = true;
                 }
+                Ok(Event::UndoResult(text)) => {
+                    ui.selection_pending = false;
+                    ui.model.consume(Event::Notice(text));
+                }
                 Ok(Event::SessionsListed(result)) => {
                     ui.sessions_listed(result);
                     dirty = true;
@@ -1305,7 +1319,7 @@ mod tests {
         let tx = |command| commands.borrow_mut().push(command);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         ui.model.active = true;
-        for command in ["/new", "/resume", "/resume abc"] {
+        for command in ["/new", "/undo", "/resume", "/resume abc"] {
             ui.editor.insert(command);
             ui.key(enter, &tx);
             assert!(commands.borrow().is_empty());

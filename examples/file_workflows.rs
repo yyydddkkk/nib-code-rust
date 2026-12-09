@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -24,7 +24,7 @@ fn number(v: &Value, key: &str, default: usize) -> usize {
 fn flag(v: &Value, key: &str) -> bool {
     v[key].as_bool().unwrap_or(false)
 }
-fn dispatch(run: &mut RunFiles<'_>, turn: Option<&mut UndoTurn>, v: &Value) -> Result<Value> {
+fn dispatch(run: &RunFiles, turn: Option<&Mutex<UndoTurn>>, v: &Value) -> Result<Value> {
     Ok(match string(v, "op")? {
         "read" => json!(run.read(path(v), serde_json::from_value(v.clone())?)?),
         "write" => json!(run.write(path(v), string(v, "content")?, turn)?),
@@ -63,8 +63,8 @@ fn main() -> Result<()> {
     let state = PathBuf::from(args.next().context("explicit state directory required")?);
     let denied = args.map(PathBuf::from).collect::<Vec<_>>();
     let workspace = Workspace::new(&root, &state, &denied)?;
-    let cancel = AtomicBool::new(false);
-    let mut run = workspace.run(Path::new("."), &cancel)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut run = workspace.run(Path::new("."), cancel.clone())?;
     let mut history = UndoHistory::default();
     let mut turn = None;
     for line in io::stdin().lock().lines() {
@@ -72,23 +72,23 @@ fn main() -> Result<()> {
         let result = (|| -> Result<Value> {
             match string(&v, "op")? {
                 "run" => {
-                    run = workspace.run(path(&v), &cancel)?;
+                    run = workspace.run(path(&v), cancel.clone())?;
                     Ok(json!(null))
                 }
                 "begin" => {
                     anyhow::ensure!(turn.is_none(), "already active");
-                    turn = Some(UndoTurn::new(&state));
+                    turn = Some(Mutex::new(UndoTurn::new(&state)));
                     Ok(json!(null))
                 }
                 "finish" => {
-                    history.finish(turn.take().context("no active turn")?);
+                    history.finish(turn.take().context("no active turn")?.into_inner().unwrap());
                     Ok(json!(null))
                 }
                 "undo" => {
                     anyhow::ensure!(turn.is_none(), "Turn active");
                     Ok(json!(history.undo(&workspace, &cancel)?))
                 }
-                _ => dispatch(&mut run, turn.as_mut(), &v),
+                _ => dispatch(&run, turn.as_ref(), &v),
             }
         })();
         let out = match result {

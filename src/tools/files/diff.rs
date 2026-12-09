@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_LINES: usize = 200;
 const MAX_BYTES: usize = 32 * 1024;
+const BODY_BYTES: usize = MAX_BYTES - 32;
 
 #[derive(Debug, Serialize)]
 pub struct Change {
@@ -21,17 +22,17 @@ struct Preview {
 }
 impl Preview {
     fn gap(&mut self) {
-        if !self.text.is_empty() && self.text.len() + 4 < MAX_BYTES && self.shown < MAX_LINES {
+        if !self.text.is_empty() && self.text.len() + 4 < BODY_BYTES && self.shown < MAX_LINES {
             self.text.push_str("…\n");
         }
     }
     fn line(&mut self, prefix: char, text: &[u8]) {
-        if self.shown == MAX_LINES || self.text.len() >= MAX_BYTES {
+        if self.shown == MAX_LINES || self.text.len().saturating_add(6) > BODY_BYTES {
             self.omitted += 1;
             return;
         }
         let text = String::from_utf8_lossy(text);
-        let cap = MAX_BYTES.saturating_sub(self.text.len() + 6);
+        let cap = BODY_BYTES.saturating_sub(self.text.len() + 6);
         let end = text.floor_char_boundary(text.len().min(cap));
         self.text.push(prefix);
         self.text.push_str(&text[..end]);
@@ -170,5 +171,38 @@ impl Tracker {
                 diff: p.format(),
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cumulative_preview_bounds_lines_and_keeps_total_changes() {
+        let mut tracker = Tracker::default();
+        for _ in 0..250 {
+            tracker.record(Path::new("/f"), Some(b"old\n"), b"new\n");
+        }
+        let changes = tracker.take(Path::new("/project"));
+        assert_eq!((changes[0].added, changes[0].removed), (250, 250));
+        assert_eq!(changes[0].diff.matches("+new\n").count(), 100);
+        assert_eq!(changes[0].diff.matches("-old\n").count(), 100);
+        assert!(changes[0].diff.ends_with("… 300 more lines\n"));
+        let text = "line\n".repeat(250);
+        tracker.record(Path::new("/f"), None, text.as_bytes());
+        tracker.record(Path::new("/f"), Some(text.as_bytes()), b"");
+        let change = &tracker.take(Path::new("/project"))[0];
+        assert_eq!(
+            (change.added, change.removed, change.created),
+            (250, 250, true)
+        );
+        assert!(change.diff.ends_with("… 300 more lines\n"));
+    }
+    #[test]
+    fn long_utf8_diff_respects_byte_bound_with_marker() {
+        let original = "界".repeat(20000);
+        let (_, _, text) = preview(original.as_bytes(), b"replacement");
+        assert!(text.len() <= MAX_BYTES);
+        assert!(text.contains('…'));
     }
 }

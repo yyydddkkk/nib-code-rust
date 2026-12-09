@@ -579,6 +579,15 @@ fn interactive_tui(
                         break;
                     }
                 }
+                tui::Command::Undo => {
+                    worker_cancel.store(false, Ordering::Release);
+                    let text = session
+                        .undo(&worker_cancel)
+                        .unwrap_or_else(|error| format!("Undo failed: {error:#}"));
+                    if events.send(tui::Event::UndoResult(text)).is_err() {
+                        break;
+                    }
+                }
                 tui::Command::Quit => break,
                 tui::Command::Cancel => {}
             }
@@ -711,6 +720,10 @@ fn interactive(
         cancel.store(false, Ordering::Release);
         match line.trim_end_matches(['\r', '\n']) {
             "/quit" => break,
+            "/undo" => match session.undo(&cancel) {
+                Ok(text) => eprintln!("{}", terminal_text(&text)),
+                Err(error) => eprintln!("Undo failed: {error:#}"),
+            },
             "/status" => {
                 for line in session.status_lines() {
                     eprintln!("{}", terminal_text(&line));
@@ -801,11 +814,12 @@ fn interactive(
                     eprintln!("Error: {error:#}");
                 }
             }
-            s => match session.turn(s.into(), &cancel, &mut TurnStats::default(), |event| {
-                if let SessionEvent::RunEnd { result, .. } = event {
-                    show_run(result);
-                }
-            }) {
+            s => match session.turn(
+                s.into(),
+                &cancel,
+                &mut TurnStats::default(),
+                show_session_event,
+            ) {
                 Ok(answer) => println!("{}", terminal_text(&answer)),
                 Err(error) => eprintln!("Error: {error:#}"),
             },
@@ -847,9 +861,10 @@ fn json_event(event: SessionEvent<'_>, effort: &str) {
             result,
             output,
             tool_summary,
+            changes,
         } => {
             emit(
-                json!({"run_end": {"ok": result.ok, "output": output, "changes": [], "tool_summary": tool_summary}}),
+                json!({"run_end": {"ok": result.ok, "output": output, "changes": changes, "tool_summary": tool_summary}}),
             );
         }
         SessionEvent::Usage(usage) => emit(json!({"usage": usage})),
@@ -859,7 +874,20 @@ fn json_event(event: SessionEvent<'_>, effort: &str) {
 
 fn show_session_event(event: SessionEvent<'_>) {
     match event {
-        SessionEvent::RunEnd { result, .. } => show_run(result),
+        SessionEvent::RunEnd {
+            result, changes, ..
+        } => {
+            show_run(result);
+            for change in changes {
+                eprintln!(
+                    "{} {} +{} −{}",
+                    if change.created { "created" } else { "changed" },
+                    terminal_text(&change.path.to_string_lossy()),
+                    change.added,
+                    change.removed
+                );
+            }
+        }
         SessionEvent::Notice(text) => eprintln!("{text}"),
         _ => {}
     }

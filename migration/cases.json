@@ -2578,8 +2578,13 @@
       "reference": "tests/test_session.py",
       "owner": "session-context",
       "due": "files",
-      "tests": [],
-      "note": "Actual tool read of archived output and known exact recovery evidence, later explicit host bindings."
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_compaction_archive_is_readable_without_granting_write_access"
+        }
+      ],
+      "note": "Actual compaction of prior committed tool result, explicit current Session artifact read-only capability, middle marker recovered via JS; attempted overwrite denied."
     },
     {
       "id": "session.compact-background-source-and-fork",
@@ -2751,8 +2756,29 @@
       "reference": "tests/test_session.py",
       "owner": "session-context",
       "due": "files",
-      "tests": [],
-      "note": "Host file operations, diff and byte observations."
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_full_js_read_bytes_and_actual_run_summary"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_multi_run_accounting_and_summary_overflow"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_actual_mutation_changes_summary_and_workspace_limits"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_failed_script_reports_confirmed_changes_not_source_guesses"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_js_round_trip_and_default_pagination"
+        }
+      ],
+      "note": "Actual two 48,030-byte results, total 96,060, 12-byte output, per-Run/Step metrics, real changes and failed-script summary, full JS values, 200-call cap."
     },
     {
       "id": "session.child-progress-fork-and-cancellation",
@@ -3378,8 +3404,17 @@
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "files",
-      "tests": [],
-      "note": "Original file tool scope/errors and denied outside writes."
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_actual_mutation_changes_summary_and_workspace_limits"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_protected_store_and_aliases_are_not_searchable"
+        }
+      ],
+      "note": "Actual JS read/write/edit refusal outside explicit workspace and credential protections; no file effect. Configurable platform policy remains platform-process."
     },
     {
       "id": "sandbox.test_background_bash_is_sandboxed",
@@ -3418,8 +3453,21 @@
       "reference": "src/session/prompt.zig",
       "owner": "session-context",
       "due": "files",
-      "tests": [],
-      "note": "Advertise real file/search API descriptions and read/write guidance, full values remain in JS."
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_full_js_read_bytes_and_actual_run_summary"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_run_cwd_scopes_file_paths_and_keeps_changes_relative_to_session"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_protected_store_and_aliases_are_not_searchable"
+        }
+      ],
+      "note": "Actual file/search/timer capability descriptions and Run cwd, complete JS results; no ambient process/network advertised."
     },
     {
       "id": "session.prompt-process-tools-guidance",
@@ -3428,6 +3476,385 @@
       "due": "platform-process",
       "tests": [],
       "note": "Real process capability descriptions, no-shell-search patch and scope boundary only once implemented."
+    },
+    {
+      "id": "files.read-pagination-and-size",
+      "reference": "src/tools/files.zig",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_pagination_and_tail"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_size_boundary"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_js_round_trip_and_default_pagination"
+        },
+        {
+          "path": "src/tools/files/read.rs",
+          "symbol": "streaming_pages_match_whole_file_slices_across_utf8_and_long_lines"
+        },
+        {
+          "path": "src/tools/files/read.rs",
+          "symbol": "known_size_page_stops_after_bounded_lookahead"
+        },
+        {
+          "path": "src/tools/files/read.rs",
+          "symbol": "unknown_size_stream_is_checked_even_for_small_or_empty_page"
+        }
+      ],
+      "note": "Exact CRLF/UTF8/long-line and 4,401-line JS reconstruction, zero/beyond/tail pages, inclusive size cap and unknown-size full scan."
+    },
+    {
+      "id": "files.read-version-consistency",
+      "reference": "src/tools/files.zig",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "src/tools/files.rs",
+          "symbol": "read_verification_detects_growth_truncation_and_same_size_changes"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_external_change_refuses_stale_write_and_exact_edit_refreshes_observation"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_stale_write_and_observation_survives_run_boundaries"
+        }
+      ],
+      "note": "File version verification on growth/truncate/same-size; actual independent nib process intervenes, stale overwrite refuses, exact edit refreshes."
+    },
+    {
+      "id": "files.read-coverage",
+      "reference": "src/tools/read_coverage.zig",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_write_warns_once_after_an_incomplete_read"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_write_only_warns_for_incomplete_coverage_in_its_own_run"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_coverage_does_not_merge_across_file_versions"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_tail_only_read_records_incomplete_coverage"
+        }
+      ],
+      "note": "Versioned coverage intervals, gap closure, tail-only warning, no cross-Run warning, warning once after overwrite."
+    },
+    {
+      "id": "files.atomic-replacement",
+      "reference": "src/tools/atomic_file.zig",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_unseen_write_permissions_symlinks_and_hardlinks"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_atomic_replace_resolves_dangling_links_and_refuses_invalid_parents"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_atomic_replace_never_exposes_partial_bytes"
+        }
+      ],
+      "note": "Actual atomic readers, permissions/inodes, alias/hardlink semantics, dangling/absolute symlink and invalid parent cleanup."
+    },
+    {
+      "id": "files.file-locks-and-cancellation",
+      "reference": "tests/test_files.py",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_cross_process_edits_coordinate_aliases_and_symlinks"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_actual_lock_wait_is_interruptible_for_read_edit_write"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_independent_file_workers_progress_while_another_path_is_locked"
+        },
+        {
+          "path": "tests/file_workflows.rs",
+          "symbol": "lock_wait_is_cancelable_and_preserves_inode"
+        }
+      ],
+      "note": "Shared canonical lock inode across processes, actual SIGTERM for read/edit/write, independent worker progress while another file is locked."
+    },
+    {
+      "id": "files.observation-ownership",
+      "reference": "src/tools/file_state.zig",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "tests/file_workflows.rs",
+          "symbol": "observations_transfer_without_joining_run_coverage"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_external_change_refuses_stale_write_and_exact_edit_refreshes_observation"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_stale_write_and_observation_survives_run_boundaries"
+        }
+      ],
+      "note": "Session-owned observations independent from Run read coverage; actual independent Sessions, owned transfer for later child integration."
+    },
+    {
+      "id": "files.stale-after-shell",
+      "reference": "tests/test_files.py",
+      "owner": "files",
+      "due": "platform-process",
+      "tests": [],
+      "note": "Original stale write after same-size Bash mutation requires actual process capability; current separate nib mutation validates same file-state contract without shell."
+    },
+    {
+      "id": "files.credential-and-scope",
+      "reference": "src/tools/files.zig",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_protected_store_and_aliases_are_not_searchable"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_actual_mutation_changes_summary_and_workspace_limits"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_run_cwd_scopes_file_paths_and_keeps_changes_relative_to_session"
+        }
+      ],
+      "note": "Explicit root, protected store aliases, local scoped cwd and readonly archived output. Platform-dependent writable-root mode and sibling worktrees remain platform-process."
+    },
+    {
+      "id": "files.search-and-regexp",
+      "reference": "src/tools/search.zig",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_search_and_boundaries"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_protected_store_and_aliases_are_not_searchable"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_grep_json_quoted_invalid_pattern_and_final_utf8_match"
+        }
+      ],
+      "note": "Actual JS RegExp mapping and explicit ignore_case, protected files/search, glob ignore rules, binary skip, byte columns/context, bounded UTF8 snippets and diagnostics. Rust linear-time regex engine retained."
+    },
+    {
+      "id": "files.diff-and-changes",
+      "reference": "src/tools/changes.zig",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_exact_edit_and_attribution"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_actual_mutation_changes_summary_and_workspace_limits"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_failed_script_reports_confirmed_changes_not_source_guesses"
+        },
+        {
+          "path": "src/tools/files/diff.rs",
+          "symbol": "cumulative_preview_bounds_lines_and_keeps_total_changes"
+        },
+        {
+          "path": "src/tools/files/diff.rs",
+          "symbol": "long_utf8_diff_respects_byte_bound_with_marker"
+        }
+      ],
+      "note": "Actual cumulative edits/reversals, empty creation, no-op/external attribution, first-seen order and exact 200-line truncation totals, bounded bytes; confirmed changes on failure."
+    },
+    {
+      "id": "files.undo-turn-history",
+      "reference": "tests/test_undo.py",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_undo_files_and_conflict"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_undo_is_turn_scoped_private_and_restores_created_file"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_actual_undo_conflict_is_atomic_and_resume_has_no_old_undo"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_canceled_turn_keeps_undo_for_confirmed_edit"
+        },
+        {
+          "path": "tests/file_workflows.rs",
+          "symbol": "latest_eight_edited_turns_are_retained_and_empty_turns_do_not_evict"
+        }
+      ],
+      "note": "In-process edited Turn history, first snapshot, binary/Unicode/created-file undo, conflicts all-or-none, private intent/result messages, resume starts fresh, canceled actual Turn retains undo."
+    },
+    {
+      "id": "files.undo-storage-and-limits",
+      "reference": "src/tools/undo.zig",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_undo_large_original_does_not_block_write"
+        },
+        {
+          "path": "tests/file_workflows.rs",
+          "symbol": "undo_path_limit_and_interference_are_barriers"
+        },
+        {
+          "path": "tests/file_workflows.rs",
+          "symbol": "unavailable_snapshot_storage_is_a_barrier_but_does_not_block_file_effects"
+        },
+        {
+          "path": "src/tools/undo/mod.rs",
+          "symbol": "snapshot_byte_limit_keeps_exact_64_mib_boundary"
+        },
+        {
+          "path": "src/tools/undo/mod.rs",
+          "symbol": "oversized_new_content_is_an_explicit_undo_barrier"
+        }
+      ],
+      "note": "256 path/64 MiB/16 MiB pre/post limits, snapshot failure remains a barrier and does not block write or edit, within-Turn interference."
+    },
+    {
+      "id": "files.undo-pty-commands",
+      "reference": "tests/test_undo.py",
+      "owner": "files",
+      "due": "tui",
+      "tests": [
+        {
+          "path": "src/tui.rs",
+          "symbol": "session_commands_never_queue_and_switch_waits_for_ack"
+        }
+      ],
+      "note": "Native PTY command/status/undo busy and cancellation transcript assertions remain with TUI. Idle/busy dispatch already exercised at UI model seam and file core/line integration."
+    },
+    {
+      "id": "files.undo-agents",
+      "reference": "tests/test_undo.py",
+      "owner": "files",
+      "due": "background",
+      "tests": [],
+      "note": "Original delegated/child/background mutation and shared Turn snapshot ownership requires actual child/background engine; local snapshot limit/storage behavior verified separately."
+    },
+    {
+      "id": "files.undo-limits_do_not_block_child_writes",
+      "reference": "tests/test_undo.py",
+      "owner": "files",
+      "due": "background",
+      "tests": [],
+      "note": "Original delegated/child/background mutation and shared Turn snapshot ownership requires actual child/background engine; local snapshot limit/storage behavior verified separately."
+    },
+    {
+      "id": "files.undo-unwritable_snapshots_do_not_block_child_writes",
+      "reference": "tests/test_undo.py",
+      "owner": "files",
+      "due": "background",
+      "tests": [],
+      "note": "Original delegated/child/background mutation and shared Turn snapshot ownership requires actual child/background engine; local snapshot limit/storage behavior verified separately."
+    },
+    {
+      "id": "files.undo-background_agent",
+      "reference": "tests/test_undo.py",
+      "owner": "files",
+      "due": "background",
+      "tests": [],
+      "note": "Original delegated/child/background mutation and shared Turn snapshot ownership requires actual child/background engine; local snapshot limit/storage behavior verified separately."
+    },
+    {
+      "id": "files.host-capture-and-budget",
+      "reference": "tests/test_limits.py",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_actual_file_call_record_and_offline_replay"
+        },
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_recorded_file_output_preserves_payload_budget_and_replays"
+        }
+      ],
+      "note": "Actual canonical read rows, full hashes, committed identity, offline recorded bytes after external mutation, 16 KiB host-output artifact and countdown match. Full host replay recovery/concurrency remain replay-images/background."
+    },
+    {
+      "id": "files.host-owned-argument-bound",
+      "reference": "src/sandbox.zig",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "src/sandbox/tests.rs",
+          "symbol": "pending_owned_arguments_are_bounded_outside_engine_heap"
+        }
+      ],
+      "note": "Explicit Rust-owned queued argument bound now that file capabilities are installed; rejects before dispatch without losing earlier call result."
+    },
+    {
+      "id": "files.read-benchmark-artifact",
+      "reference": "scripts/bench_read.py",
+      "owner": "files",
+      "due": "files",
+      "tests": [
+        {
+          "path": "tests/parity/test_files.py",
+          "symbol": "test_native_read_benchmark_smoke"
+        }
+      ],
+      "note": "Native Linux hot-page smoke uses original 15 MiB fixture, early and late offsets, real loopback model/Run/file service, GNU time and mincore; no matched performance claim."
+    },
+    {
+      "id": "files.read-benchmark-matched",
+      "reference": "scripts/bench_read.py",
+      "owner": "files",
+      "due": "final-parity",
+      "tests": [],
+      "note": "Pinned hot/cold 20 repetitions per binary and offset with matched full Release binaries and native disk residency checks."
     }
   ]
 }

@@ -497,8 +497,8 @@ impl ChatCompletions {
         let summary_tokens = mode.summary_tokens();
         let tool = json!({
             "name": "run",
-            "description": "Evaluate JavaScript in a fresh isolated runtime. Only pure computation and console.log are available; no host files, shell, or network. Return the last expression or log results.",
-            "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"], "additionalProperties": false}
+            "description": "Evaluate JavaScript in a fresh runtime with explicitly scoped workspace file tools, top-level await, and console.log. No shell or network access. Return the last expression or log results.",
+            "parameters": {"type": "object", "properties": {"code": {"type": "string"}, "cwd": {"type":"string"}}, "required": ["code"], "additionalProperties": false}
         });
         let rerun = json!({
             "name":"rerun",

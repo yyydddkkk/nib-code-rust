@@ -133,7 +133,7 @@ fn omitted_lines(text: &str, start: usize, end: usize) -> String {
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
-pub(super) struct Capture {
+pub(crate) struct Capture {
     pub full: String,
     pub bytes: usize,
     pub full_truncated: bool,

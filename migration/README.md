@@ -19,7 +19,7 @@ python3 scripts/migrate.py next
 python3 scripts/migrate.py check
 ```
 
-The check requires the slice's actual parity test file, runs format, Clippy, all Rust unit tests, a debug build, existing black-box tests and every previously accepted parity gate. On Linux, the provider streaming gate additionally runs the opt-in native pending TCP cancellation test. The sandbox gate builds the two native benchmark examples and validates their smoke artifacts. The CLI/release gate uses a separately built Release binary for its archive validation; other gates retain the Debug binary. A failure stops the iteration; no progress is recorded. Review the diff and reference assertions, then explicitly accept:
+The check requires the slice's actual parity test file, runs format, Clippy, all Rust unit tests, a debug build, existing black-box tests and every previously accepted parity gate. On Linux, the provider streaming gate additionally runs the opt-in native pending TCP cancellation test. The sandbox gate builds the two native benchmark examples and validates their smoke artifacts. The files gate builds the independent file workflow driver and also exercises actual Session file tools; on Linux it validates the native read benchmark hot-page fixture. The CLI/release gate uses a separately built Release binary for its archive validation; other gates retain the Debug binary. A failure stops the iteration; no progress is recorded. Review the diff and reference assertions, then explicitly accept:
 
 ```sh
 python3 scripts/migrate.py accept --review 'Specific evidence from review and tests'

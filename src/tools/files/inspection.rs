@@ -50,7 +50,7 @@ pub fn read_page(paths: &WorkspacePaths, file: &Path, options: ReadOptions) -> R
         "tail cannot be combined with offset or limit"
     );
     let bytes = snapshot(paths, file)?;
-    Ok(read::page(bytes.as_slice(), options)?.0)
+    Ok(read::page(bytes.as_slice(), options, true)?.0)
 }
 
 #[derive(Debug, Serialize)]

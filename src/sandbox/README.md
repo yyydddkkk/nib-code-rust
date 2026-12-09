@@ -27,13 +27,14 @@ The migration ledger, not this handoff, records acceptance.
   Timer arguments are checked without coercion; waits do not reset the JS
   budget or take worker slots. Rejected top-level scripts discard pending
   timers while draining ordinary mock calls.
-- The explicit capability interface is deliberately still private: production
-  pure Runs install an empty frozen tools object, while isolated tests and
-  opt-in benchmarks supply harmless mock capabilities. Neither workspace
-  files, process execution, network access, credentials, module loading nor
-  the benchmark acknowledgement bridge are exposed to production scripts.
-  The later owning slices must install only reviewed capabilities. In
-  particular, QuickJS alone is not an OS security boundary.
+- The explicit capability interface remains private. Standalone diagnostic
+  JS installs an empty frozen tools object. Session Runs now bind the
+  caller's explicit workspace scope and expose read/write/edit/glob/grep
+  plus the independent sleep timer. Isolated mock tests and opt-in
+  benchmarks supply their own capabilities. No ambient shell, network,
+  credential, module-loading or benchmark bridge is exposed to Session JS.
+  File calls use canonical path authority, per-path locks and owned
+  results; the later platform-process slice owns OS isolation.
 - Call observations retain the first 200 creation indices, dispatch status,
   settlement sequence, relative timings, success/error and bytes. The total
   byte tally includes full delivered data and admitted rejections, not
@@ -84,7 +85,8 @@ files/platform-process owners.
 - New pure records use output policy 3 (canonical textual preview and source
   diagnostics). Policies 0 and 2 retain old native envelope comparison and
   private replay behavior. Pure replay compares exact captured data, terminal
-  state, bounded text and metadata; it never opens or recreates output
+  state, bounded text and metadata, including whether the original pure Run
+  had the file capability names. It never opens or recreates output
   artifacts. Replacement scripts do not claim a match. Date/random accesses
   are flagged; historical time/random samples and exact interruption points
   are not captured.
@@ -93,9 +95,13 @@ files/platform-process owners.
   complete SHA-256, success aliases, a 1 MiB UTF-8 prefix bound and an
   incomplete footer. Disabled capture does not parse/hash/copy results.
   Serialization failure rolls back the partial row and disables capture.
-  The caller owns durable append/recovery and must not retain hashes from
-  uncommitted or failed recording batches. The existing pure footer path
-  does not pretend to record host calls.
+  Session file Runs now use this actual capture path. Newly recorded host
+  footers carry the committed Run identity and policy 3; retained aliases
+  span the current Step and the main log commits before sidecar append.
+  Offline virtual replay of native file rows uses the same bounded
+  formatter, without opening original files or output artifacts. Durable
+  Session-wide hash restoration, background flush and complete virtual
+  replay edge cases still belong to their explicit later owners.
 - `examples/bench_record.rs` measures the actual canonical capture buffer's
   time, allocations, bytes, reallocations and hash across the pinned 16
   configurations. `examples/bench_scheduler.rs` emits actual queue, thread,
@@ -107,10 +113,12 @@ files/platform-process owners.
 
 ## Downstream integration
 
-- **Files:** install explicitly scoped file/search/undo capabilities using
-  owned result bytes, not previews. Resolve all file access against the
-  validated Run cwd and the actual workspace permission policy, then
-  collect changes/read observations on delivery.
+- **Files (integrated):** Run files are scoped by explicit workspace/cwd,
+  share Session observations and a Turn undo store, and retain independent
+  per-Run page coverage and diff tracking. The current root boundary is
+  intentionally narrower than the reference's configurable OS policy.
+  Current-Session content-addressed output artifacts have a separate narrow
+  read-only authority; no broader state directory access is granted.
 - **Platform/process:** enforce OS/user-control and cleanup outside QuickJS.
   Workers must observe cancellation and never outlive their scope. Derive
   completion summaries from actual process/file effects, not source text.

@@ -45,6 +45,7 @@ pub enum Event {
     ModelSelected(Result<ModelSelection, String>),
     SessionsListed(Result<Vec<crate::session::log::SessionChoice>, String>),
     Status(Vec<String>),
+    UndoResult(String),
     SessionSelected(Result<Option<SessionSelection>, String>),
     /// Supplied by the future Session prediction service, never requested by UI.
     #[allow(dead_code)]
@@ -412,6 +413,7 @@ impl Model {
             | Event::ModelSelected(_)
             | Event::SessionsListed(_)
             | Event::Status(_)
+            | Event::UndoResult(_)
             | Event::SessionSelected(_) => {}
             Event::End(result) => {
                 match result {
@@ -701,6 +703,7 @@ mod tests {
             result: &result,
             output: &content,
             tool_summary: &serde_json::Value::Null,
+            changes: &[],
         }) else {
             panic!("missing Run preview")
         };

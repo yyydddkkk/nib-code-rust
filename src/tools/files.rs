@@ -17,7 +17,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
@@ -53,25 +53,56 @@ pub struct Workspace {
 }
 impl Workspace {
     /// State directory is explicitly authorized for internal lock files, not user file access.
-    pub fn new(root: &Path, state: &Path, denied: &[PathBuf]) -> Result<Self> {
+    pub fn new(root: &Path, state: &Path, denied: &[PathBuf]) -> Result<Arc<Self>> {
         ensure!(state.is_absolute(), "state directory must be absolute");
         fs::create_dir_all(state)?;
         let state = state.canonicalize()?;
         let mut denied = denied.to_vec();
         denied.push(state.clone());
-        let paths = WorkspacePaths::new(root, &denied)?;
         ensure!(
-            !paths.root().starts_with(&state),
+            !root.canonicalize()?.starts_with(&state),
             "state directory contains workspace"
         );
-        let locks = state.join("locks");
-        fs::create_dir_all(&locks)?;
-        ensure!(locks.canonicalize()? == locks, "invalid lock directory");
-        Ok(Self {
+        Self::with_locks(root, &state.join("locks"), &denied)
+    }
+
+    pub fn with_locks(root: &Path, locks: &Path, denied: &[PathBuf]) -> Result<Arc<Self>> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(locks)?;
+        let resolved = locks.canonicalize()?;
+        ensure!(
+            fs::symlink_metadata(locks)?.is_dir()
+                && resolved
+                    == locks
+                        .parent()
+                        .ok_or_else(|| anyhow::anyhow!("missing lock parent"))?
+                        .canonicalize()?
+                        .join(
+                            locks
+                                .file_name()
+                                .ok_or_else(|| anyhow::anyhow!("invalid lock directory"))?
+                        ),
+            "invalid lock directory"
+        );
+        let locks = resolved;
+        let mut denied = denied.to_vec();
+        denied.push(locks.clone());
+        let paths = WorkspacePaths::new(root, &denied)?;
+        Ok(Arc::new(Self {
             paths,
             locks,
             seen: Mutex::default(),
-        })
+        }))
+    }
+
+    pub fn clear_observations(&self) {
+        self.seen.lock().unwrap().clear();
     }
     pub fn paths(&self) -> &WorkspacePaths {
         &self.paths
@@ -83,14 +114,15 @@ impl Workspace {
     pub fn import_observations(&self, observations: Observations) {
         self.seen.lock().unwrap().extend(observations);
     }
-    pub fn run<'a>(&'a self, cwd: &Path, cancel: &'a AtomicBool) -> Result<RunFiles<'a>> {
+    pub fn run(self: &Arc<Self>, cwd: &Path, cancel: Arc<AtomicBool>) -> Result<RunFiles> {
         let cwd = self.paths.directory(self.paths.root(), cwd)?;
         Ok(RunFiles {
-            workspace: self,
+            workspace: self.clone(),
             cwd,
             cancel,
-            coverage: HashMap::new(),
-            changes: diff::Tracker::default(),
+            coverage: Mutex::default(),
+            changes: Mutex::default(),
+            output_directory: None,
         })
     }
     pub(crate) fn lock(&self, path: &Path, cancel: &AtomicBool) -> Result<File> {
@@ -159,11 +191,15 @@ pub(crate) fn bounded_read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     (&file).take(limit + 1).read_to_end(&mut out)?;
     ensure!(out.len() as u64 <= limit, "StreamTooLong");
+    verify_unchanged(&file, path, &before)?;
+    Ok(out)
+}
+fn verify_unchanged(file: &File, path: &Path, before: &Version) -> Result<()> {
     ensure!(
-        Version::of(&file.metadata()?)? == before && Version::of(&fs::metadata(path)?)? == before,
+        Version::of(&file.metadata()?)? == *before && Version::of(&fs::metadata(path)?)? == *before,
         "FileChangedDuringRead"
     );
-    Ok(out)
+    Ok(())
 }
 pub(crate) fn replace(path: &Path, data: &[u8], current: Option<&Metadata>) -> Result<Version> {
     let parent = path
@@ -224,14 +260,15 @@ pub struct EditResult {
     pub replaced: usize,
 }
 
-pub struct RunFiles<'a> {
-    workspace: &'a Workspace,
+pub struct RunFiles {
+    workspace: Arc<Workspace>,
     cwd: PathBuf,
-    cancel: &'a AtomicBool,
-    coverage: HashMap<PathBuf, Coverage>,
-    changes: diff::Tracker,
+    cancel: Arc<AtomicBool>,
+    coverage: Mutex<HashMap<PathBuf, Coverage>>,
+    changes: Mutex<diff::Tracker>,
+    output_directory: Option<PathBuf>,
 }
-impl RunFiles<'_> {
+impl RunFiles {
     pub fn cwd(&self) -> &Path {
         &self.cwd
     }
@@ -239,33 +276,53 @@ impl RunFiles<'_> {
         self.workspace.paths()
     }
     pub fn cancellation(&self) -> &AtomicBool {
-        self.cancel
+        &self.cancel
     }
-    pub fn take_changes(&mut self) -> Vec<Change> {
-        self.changes.take(&self.cwd)
+    pub(crate) fn set_output_directory(&mut self, directory: Option<PathBuf>) {
+        self.output_directory = directory;
+    }
+    pub fn take_changes(&self) -> Vec<Change> {
+        self.changes
+            .lock()
+            .unwrap()
+            .take(self.workspace.paths.root())
     }
     fn resolve(&self, path: &Path) -> Result<PathBuf> {
         self.paths().resolve(&self.cwd, path)
     }
-    pub fn read(&mut self, path: &Path, options: ReadOptions) -> Result<Page> {
-        let path = self.resolve(path)?;
-        let _lock = self.workspace.lock(&path, self.cancel)?;
+    fn resolve_read(&self, path: &Path) -> Result<PathBuf> {
+        if let Some(dir) = &self.output_directory
+            && path.is_absolute()
+            && path.parent() == Some(dir.as_path())
+            && path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_suffix(".txt"))
+                .is_some_and(|name| name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            let resolved = path.canonicalize()?;
+            ensure!(resolved == path, "invalid recorded output path");
+            ensure!(metadata(&resolved)?.is_some(), "recorded output missing");
+            return Ok(resolved);
+        }
+        self.resolve(path)
+    }
+    pub fn read(&self, path: &Path, options: ReadOptions) -> Result<Page> {
+        let path = self.resolve_read(path)?;
+        let _lock = self.workspace.lock(&path, &self.cancel)?;
         ensure!(
-            self.resolve(&path)? == path,
+            self.resolve_read(&path)? == path,
             "path changed while waiting for lock"
         );
         ensure!(metadata(&path)?.is_some(), "file not found");
         let file = File::open(&path)?;
         let before = Version::of(&file.metadata()?)?;
         ensure!(before.size <= READ_LIMIT, "StreamTooLong");
-        let (page, first) = read::page(&file, options)?;
-        ensure!(
-            Version::of(&file.metadata()?)? == before
-                && Version::of(&fs::metadata(&path)?)? == before,
-            "FileChangedDuringRead"
-        );
+        let (page, first) = read::page(&file, options, before.size != 0)?;
+        verify_unchanged(&file, &path, &before)?;
         self.workspace.remember(&path, before.clone());
-        let entry = self.coverage.entry(path).or_insert_with(|| Coverage {
+        let mut coverage = self.coverage.lock().unwrap();
+        let entry = coverage.entry(path).or_insert_with(|| Coverage {
             version: before.clone(),
             spans: vec![],
         });
@@ -279,19 +336,19 @@ impl RunFiles<'_> {
         Ok(page)
     }
     pub fn edit(
-        &mut self,
+        &self,
         path: &Path,
         old: &str,
         new: &str,
         all: bool,
-        undo: Option<&mut UndoTurn>,
+        undo: Option<&Mutex<UndoTurn>>,
     ) -> Result<EditResult> {
         ensure!(
             !old.is_empty(),
             "old_text is empty; use write to create a file"
         );
         let path = self.resolve(path)?;
-        let _lock = self.workspace.lock(&path, self.cancel)?;
+        let _lock = self.workspace.lock(&path, &self.cancel)?;
         ensure!(
             self.resolve(&path)? == path,
             "path changed while waiting for lock"
@@ -328,19 +385,19 @@ impl RunFiles<'_> {
             metadata(&path)?.as_ref().map(Version::of).transpose()? == Some(version),
             "FileChangedDuringRead"
         );
-        check_cancel(self.cancel)?;
+        check_cancel(&self.cancel)?;
         let written = replace(&path, &after, Some(&current))?;
         self.record(&path, Some(&before), &after, undo, true, written);
         Ok(EditResult { replaced: count })
     }
     pub fn write(
-        &mut self,
+        &self,
         path: &Path,
         content: &str,
-        undo: Option<&mut UndoTurn>,
+        undo: Option<&Mutex<UndoTurn>>,
     ) -> Result<WriteResult> {
         let path = self.resolve(path)?;
-        let _lock = self.workspace.lock(&path, self.cancel)?;
+        let _lock = self.workspace.lock(&path, &self.cancel)?;
         ensure!(
             self.resolve(&path)? == path,
             "path changed while waiting for lock"
@@ -367,6 +424,8 @@ impl RunFiles<'_> {
         let warning = if before.as_ref().ok().and_then(|b| b.as_deref()) != Some(content.as_bytes())
             && version.as_ref().is_some_and(|v| {
                 self.coverage
+                    .lock()
+                    .unwrap()
                     .get(&path)
                     .is_some_and(|c| &c.version == v && !c.complete())
             }) {
@@ -380,7 +439,7 @@ impl RunFiles<'_> {
             metadata(&path)?.as_ref().map(Version::of).transpose()? == version,
             "FileChangedDuringRead"
         );
-        check_cancel(self.cancel)?;
+        check_cancel(&self.cancel)?;
         let written = replace(&path, content.as_bytes(), current.as_ref())?;
         let track = before.is_ok();
         self.record(
@@ -397,15 +456,16 @@ impl RunFiles<'_> {
         })
     }
     fn record(
-        &mut self,
+        &self,
         path: &Path,
         before: Option<&[u8]>,
         after: &[u8],
-        undo: Option<&mut UndoTurn>,
+        undo: Option<&Mutex<UndoTurn>>,
         track: bool,
         written: Version,
     ) {
         if let Some(turn) = undo {
+            let mut turn = turn.lock().unwrap();
             if track {
                 turn.record(path, before, after);
             } else {
@@ -413,10 +473,10 @@ impl RunFiles<'_> {
             }
         }
         if track {
-            self.changes.record(path, before, after);
+            self.changes.lock().unwrap().record(path, before, after);
         }
         self.workspace.remember(path, written);
-        self.coverage.remove(path);
+        self.coverage.lock().unwrap().remove(path);
     }
 }
 fn closest_line(data: &str, old: &str) -> Option<usize> {
@@ -435,4 +495,32 @@ fn closest_line(data: &str, old: &str) -> Option<usize> {
         }
     }
     partial
+}
+
+#[cfg(test)]
+mod consistency_tests {
+    use super::*;
+    #[test]
+    fn read_verification_detects_growth_truncation_and_same_size_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        for after in [b"more data".as_slice(), b"x", b"same"] {
+            fs::write(&path, b"data").unwrap();
+            let file = File::open(&path).unwrap();
+            let before = Version::of(&file.metadata().unwrap()).unwrap();
+            fs::write(&path, after).unwrap();
+            let writer = OpenOptions::new().write(true).open(&path).unwrap();
+            writer
+                .set_times(
+                    fs::FileTimes::new().set_modified(before.modified + Duration::from_secs(1)),
+                )
+                .unwrap();
+            assert!(
+                verify_unchanged(&file, &path, &before)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("FileChangedDuringRead")
+            );
+        }
+    }
 }

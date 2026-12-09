@@ -6,19 +6,25 @@ use crate::{
     sandbox,
 };
 use anyhow::{Result, bail, ensure};
+use nib::tools::{
+    files::{Change, Workspace},
+    undo::{UndoHistory, UndoTurn},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::HashSet,
     path::PathBuf,
+    rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
 };
 
-const SYSTEM: &str = "You are nib, a focused coding assistant. Help the user understand and improve code. You can use run for pure JavaScript computations; it has no access to the host. Use rerun with a completed Run's source reference and optional exact edits to run it again from the beginning. Do not claim to have read, changed or tested workspace files. Answer directly when no Run is needed.";
+const SYSTEM: &str = "You are nib, a focused coding assistant. Use run with fresh JavaScript and top-level await. Workspace files are available only through the named tools. No shell or network capability is installed. Use rerun with a completed Run's source reference and optional exact edits to run it again from the beginning. Do not claim unperformed changes or tests. Answer directly when no Run is needed.";
 
 pub fn validate_tuning(spec: &str) -> Result<()> {
     context::Tuning::resolve(context::Family::Unknown, spec).map(|_| ())
@@ -53,6 +59,38 @@ fn initial_history(
     Ok((header, messages, tuning, extensions))
 }
 
+fn workspace_for(home: &std::path::Path, cwd: &std::path::Path) -> Result<Arc<Workspace>> {
+    let home = std::path::absolute(home)?;
+    let root = cwd.canonicalize()?;
+    let mut denied = vec![
+        home.join("auth.json"),
+        home.join("config.toml"),
+        home.join("sessions"),
+        home.join("locks"),
+    ];
+    if let Some(user) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let user = PathBuf::from(user);
+        denied.push(user.join(".nib"));
+        denied.push(user.join(".codex").join("auth.json"));
+    }
+    if let Some(codex) = std::env::var_os("CODEX_HOME") {
+        denied.push(PathBuf::from(codex).join("auth.json"));
+    }
+    denied = denied
+        .into_iter()
+        .filter_map(|path| {
+            if path.starts_with(&root) {
+                Some(path)
+            } else {
+                path.canonicalize()
+                    .ok()
+                    .filter(|path| path.starts_with(&root))
+            }
+        })
+        .collect();
+    Workspace::with_locks(&root, &home.join("locks"), &denied)
+}
+
 pub struct Settings {
     pub home: PathBuf,
     pub cwd: PathBuf,
@@ -85,6 +123,8 @@ pub struct Session<P> {
     patch_spec: String,
     extensions: nib::extensions::Snapshot,
     context_source: Option<(PathBuf, PathBuf)>,
+    workspace: Option<Arc<Workspace>>,
+    undo: UndoHistory,
 }
 
 #[derive(Default)]
@@ -92,6 +132,7 @@ pub struct TurnStats {
     pub usage: Usage,
     pub steps: usize,
     pub timing: TurnTiming,
+    changed_paths: Vec<PathBuf>,
 }
 
 #[derive(Default, Serialize)]
@@ -113,6 +154,7 @@ pub enum SessionEvent<'a> {
         result: &'a sandbox::RunResult,
         output: &'a str,
         tool_summary: &'a Value,
+        changes: &'a [Change],
     },
     Usage(&'a Usage),
     Notice(&'a str),
@@ -220,6 +262,8 @@ impl<P: Provider> Session<P> {
             patch_spec: String::new(),
             extensions: Default::default(),
             context_source: None,
+            workspace: None,
+            undo: UndoHistory::default(),
         }
     }
 
@@ -228,6 +272,7 @@ impl<P: Provider> Session<P> {
         settings: Settings,
         resumed: Option<(log::Log, Vec<Message>)>,
     ) -> Result<Self> {
+        let workspace = workspace_for(&settings.home, &settings.cwd)?;
         let (log, mut messages, tuning, extensions) = if let Some((log, messages)) = resumed {
             let tuning = context::Tuning::from_log(&log.header["tuning"]);
             let extensions = context::restore_extensions(&log.header)?;
@@ -256,6 +301,8 @@ impl<P: Provider> Session<P> {
             patch_spec: settings.patches_off,
             extensions,
             context_source: Some((settings.home, settings.cwd)),
+            workspace: Some(workspace),
+            undo: UndoHistory::default(),
         })
     }
 
@@ -300,7 +347,7 @@ impl<P: Provider> Session<P> {
             self.extensions.indexed.len(),
             self.extensions.skills.len()
         ));
-        lines.push("Sandbox: pure JavaScript · host capabilities unavailable".into());
+        lines.push("Sandbox: workspace file tools · process and network unavailable".into());
         lines
     }
 
@@ -406,8 +453,64 @@ impl<P: Provider> Session<P> {
             }
         }
         self.messages.truncate(1);
+        self.undo = UndoHistory::default();
+        if let Some(workspace) = &self.workspace {
+            workspace.clear_observations();
+        }
         self.compact_backoff = 0;
         self.context_tokens = context::Estimator::new(&self.provider).estimate(&self.messages);
+        Ok(())
+    }
+
+    pub fn undo(&mut self, cancel: &AtomicBool) -> Result<String> {
+        let workspace = self
+            .workspace
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("No workspace"))?;
+        self.commit_undo_message("[undo requested] File restoration may follow. Re-read affected files before continuing.".into())?;
+        let result = self.undo.undo(&workspace, cancel)?;
+        let mut text = if !result.skipped.is_empty() {
+            "Undo refused; no files changed. Resolve conflicts before retrying.".to_owned()
+        } else if let Some(reason) = result.reason {
+            if reason.starts_with("Nothing to undo") {
+                reason.into()
+            } else {
+                format!(
+                    "Undo refused; no files changed: {reason}. This Turn cannot be fully undone; earlier Turns cannot be undone across it."
+                )
+            }
+        } else {
+            "[undo] Restoring files to their contents before the latest edited Turn. Re-read listed files before continuing.".to_owned()
+        };
+        for (label, paths) in [
+            ("restored", &result.restored),
+            ("deleted", &result.deleted),
+            (
+                "skipped (external change or incomplete snapshot)",
+                &result.skipped,
+            ),
+            ("failed", &result.failed),
+        ] {
+            for path in paths {
+                text.push_str(&format!("\n{label}: {}", path.display()));
+            }
+        }
+        self.commit_undo_message(text.clone())?;
+        Ok(text)
+    }
+
+    fn commit_undo_message(&mut self, content: String) -> Result<()> {
+        let from = self.messages.len();
+        self.messages.push(Message::User {
+            content: content.clone(),
+            images: vec![],
+        });
+        let tokens = context::Estimator::new(&self.provider).estimate(&self.messages);
+        if let Some(log)=&mut self.log && let Err(error)=log.append(json!({"from":from,"messages":[{"role":"user","content":content,"source":"undo"}],"context_tokens":tokens})) {
+            self.messages.pop();
+            return Err(error);
+        }
+        self.context_tokens = tokens;
         Ok(())
     }
 
@@ -434,6 +537,9 @@ impl<P: Provider> Session<P> {
                     {
                         message["run_ok"] = run["ok"].clone();
                         message["tool_summary"] = run["tool_summary"].clone();
+                        if let Some(count) = run.get("changed_files") {
+                            message["run_changed_files"] = count.clone();
+                        }
                         for key in ["executed_source", "run_cwd"] {
                             if let Some(value) = run.get(key) {
                                 message[key] = value.clone();
@@ -507,8 +613,54 @@ impl<P: Provider> Session<P> {
             content: context::turn_budget_text(system, self.max_steps, &prompt),
             images,
         });
-        let result = self.steps(cancel, stats, &mut committed, &mut on_event);
+        let undo = self.log.as_ref().map(|log| {
+            let directory = log.directory.join(format!("{}.undo", log.id));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            let _ = builder.create(&directory);
+            Arc::new(Mutex::new(UndoTurn::new(&directory)))
+        });
+        let result = self.steps(cancel, stats, &mut committed, &mut on_event, undo.as_ref());
+        if let Some(undo) = undo {
+            let turn = Arc::try_unwrap(undo)
+                .ok()
+                .expect("Run workers released Turn undo scope")
+                .into_inner()
+                .unwrap();
+            if self.undo.finish(turn) {
+                on_event(SessionEvent::Notice(
+                    "This Turn has no complete undo record; /undo cannot cross it.",
+                ));
+            }
+        }
         if result.is_err() {
+            if !stats.changed_paths.is_empty() {
+                let paths = stats
+                    .changed_paths
+                    .iter()
+                    .take(8)
+                    .map(|path| path.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let more = stats.changed_paths.len().saturating_sub(8);
+                on_event(SessionEvent::Notice(&format!(
+                    "{} · edited: {paths}{} · /undo to revert edit/write · type continue to resume",
+                    if cancel.load(Ordering::Acquire) {
+                        "Canceled"
+                    } else {
+                        "Turn failed"
+                    },
+                    if more > 0 {
+                        format!(", {more} more")
+                    } else {
+                        String::new()
+                    }
+                )));
+            }
             self.messages.truncate(committed);
             self.context_tokens = self.log.as_ref().map_or_else(
                 || context::Estimator::new(&self.provider).estimate(&self.messages),
@@ -748,6 +900,7 @@ impl<P: Provider> Session<P> {
         stats: &mut TurnStats,
         committed: &mut usize,
         on_event: &mut impl FnMut(SessionEvent<'_>),
+        undo: Option<&Arc<Mutex<UndoTurn>>>,
     ) -> Result<String> {
         let mut seen = HashSet::new();
         for n in 1..=self.max_steps.unwrap_or(usize::MAX) {
@@ -849,9 +1002,24 @@ impl<P: Provider> Session<P> {
             };
             let step = self.log.as_ref().map_or(0, |log| log.ordinal + 1);
             let mut recorded = Vec::new();
+            let host_recorder = recording_id
+                .as_ref()
+                .map(|_| Rc::new(RefCell::new(sandbox::record::Recorder::new(true))));
             for (index, call) in tool_calls.iter().enumerate() {
                 ensure!(!cancel.load(Ordering::Acquire), "Canceled");
-                let resolved = resolve_run(call, self.log.as_ref())?;
+                let mut resolved = resolve_run(call, self.log.as_ref())?;
+                if let (Ok(run), Some(workspace)) = (&resolved, &self.workspace)
+                    && let Some(cwd) = &run.cwd
+                    && workspace
+                        .paths()
+                        .directory(workspace.paths().root(), std::path::Path::new(cwd))
+                        .is_err()
+                {
+                    resolved = Err(format!(
+                        "error: cannot use Run cwd {}: outside authorized workspace",
+                        json!(cwd)
+                    ));
+                }
                 let mut source = None;
                 if let Ok(run) = &resolved {
                     let mut row = json!({"step":step,"run":index,"code":run.code,
@@ -870,14 +1038,65 @@ impl<P: Provider> Session<P> {
                 }
                 let run_start = Instant::now();
                 let start_ms = recording_id.as_ref().map(|_| log::now_ms());
-                let (mut result, owned) = execute(
-                    resolved
-                        .as_ref()
-                        .map(|run| run.code.as_str())
-                        .map_err(String::as_str),
-                    cancel.clone(),
-                    self.run_output_bytes,
-                );
+                let run_recorder = host_recorder
+                    .as_ref()
+                    .filter(|_| recording_id.is_some())
+                    .cloned();
+                if let Some(recorder) = &run_recorder {
+                    recorder.borrow_mut().begin(step, index);
+                }
+                let (mut result, owned, changes) =
+                    if let (Ok(run), Some(workspace)) = (&resolved, &self.workspace) {
+                        let output_directory = self
+                            .log
+                            .as_ref()
+                            .map(log::Log::output_directory)
+                            .transpose()?;
+                        let files = sandbox::run_files(
+                            &run.code,
+                            cancel.clone(),
+                            workspace,
+                            std::path::Path::new(run.cwd.as_deref().unwrap_or(".")),
+                            undo.cloned(),
+                            run_recorder.clone(),
+                            output_directory,
+                        )?;
+                        let preview = files
+                            .record
+                            .session_preview(self.run_output_bytes, None)
+                            .expect("unreferenced preview");
+                        (preview, Some(files.record), files.changes)
+                    } else {
+                        let (result, owned) = execute(
+                            resolved
+                                .as_ref()
+                                .map(|run| run.code.as_str())
+                                .map_err(String::as_str),
+                            cancel.clone(),
+                            self.run_output_bytes,
+                        );
+                        (result, owned, Vec::new())
+                    };
+                let completion_summary = if result.ok {
+                    None
+                } else {
+                    sandbox::completion_summary(&changes)
+                }
+                .filter(|text| text.len() <= self.run_output_bytes / 3);
+                for change in &changes {
+                    if !stats.changed_paths.contains(&change.path) {
+                        stats.changed_paths.push(change.path.clone());
+                    }
+                }
+                let preview_budget = self.run_output_bytes
+                    - completion_summary.as_ref().map_or(0, |text| text.len() + 1);
+                if completion_summary.is_some()
+                    && let Some(owned) = &owned
+                {
+                    result = owned
+                        .session_preview(preview_budget, None)
+                        .expect("unreferenced preview");
+                }
                 if let (Some(log), Some(owned)) = (&self.log, &owned)
                     && owned.needs_archive(&result)
                 {
@@ -892,8 +1111,7 @@ impl<P: Provider> Session<P> {
                             "full output"
                         };
                         let reference = format!("[{label}: {}]", path.display());
-                        let Some(preview) =
-                            owned.session_preview(self.run_output_bytes, Some(&reference))
+                        let Some(preview) = owned.session_preview(preview_budget, Some(&reference))
                         else {
                             return Ok(None);
                         };
@@ -911,6 +1129,9 @@ impl<P: Provider> Session<P> {
                     .as_ref()
                     .is_some_and(|record| *record.end() == sandbox::End::Error);
                 let mut content = result.session_display(owned.is_some() && !result.ok);
+                if let Some(summary) = &completion_summary {
+                    content = format!("{summary}\n{content}");
+                }
                 if let (Some(log), Some(source)) = (&mut self.log, &mut source) {
                     source["failed"] = json!(failed);
                     log.append(json!({"source":source}))?;
@@ -946,8 +1167,15 @@ impl<P: Provider> Session<P> {
                     result: &result,
                     output: &content,
                     tool_summary: &summary,
+                    changes: &changes,
                 });
                 let mut record = json!({"tool_call_id":call.id,"ok":result.ok,"run_ms":ms,"tool_bytes":run_tool_bytes,"output_bytes":bytes,"calls_omitted":omitted,"tool_summary":summary});
+                if !changes.is_empty() {
+                    record["changed_files"] = json!(changes.len());
+                }
+                if let Some(summary) = completion_summary {
+                    record["completion_summary"] = json!(summary);
+                }
                 if let Ok(run) = &resolved {
                     if run.base.is_some() {
                         record["executed_source"] = json!(run.code);
@@ -963,15 +1191,40 @@ impl<P: Provider> Session<P> {
                     record["full_output"] = json!(reference);
                 }
                 if let (Some(id), Some(start_ms), Some(owned)) = (&recording_id, start_ms, owned) {
-                    match log::encode_pure_run(
-                        &mut recorded,
-                        step,
-                        index,
-                        id,
-                        start_ms,
-                        self.run_output_bytes,
-                        owned,
-                    ) {
+                    let encoded = if owned.created_calls() != 0 {
+                        (|| -> Result<bool> {
+                            let recorder = run_recorder
+                                .as_ref()
+                                .ok_or_else(|| anyhow::anyhow!("missing call recorder"))?;
+                            let mut recorder = recorder.borrow_mut();
+                            recorder.finish_with_identity(
+                                owned.created_calls(),
+                                owned.end(),
+                                start_ms,
+                                self.run_output_bytes,
+                                Some(id),
+                            );
+                            ensure!(
+                                recorder.enabled()
+                                    && recorded.len().saturating_add(recorder.rows().len())
+                                        <= log::RECORD_LIMIT,
+                                "call recording unavailable"
+                            );
+                            recorded.extend_from_slice(recorder.rows());
+                            Ok(true)
+                        })()
+                    } else {
+                        log::encode_pure_run(
+                            &mut recorded,
+                            step,
+                            index,
+                            id,
+                            start_ms,
+                            self.run_output_bytes,
+                            owned,
+                        )
+                    };
+                    match encoded {
                         Ok(true) => record["rust_recording_id"] = json!(id),
                         Ok(false) => {}
                         Err(_) => {

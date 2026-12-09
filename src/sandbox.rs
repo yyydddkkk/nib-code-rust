@@ -1,11 +1,13 @@
 pub mod benchmark;
 mod diagnostics;
+mod file_host;
+pub use file_host::{FileRun, completion_summary, run_files};
 mod output;
 pub mod record;
 pub(crate) mod redaction;
 mod scheduler;
 
-use output::Capture;
+pub(crate) use output::Capture;
 use rquickjs::{
     Coerced, Context, Ctx, Error, FromJs, Function, Object, Promise, Runtime, Value,
     context::EvalOptions,
@@ -34,6 +36,7 @@ struct Limits {
     memory_bytes: usize,
     stack_bytes: usize,
     time: Duration,
+    pending_args: usize,
 }
 
 impl Default for Limits {
@@ -43,6 +46,7 @@ impl Default for Limits {
             memory_bytes: MEMORY_BYTES,
             stack_bytes: 1024 * 1024,
             time: TIME_LIMIT,
+            pending_args: MEMORY_BYTES,
         }
     }
 }
@@ -150,6 +154,8 @@ pub struct RunRecord {
     console: Capture,
     calls: CallRecords,
     elapsed_ms: u128,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    file_tools: bool,
 }
 
 // Exact pure computation result, independent of the preview and timing.
@@ -162,9 +168,33 @@ pub struct PureResult {
     pub console_count: usize,
     pub value: Option<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_tools: bool,
 }
 
 impl RunRecord {
+    pub(crate) fn from_virtual(
+        code: &str,
+        console: Capture,
+        value: Option<String>,
+        error: Option<String>,
+    ) -> Self {
+        let error = error.map(|error| diagnostics::source_context(error, code));
+        Self {
+            source: code.into(),
+            source_bytes: code.len(),
+            end: if error.is_some() { End::Error } else { End::Ok },
+            value,
+            error,
+            console,
+            calls: Default::default(),
+            elapsed_ms: 0,
+            file_tools: true,
+        }
+    }
+    pub fn created_calls(&self) -> usize {
+        self.calls.created
+    }
     pub fn tool_bytes(&self) -> usize {
         self.calls.tool_bytes
     }
@@ -190,6 +220,7 @@ impl RunRecord {
         let mut counts: Vec<(&str, usize)> = Vec::new();
         let mut failures = 0;
         let mut operations = Vec::new();
+        let mut files = Vec::new();
         for call in self
             .calls
             .entries
@@ -203,13 +234,26 @@ impl RunRecord {
                 counts.push((&call.name, 1));
             }
             failures += usize::from(!call.ok);
-            operations.push(json!({"name":call.name,"duration_ms":call.end_ms.saturating_sub(call.start_ms),"failed":!call.ok,"truncated":false,"timed_out":false}));
+            let mut operation = json!({"name":call.name,"duration_ms":call.end_ms.saturating_sub(call.start_ms),"failed":!call.ok,"truncated":false,"timed_out":false});
+            if let Some(detail) = call.detail.edit_path.as_ref().or(call.detail.path.as_ref()) {
+                operation["detail"] = json!(detail);
+            }
+            if let Some(query) = &call.detail.search_query {
+                operation["query"] = json!(query);
+            }
+            if let Some(path) = &call.detail.path {
+                let file = json!({"tool":call.name,"path":path});
+                if !files.contains(&file) {
+                    files.push(file);
+                }
+            }
+            operations.push(operation);
         }
         let counts: Vec<_> = counts
             .into_iter()
             .map(|(name, count)| json!({"name":name,"count":count}))
             .collect();
-        let mut summary = json!({"counts":counts,"omitted":self.calls.created-self.calls.entries.len().min(limit),"failures":failures,"files":[]});
+        let mut summary = json!({"counts":counts,"omitted":self.calls.created-self.calls.entries.len().min(limit),"failures":failures,"files":files});
         if !operations.is_empty() {
             summary["operations"] = json!(operations);
         }
@@ -241,6 +285,7 @@ impl RunRecord {
             console_count: self.console.count,
             value: self.value,
             error: self.error,
+            file_tools: self.file_tools,
         })
     }
 
@@ -389,6 +434,15 @@ impl RunRecord {
 // host capabilities are not installed until their isolation boundary exists.
 trait Capabilities: Send + Sync {
     fn names(&self) -> &[&str];
+    fn stop_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+    fn timers_enabled(&self) -> bool {
+        true
+    }
+    fn detail(&self, _name: &str, _args: &str) -> CallDetail {
+        CallDetail::default()
+    }
     fn admit(&self, _name: &str, _args: &str) -> Result<(), String> {
         Ok(())
     }
@@ -396,7 +450,7 @@ trait Capabilities: Send + Sync {
         &self,
         name: &str,
         args: serde_json::Value,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
     ) -> Result<serde_json::Value, String>;
 }
 
@@ -409,16 +463,45 @@ impl Capabilities for NoCapabilities {
         &self,
         _: &str,
         _: serde_json::Value,
-        _: &AtomicBool,
+        _: &Arc<AtomicBool>,
     ) -> Result<serde_json::Value, String> {
         Err("Capability unavailable".into())
     }
 }
 
+struct VirtualFileNames;
+impl Capabilities for VirtualFileNames {
+    fn names(&self) -> &[&str] {
+        file_host::FILE_NAMES
+    }
+    fn timers_enabled(&self) -> bool {
+        false
+    }
+    fn call(
+        &self,
+        name: &str,
+        _: serde_json::Value,
+        _: &Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, String> {
+        Err(format!("not recorded: {name}"))
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+struct CallDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edit_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_query: Option<String>,
+}
 #[derive(Debug, Serialize)]
 struct CallRecord {
     index: usize,
     name: String,
+    #[serde(flatten)]
+    detail: CallDetail,
     dispatched: bool,
     start_ms: u64,
     end_ms: u64,
@@ -439,13 +522,14 @@ struct CallRecords {
 }
 
 impl CallRecords {
-    fn created(&mut self, name: &str, ms: u64) -> usize {
+    fn created(&mut self, name: &str, ms: u64, detail: CallDetail) -> usize {
         let index = self.created;
         self.created += 1;
         if self.entries.len() < MAX_CALL_RECORDS {
             self.entries.push(CallRecord {
                 index,
                 name: name.into(),
+                detail,
                 dispatched: false,
                 start_ms: ms,
                 end_ms: ms,
@@ -491,7 +575,12 @@ fn run_with(
 
 // Replay uses the same empty capability set, limits, capture and formatter.
 // Only the clock/random substitutions differ from live pure evaluation.
-pub fn replay(code: &str, start_ms: i64, legacy_diagnostics: bool) -> (RunRecord, bool, bool) {
+pub fn replay(
+    code: &str,
+    start_ms: i64,
+    legacy_diagnostics: bool,
+    file_tools: bool,
+) -> (RunRecord, bool, bool) {
     let clock = ReplayClock {
         start_ms,
         legacy_diagnostics,
@@ -501,7 +590,11 @@ pub fn replay(code: &str, start_ms: i64, legacy_diagnostics: bool) -> (RunRecord
         code,
         Arc::new(AtomicBool::new(false)),
         Limits::default(),
-        Arc::new(NoCapabilities),
+        if file_tools {
+            Arc::new(VirtualFileNames)
+        } else {
+            Arc::new(NoCapabilities)
+        },
         Some(&clock),
         None,
         None,
@@ -526,6 +619,7 @@ fn run_inner(
     probe: Option<Arc<benchmark::Probe>>,
 ) -> RunRecord {
     let started = Instant::now();
+    let file_tools = capabilities.names() == file_host::FILE_NAMES;
     let budget = Budget::new(started, limits.time, cancel.clone());
     let console = Rc::new(RefCell::new(Capture::default()));
     let calls = Rc::new(RefCell::new(CallRecords::default()));
@@ -577,6 +671,7 @@ fn run_inner(
         console: std::mem::take(&mut *console.borrow_mut()),
         calls: std::mem::take(&mut *calls.borrow_mut()),
         elapsed_ms: started.elapsed().as_millis(),
+        file_tools,
     }
 }
 
@@ -599,6 +694,8 @@ const PRELUDE: &str = r#"
                     throw new Error('sleep: ms must be an integer in 0..2147483647');
                 return await host(name, stringify(args));
             }
+            if (name==='grep' && args?.pattern instanceof RegExp)
+                args={...args,pattern:args.pattern.source,ignore_case:args.ignore_case??args.pattern.ignoreCase};
             try { return await host(name, stringify(args ?? {})); }
             catch (error) { throw new Error(name + ': ' + error.message); }
         }
@@ -634,6 +731,7 @@ fn evaluate(
             budget,
             environment.recorder,
             environment.probe.clone(),
+            limits.pending_args,
         );
         let result = install(
             &ctx,
@@ -725,7 +823,7 @@ fn drain(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     })
 }
 
-fn describe_error(ctx: &Ctx<'_>, error: Error) -> String {
+pub(crate) fn describe_error(ctx: &Ctx<'_>, error: Error) -> String {
     if matches!(error, Error::WouldBlock) {
         return "Error: script is still awaiting something that can never settle".into();
     }

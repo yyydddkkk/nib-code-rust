@@ -283,7 +283,7 @@ class Replay(unittest.TestCase):
         self.assertIsNone(diagnostic["match"])
         self.assertTrue(diagnostic["uses_time"])
         self.assertTrue(diagnostic["uses_random"])
-        self.assertIn(" []\nresult: 5", diagnostic["output"])
+        self.assertIn(' ["read","write","edit","glob","grep","sleep"]\nresult: 5', diagnostic["output"])
         self.assertEqual(len(mock[1]), 2)
 
     def test_live_masking_and_native_policy_compatibility(self):

@@ -14,6 +14,7 @@ const HISTORY_LIMIT: usize = 8;
 
 struct Entry {
     path: PathBuf,
+    marker: PathBuf,
     before: Option<(PathBuf, [u8; 32])>,
     after: [u8; 32],
 }
@@ -38,7 +39,10 @@ impl UndoTurn {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(fs::Permissions::from_mode(0o700));
         }
-        let directory = builder.tempdir_in(state).ok();
+        let directory = fs::symlink_metadata(state)
+            .ok()
+            .filter(|m| m.is_dir() && !m.is_symlink())
+            .and_then(|_| builder.tempdir_in(state).ok());
         let incomplete = directory
             .is_none()
             .then_some("undo snapshot could not be read or saved");
@@ -62,26 +66,63 @@ impl UndoTurn {
         if self.incomplete.is_some() {
             return;
         }
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.path == path) {
-            if before.map(hash) != Some(entry.after) || after.len() as u64 > FILE_LIMIT {
+        let prior = self.entries.iter().position(|entry| entry.path == path);
+        if prior.is_none() && before == Some(after) {
+            return;
+        }
+        if after.len() as u64 > FILE_LIMIT {
+            self.mark_incomplete("file exceeds undo limit (16 MiB)");
+            return;
+        }
+        if let Some(index) = prior {
+            let entry = &self.entries[index];
+            if before.map(hash) != Some(entry.after) {
                 self.mark_incomplete("external change or incomplete snapshot");
                 return;
             }
-            entry.after = hash(after);
+            if !fs::symlink_metadata(&entry.marker).is_ok_and(|m| m.is_file()) {
+                self.mark_incomplete("undo snapshot could not be read or saved");
+                return;
+            }
+            self.entries[index].after = hash(after);
             return;
         }
-        if before == Some(after) {
-            return;
-        }
-        let n = before.map_or(0, |b| b.len());
-        if n as u64 > FILE_LIMIT || after.len() as u64 > FILE_LIMIT {
+        let n = before.map_or(0, |bytes| bytes.len());
+        if n as u64 > FILE_LIMIT {
             self.mark_incomplete("undo snapshot could not be read or saved");
             return;
         }
-        if self.entries.len() == PATH_LIMIT || self.bytes + n > TURN_LIMIT {
-            self.mark_incomplete("undo snapshot limit exceeded");
+        if self.entries.len() == PATH_LIMIT {
+            self.mark_incomplete("Turn exceeds undo path limit (256 files)");
             return;
         }
+        if self.bytes + n > TURN_LIMIT {
+            self.mark_incomplete("Turn exceeds undo snapshot limit (64 MiB)");
+            return;
+        }
+        // Created files also need a private tracking marker.
+        let marker = (|| -> Result<PathBuf> {
+            let dir = self.directory.as_ref().unwrap().path();
+            ensure!(
+                fs::symlink_metadata(dir)?.is_dir(),
+                "undo directory unavailable"
+            );
+            let path = dir.join(format!("{}.meta", self.entries.len()));
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            use std::io::Write;
+            options.open(&path)?.write_all(b"tracked\n")?;
+            Ok(path)
+        })();
+        let Ok(marker) = marker else {
+            self.mark_incomplete("undo snapshot could not be read or saved");
+            return;
+        };
         let snapshot = if let Some(data) = before {
             let result = (|| -> Result<PathBuf> {
                 let dir = self.directory.as_ref().unwrap();
@@ -110,6 +151,7 @@ impl UndoTurn {
         self.bytes += n;
         self.entries.push(Entry {
             path: path.to_owned(),
+            marker,
             before: snapshot,
             after: hash(after),
         });
@@ -130,14 +172,16 @@ pub struct UndoHistory {
     turns: Vec<UndoTurn>,
 }
 impl UndoHistory {
-    pub fn finish(&mut self, turn: UndoTurn) {
+    pub fn finish(&mut self, turn: UndoTurn) -> bool {
         if !turn.dirty {
-            return;
+            return false;
         }
+        let incomplete = turn.incomplete.is_some();
         self.turns.push(turn);
         if self.turns.len() > HISTORY_LIMIT {
             self.turns.remove(0);
         }
+        incomplete
     }
     pub fn undo(&mut self, workspace: &Workspace, cancel: &AtomicBool) -> Result<UndoResult> {
         let mut result = UndoResult::default();
@@ -175,6 +219,10 @@ impl UndoHistory {
             }
             let check = (|| -> Result<Option<Vec<u8>>> {
                 ensure!(
+                    fs::symlink_metadata(&entry.marker)?.is_file(),
+                    "undo metadata missing"
+                );
+                ensure!(
                     workspace
                         .paths()
                         .resolve(workspace.paths().root(), &entry.path)?
@@ -206,21 +254,28 @@ impl UndoHistory {
         }
         check_cancel(cancel)?;
         let mut keep = Vec::new();
+        let mut failed = false;
         for (entry, snapshot) in turn.entries.drain(..).zip(snapshots) {
+            if failed {
+                keep.push(entry);
+                continue;
+            }
             let restored = (|| -> Result<()> {
                 if let Some(data) = snapshot {
                     let current =
                         metadata(&entry.path)?.ok_or_else(|| anyhow::anyhow!("file missing"))?;
-                    replace(&entry.path, &data, Some(&current))?;
+                    let version = replace(&entry.path, &data, Some(&current))?;
+                    workspace.remember(&entry.path, version);
                     result.restored.push(entry.path.clone());
                 } else {
                     fs::remove_file(&entry.path)?;
+                    workspace.forget(&entry.path);
                     result.deleted.push(entry.path.clone());
                 }
-                workspace.forget(&entry.path);
                 Ok(())
             })();
             if restored.is_err() {
+                failed = true;
                 result.failed.push(entry.path.clone());
                 keep.push(entry);
             } else if let Some((p, _)) = entry.before {
@@ -232,5 +287,38 @@ impl UndoHistory {
             self.turns.pop();
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn snapshot_byte_limit_keeps_exact_64_mib_boundary() {
+        let state = tempfile::tempdir().unwrap();
+        let original = vec![b'x'; FILE_LIMIT as usize];
+        let mut turn = UndoTurn::new(state.path());
+        for i in 0..4 {
+            turn.record(Path::new(&format!("file-{i}")), Some(&original), b"new");
+        }
+        assert_eq!(turn.bytes, TURN_LIMIT);
+        assert!(turn.incomplete_reason().is_none());
+        turn.record(Path::new("overflow"), Some(b"x"), b"new");
+        assert_eq!(
+            turn.incomplete_reason(),
+            Some("Turn exceeds undo snapshot limit (64 MiB)")
+        );
+    }
+
+    #[test]
+    fn oversized_new_content_is_an_explicit_undo_barrier() {
+        let state = tempfile::tempdir().unwrap();
+        let mut turn = UndoTurn::new(state.path());
+        let oversized = vec![b'x'; FILE_LIMIT as usize + 1];
+        turn.record(Path::new("file"), Some(b"old"), &oversized);
+        assert_eq!(
+            turn.incomplete_reason(),
+            Some("file exceeds undo limit (16 MiB)")
+        );
     }
 }

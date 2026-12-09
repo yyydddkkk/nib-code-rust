@@ -129,6 +129,14 @@ pub fn system(
     patch_spec: &str,
 ) -> Result<(String, String, Snapshot)> {
     let mut text = format!("{SYSTEM}\n\nWorking directory: {}", cwd.display());
+    text.push_str(r#"
+Available tools in a Run:
+- await tools.read({path, offset?, limit?, tail?}) returns {text,next_offset}; offset is one-based; default limit 2000 lines. Read all needed pages before replacing existing content.
+- await tools.edit({path,old_text,new_text,all?}) requires an exact match; all defaults to false.
+- await tools.write({path,content}) writes complete text and returns the byte count and any coverage warning.
+- await tools.glob({pattern,path?,limit?}) and tools.grep({pattern,path?,glob?,ignore_case?,literal?,context?,limit?}) search the workspace.
+- await tools.sleep(ms) is an independent timer.
+File paths resolve relative to the Run cwd within the authorized workspace. Tool data inside JavaScript remains complete; return only the needed excerpts."#);
     let budget = if run_output_bytes.is_multiple_of(1024) {
         format!("{} KiB", run_output_bytes / 1024)
     } else {
@@ -140,15 +148,16 @@ pub fn system(
         "existing-only"=>text.push_str("\nWhen host checks are available: run the project's existing tests or checks when they exist. Unless the user asks, do not write new test scripts or install toolchains only to verify your work."),
         _=>{},
     }
-    // The current Run API is pure JS: only render patches truthful for the
-    // available capabilities. Host search/command guidance comes with tools.
     let disabled = disabled_patches(patch_spec);
     if !disabled.contains(&"json-escape") {
         text.push('\n');
         text.push_str(r#"For text with backticks, ${ or backslashes, use JSON-escaped double-quoted strings, not template literals, e.g. "` ${x} \\path \"quoted\"\n"."#);
     }
+    if !disabled.contains(&"no-shell-search") {
+        text.push_str("\nSearch with tools.grep/tools.glob, not shell rg/find/grep.");
+    }
     if !disabled.contains(&"expected-continuation") {
-        text.push_str(if tuning.continuation=="known-next" {"\nWhen the next pure computation is already known and only depends on this one, do it in the same Run. Do not invent checks to fill the Run."}else{"\nA Run can continue pure computations while results match expectations and return at the first unexpected result."});
+        text.push_str(if tuning.continuation=="known-next" {"\nWhen the next action is already known and only depends on this result, do it in the same Run. Do not invent checks to fill the Run."}else{"\nA Run can continue while results match expectations and return at the first unexpected result."});
     }
     if let Some(n) = max_steps {
         text.push('\n');

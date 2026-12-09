@@ -174,7 +174,7 @@ impl Capabilities for Echo {
         &self,
         name: &str,
         args: serde_json::Value,
-        _: &AtomicBool,
+        _: &Arc<AtomicBool>,
     ) -> Result<serde_json::Value, String> {
         if name == "fail" {
             Err("nope".into())
@@ -279,7 +279,7 @@ impl Capabilities for Delayed {
         &self,
         _: &str,
         args: serde_json::Value,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
     ) -> Result<serde_json::Value, String> {
         let running = self.running.fetch_add(1, Ordering::AcqRel) + 1;
         self.peak.fetch_max(running, Ordering::AcqRel);
@@ -581,7 +581,7 @@ impl Capabilities for Denied {
         &self,
         _: &str,
         _: serde_json::Value,
-        _: &AtomicBool,
+        _: &Arc<AtomicBool>,
     ) -> Result<serde_json::Value, String> {
         panic!("admission denial must not dispatch a worker")
     }
@@ -667,4 +667,21 @@ fn stopped_facts_preserve_creation_indices_and_bound_queued_call_lists() {
     assert!(!output.contains("Run script failed"));
     assert!(output.len() <= 16384);
     assert_eq!(host.running.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn pending_owned_arguments_are_bounded_outside_engine_heap() {
+    let r = run_with(
+        "let s='x'.repeat(800);const result=await Promise.all([tools.echo({s}).then(()=>true),tools.echo({s}).then(()=>false,e=>e.message.includes('pending argument byte limit'))]);result",
+        Arc::new(AtomicBool::new(false)),
+        Limits {
+            pending_args: 1024,
+            ..Limits::default()
+        },
+        Arc::new(Echo),
+    );
+    assert_eq!(r.end, End::Ok, "{:?}", r.error);
+    assert_eq!(r.value.as_deref(), Some("[true,true]"));
+    assert!(r.calls.entries[0].dispatched);
+    assert!(!r.calls.entries[1].dispatched);
 }

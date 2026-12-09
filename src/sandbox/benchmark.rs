@@ -133,7 +133,7 @@ impl Capabilities for Mock {
     fn names(&self) -> &[&str] {
         &["short", "wait", "large"]
     }
-    fn call(&self, name: &str, args: Value, _: &AtomicBool) -> Result<Value, String> {
+    fn call(&self, name: &str, args: Value, _: &Arc<AtomicBool>) -> Result<Value, String> {
         if name == "wait" {
             std::thread::sleep(Duration::from_millis(20));
         }

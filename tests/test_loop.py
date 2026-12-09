@@ -23,7 +23,7 @@ def chat_wire(messages):
     # Zig openai.requestBody omits null optional fields, even when a legacy
     # record explicitly stores null content. Keep the record fixture intact.
     return [{k: v for k, v in m.items() if k not in ("step_effort","continuation","legacy_reasoning") and not (k == "content" and v is None)}
-            if m["role"] == "assistant" else {k:v for k,v in m.items() if k not in ("run_ok","executed_source","tool_summary","run_cwd")} for m in messages]
+            if m["role"] == "assistant" else {k:v for k,v in m.items() if k not in ("run_ok","executed_source","tool_summary","run_cwd","run_changed_files")} for m in messages]
 
 
 class LoopTest(unittest.TestCase):
@@ -42,6 +42,8 @@ class LoopTest(unittest.TestCase):
                     self.send_error(500)
                     return
                 reply = test.replies.pop(0)
+                if callable(reply):
+                    reply=reply()
                 if isinstance(reply, int):
                     self.send_error(reply)
                     return

@@ -2,7 +2,7 @@
 use super::{CallRecords, Capabilities};
 use rquickjs::{Ctx, Error, Exception, Function, Promise, Result, promise::PromiseState};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     rc::Rc,
     sync::{
@@ -58,6 +58,7 @@ struct Pending<'js> {
     index: usize,
     name: String,
     args: String,
+    arg_bytes: usize,
     resolve: Function<'js>,
     reject: Function<'js>,
 }
@@ -80,6 +81,8 @@ pub(super) struct Scheduler<'js> {
     records: Rc<RefCell<CallRecords>>,
     recorder: Option<Rc<RefCell<super::record::Recorder>>>,
     probe: Option<Arc<super::benchmark::Probe>>,
+    pending_bytes: Rc<Cell<usize>>,
+    argument_limit: usize,
     budget: Budget,
 }
 
@@ -90,20 +93,26 @@ impl<'js> Scheduler<'js> {
         budget: Budget,
         recorder: Option<Rc<RefCell<super::record::Recorder>>>,
         probe: Option<Arc<super::benchmark::Probe>>,
+        argument_limit: usize,
     ) -> Self {
         let (send, recv) = mpsc::channel();
+        let stop = capabilities
+            .stop_flag()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         Self {
             queue: Default::default(),
             timers: Default::default(),
             active: Default::default(),
             send,
             recv,
-            stop: Arc::new(AtomicBool::new(false)),
+            stop,
             capabilities,
             records,
             budget,
             recorder,
             probe,
+            pending_bytes: Default::default(),
+            argument_limit,
         }
     }
 
@@ -115,19 +124,30 @@ impl<'js> Scheduler<'js> {
         let started = self.budget.started;
         let capabilities = self.capabilities.clone();
         let recorder = self.recorder.clone();
+        let pending_bytes = self.pending_bytes.clone();
+        let argument_limit = self.argument_limit;
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, name: String, args: String| {
                 let (promise, resolve, reject) = Promise::new(&ctx)?;
-                let index = records
-                    .borrow_mut()
-                    .created(&name, started.elapsed().as_millis() as u64);
+                let index = records.borrow_mut().created(
+                    &name,
+                    started.elapsed().as_millis() as u64,
+                    capabilities.detail(&name, &args),
+                );
                 if let Some(probe) = &probe {
                     probe.mark(index, "enqueued");
                 }
-                if name != "sleep"
-                    && let Err(error) = capabilities.admit(&name, &args)
+                let admission = if !(name == "sleep" && capabilities.timers_enabled())
+                    && pending_bytes.get().saturating_add(args.len()) > argument_limit
                 {
+                    Err("Run pending argument byte limit exceeded".into())
+                } else if name != "sleep" {
+                    capabilities.admit(&name, &args)
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = admission {
                     if let Some(recorder) = &recorder {
                         recorder
                             .borrow_mut()
@@ -145,11 +165,12 @@ impl<'js> Scheduler<'js> {
                 let pending = Pending {
                     index,
                     name,
+                    arg_bytes: args.len(),
                     args,
                     resolve,
                     reject,
                 };
-                if pending.name == "sleep" {
+                if pending.name == "sleep" && capabilities.timers_enabled() {
                     records.borrow_mut().dispatch(index);
                     let ms = pending
                         .args
@@ -162,6 +183,7 @@ impl<'js> Scheduler<'js> {
                         pending,
                     });
                 } else {
+                    pending_bytes.set(pending_bytes.get() + pending.arg_bytes);
                     queue.borrow_mut().push_back(pending);
                 }
                 Ok::<_, Error>(promise)
@@ -308,6 +330,8 @@ impl<'js> Scheduler<'js> {
             self.queue.borrow_mut().push_front(pending);
             return Err(Error::Unknown);
         }
+        self.pending_bytes
+            .set(self.pending_bytes.get() - pending.arg_bytes);
         let bytes = result.as_ref().map_or_else(|e| e.len(), |v| v.len());
         self.mark(index, "deliver");
         if let Some(recorder) = &self.recorder {

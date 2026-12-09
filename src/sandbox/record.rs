@@ -192,13 +192,29 @@ impl Recorder {
         start_ms_epoch: u64,
         run_output_bytes: usize,
     ) {
+        self.finish_with_identity(created, end, start_ms_epoch, run_output_bytes, None)
+    }
+
+    pub fn finish_with_identity(
+        &mut self,
+        created: usize,
+        end: &super::End,
+        start_ms_epoch: u64,
+        run_output_bytes: usize,
+        identity: Option<&str>,
+    ) {
         if !self.active {
             return;
         }
-        let _ = self.line(json!({"step":self.step,"run":self.run,"meta":{
+        let mut row = json!({"step":self.step,"run":self.run,"meta":{
             "start_ms_epoch":start_ms_epoch,"run_output_bytes":run_output_bytes,
             "output_policy":2,"end":end.as_str(),"incomplete":created!=self.seq || self.truncated
-        }}));
+        }});
+        if let Some(identity) = identity {
+            row["meta"]["rust_recording_id"] = json!(identity);
+            row["meta"]["output_policy"] = json!(3);
+        }
+        let _ = self.line(row);
         self.active = false;
     }
 }
@@ -267,7 +283,7 @@ mod tests {
             fn names(&self) -> &[&str] {
                 &["echo"]
             }
-            fn call(&self, _: &str, args: Value, _: &AtomicBool) -> Result<Value, String> {
+            fn call(&self, _: &str, args: Value, _: &Arc<AtomicBool>) -> Result<Value, String> {
                 Ok(args)
             }
         }

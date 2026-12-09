@@ -28,6 +28,10 @@
     "sandbox-run": {
       "review": "Maintainer delegated conditional acceptance. Audited 17 due assertion groups; actual fresh QuickJS lifecycle, 8-slot owned mock worker scheduler, timers, admission/cancellation, source/rerun, canonical byte-bounded Run text, real call summaries and Recorder, native benchmark smoke artifacts. Cumulative gates and isolated replay verification; downstream host boundaries explicitly mapped in sandbox-run-review.md.",
       "accepted_at": "2026-12-09T08:12:01.512577+00:00"
+    },
+    "files": {
+      "review": "Maintainer delegated conditional acceptance. Audited 18 due file assertion groups with actual scoped Session JS file/search/timer capabilities, bounded concurrent workers and versioned coverage, atomic file effects, actual diff/bytes, Turn undo and conflict/cancellation, protected artifact reads, real committed host capture/replay and native read benchmark smoke. Full cumulative gate; downstream OS/process, child/PTY and complete host replay cases explicitly mapped in files-review.md.",
+      "accepted_at": "2026-12-09T08:46:38.330021+00:00"
     }
   }
 }

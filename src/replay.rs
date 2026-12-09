@@ -114,8 +114,12 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
         if run.recording_id.as_ref() != Some(&pure.id) {
             return report;
         }
-        let (record, time, random) =
-            crate::sandbox::replay(script.unwrap_or(&run.code), rec.start, rec.policy != 3);
+        let (record, time, random) = crate::sandbox::replay(
+            script.unwrap_or(&run.code),
+            rec.start,
+            rec.policy != 3,
+            pure.result.file_tools,
+        );
         report.uses_time = time;
         report.uses_random = random;
         let reference = run.full_output.as_deref().filter(|_| script.is_none());
@@ -171,12 +175,26 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
         }
         return report;
     }
-    // Never attach a legacy recording to a newly recorded native Run.
-    if run.recording_id.is_some() {
+    // A native host recording has to belong to the exact committed Run.
+    if run.recording_id != rec.recording_id {
         return report;
     }
     let eval = engine::evaluate(script.unwrap_or(&run.code), rec, script.is_some());
-    let mut text = eval.output;
+    let canonical = eval.record.is_some();
+    let summary = run
+        .summary
+        .as_deref()
+        .filter(|s| script.is_none() && s.len() <= rec.budget / 3);
+    let mut text = if let Some(record) = eval.record.as_ref() {
+        let budget = rec.budget - summary.map_or(0, |s| s.len() + 1);
+        let reference = run.full_output.as_deref().filter(|_| script.is_none());
+        let Some(preview) = record.session_preview(budget, reference) else {
+            return report;
+        };
+        preview.session_display(*record.end() != crate::sandbox::End::Ok)
+    } else {
+        eval.output
+    };
     if script.is_none()
         && let Some(summary) = &run.summary
         && summary.len() <= rec.budget / 3
@@ -193,18 +211,19 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
         text.push_str(&format!("\n[{left} Steps left in this Turn]"));
     }
     // The full pinned numbered-entry/artifact renderer is not yet integrated.
-    let oversized = text.len() > rec.budget
-        || run
-            .expected
-            .as_deref()
-            .is_some_and(|s| s.contains("[full output"));
+    let oversized = !canonical
+        && (text.len() > rec.budget
+            || run
+                .expected
+                .as_deref()
+                .is_some_and(|s| s.contains("[full output")));
     report.incomplete = rec.incomplete || eval.incomplete || run.expected.is_none() || oversized;
     report.divergence = eval.divergence;
     report.uses_time = eval.uses_time;
     report.uses_random = eval.uses_random;
     // Legacy comparison takes place on raw text, but reports use masking.
     let mut masked = engine::mask(&text);
-    if masked.len() > rec.budget {
+    if !canonical && masked.len() > rec.budget {
         let marker = "\n[bytes omitted]";
         masked.truncate(masked.floor_char_boundary(rec.budget - marker.len()));
         masked.push_str(marker);

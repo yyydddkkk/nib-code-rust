@@ -1,4 +1,5 @@
 use super::logs::Recording;
+use crate::sandbox::{self, Capture, RunRecord};
 use rquickjs::{
     Coerced, Context, Ctx, FromJs, Function, Object, Promise, Runtime, Value, context::EvalOptions,
 };
@@ -10,18 +11,19 @@ use std::{
 
 pub(super) struct Evaluation {
     pub output: String,
+    pub record: Option<RunRecord>,
     pub divergence: Option<String>,
     pub incomplete: bool,
     pub uses_time: bool,
     pub uses_random: bool,
 }
 
-const CAPTURE: usize = 16 * 1024 * 1024;
 const PRELUDE: &str = include_str!("virtual.js");
 
 pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation {
     let mut result = Evaluation {
         output: String::new(),
+        record: None,
         divergence: None,
         incomplete: false,
         uses_time: false,
@@ -32,7 +34,8 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
         result.output = "Replay source exceeds byte limit".into();
         return result;
     }
-    let logs = Rc::new(RefCell::new((String::new(), false)));
+    let logs = Rc::new(RefCell::new(Capture::default()));
+    let canonical = rec.recording_id.is_some();
     let start = Instant::now();
     let run = (|| -> rquickjs::Result<()> {
         let rt = Runtime::new()?;
@@ -45,15 +48,13 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
         ctx.with(|ctx| {
             let capture = logs.clone();
             ctx.globals().set("__log", Function::new(ctx.clone(), move |line: String| {
-                let mut buf = capture.borrow_mut();
-                let n = line.floor_char_boundary(line.len().min(CAPTURE.saturating_sub(buf.0.len())));
-                buf.0.push_str(&line[..n]);
-                buf.1 |= n != line.len();
+                capture.borrow_mut().append(&line);
             })?)?;
             let entries = serde_json::to_string(&rec.entries).map_err(|_| rquickjs::Error::Unknown)?;
             ctx.globals().set("__entries", entries)?;
             ctx.globals().set("__start", rec.start as f64)?;
             ctx.globals().set("__script", script)?;
+            ctx.globals().set("__nativeFileTools",canonical)?;
             let driver: Object = ctx.eval(PRELUDE)?;
             let settle: Function = driver.get("settle")?;
             let status: Function = driver.get("status")?;
@@ -83,7 +84,21 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
                     Err(e) => Err(e),
                 }
             })();
-            let mut text = logs.borrow().0.trim_end_matches('\n').to_owned();
+            if canonical {
+                let (value,error)=match answer {
+                    Ok(value)=>(value,None),
+                    Err(rquickjs::Error::WouldBlock)=>{
+                        result.incomplete=true;
+                        return Ok(());
+                    }
+                    Err(e)=>(None,Some(sandbox::describe_error(&ctx,e))),
+                };
+                let capture=std::mem::take(&mut *logs.borrow_mut());
+                result.incomplete|=capture.full_truncated;
+                result.record=Some(RunRecord::from_virtual(code,capture,value,error));
+                return Ok(());
+            }
+            let mut text = logs.borrow().full.trim_end_matches('\n').to_owned();
             match answer {
                 Ok(Some(value)) => append(&mut text, &format!("result: {value}")),
                 Ok(None) => {}
@@ -102,10 +117,10 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
             Ok(())
         })
     })();
-    if run.is_err() || start.elapsed() >= Duration::from_secs(1) || logs.borrow().1 {
+    if run.is_err() || start.elapsed() >= Duration::from_secs(1) || logs.borrow().full_truncated {
         result.incomplete = true;
         if result.output.is_empty() {
-            result.output = logs.borrow().0.clone();
+            result.output = logs.borrow().full.clone();
         }
     }
     result

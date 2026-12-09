@@ -23,7 +23,7 @@ fn matches(m: &GlobMatcher, pattern: &str, path: &Path) -> bool {
         path.file_name().is_some_and(|n| m.is_match(n))
     }
 }
-fn load_ignore(run: &RunFiles<'_>, dir: &Path) -> Option<Gitignore> {
+fn load_ignore(run: &RunFiles, dir: &Path) -> Option<Gitignore> {
     let path = dir.join(".gitignore");
     if run.paths().resolve(run.cwd(), &path).ok().as_ref() != Some(&path) {
         return None;
@@ -36,8 +36,8 @@ fn load_ignore(run: &RunFiles<'_>, dir: &Path) -> Option<Gitignore> {
     }
     builder.build().ok()
 }
-struct Walk<'a, 'w> {
-    run: &'a RunFiles<'w>,
+struct Walk<'a> {
+    run: &'a RunFiles,
     root: &'a Path,
     requested: &'a Path,
     filter: Option<(&'a GlobMatcher, &'a str)>,
@@ -45,7 +45,7 @@ struct Walk<'a, 'w> {
     out: Vec<(PathBuf, PathBuf)>,
     max: usize,
 }
-impl Walk<'_, '_> {
+impl Walk<'_> {
     fn visit(&mut self, dir: &Path) -> Result<()> {
         check_cancel(self.run.cancellation())?;
         let restore = self.rules.len();
@@ -106,7 +106,7 @@ impl Walk<'_, '_> {
     }
 }
 fn files(
-    run: &RunFiles<'_>,
+    run: &RunFiles,
     requested: &Path,
     filter: Option<&str>,
     max: usize,
@@ -143,7 +143,7 @@ pub struct GlobResult {
     pub paths: Vec<PathBuf>,
     pub truncated: bool,
 }
-pub fn glob(run: &RunFiles<'_>, pattern: &str, path: &Path, limit: usize) -> Result<GlobResult> {
+pub fn glob(run: &RunFiles, pattern: &str, path: &Path, limit: usize) -> Result<GlobResult> {
     let all = files(run, path, Some(pattern), limit)?;
     Ok(GlobResult {
         truncated: all.len() > limit,
@@ -196,7 +196,7 @@ fn clip(line: &str, at: usize) -> String {
         if end < line.len() { "…" } else { "" }
     )
 }
-pub fn grep(run: &RunFiles<'_>, options: GrepOptions<'_>) -> Result<GrepResult> {
+pub fn grep(run: &RunFiles, options: GrepOptions<'_>) -> Result<GrepResult> {
     let pattern = if options.literal {
         regex::escape(options.pattern)
     } else {
@@ -210,10 +210,12 @@ pub fn grep(run: &RunFiles<'_>, options: GrepOptions<'_>) -> Result<GrepResult> 
         .map_err(|error| {
             let reason = error.to_string();
             anyhow!(
-                "invalid pattern {:?}: {}",
-                &options.pattern[..options
-                    .pattern
-                    .floor_char_boundary(options.pattern.len().min(200))],
+                "invalid pattern {}: {}",
+                serde_json::json!(
+                    &options.pattern[..options
+                        .pattern
+                        .floor_char_boundary(options.pattern.len().min(200))]
+                ),
                 &reason[..reason.floor_char_boundary(reason.len().min(128))]
             )
         })?;
