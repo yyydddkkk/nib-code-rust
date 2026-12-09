@@ -59,6 +59,9 @@ const VARIANTS: [(&str, &[&str]); 3] = [
     ("continuation", &["generic", "known-next"]),
 ];
 impl Tuning {
+    pub(super) fn tool_delivery(&self) -> bool {
+        self.delivery == "tool"
+    }
     fn defaults() -> Self {
         Self {
             delivery: "user",
@@ -137,9 +140,11 @@ Available tools in a Run:
 - await tools.write({path,content}) writes complete text and returns the byte count and any coverage warning.
 - await tools.glob({pattern,path?,limit?}) and tools.grep({pattern,path?,glob?,ignore_case?,literal?,context?,limit?}) search the workspace.
 - await tools.sleep(ms) is an independent timer.
+- await tools.llm({prompt,input?,schema?,model?,effort?}) performs a bounded isolated tool-free query, without the parent conversation or host tools.
+- await tools.agent({prompt,model?,effort?,background?}) delegates a bounded, independent tool-free reasoning task; it cannot act on host files or run commands. Use tools.wait([id]) or tools.stop({id,reason}) for owned tasks. Fork:true supplies an owned context snapshot to the tool-free child; no nested child tool loops. Reuse is data-only, limited to this Session's own tool-free children.
 File paths resolve relative to the Run cwd within the authorized workspace. Tool data inside JavaScript remains complete; return only the needed excerpts."#);
     if process_enabled {
-        text.push_str("\n- await tools.bash({command,cwd?,timeout_ms?}) executes approved direct local developer commands in the isolated workspace. Examples: cargo check, cargo test, git status, printf, pwd. Use separate calls for dependent commands; no shell expansion, network, privileged commands or detached execution. Nonzero exit is returned data.");
+        text.push_str("\n- await tools.bash({command,cwd?,timeout_ms?}) executes approved direct local developer commands in the isolated workspace. Examples: cargo check, cargo test, git status, printf, pwd. Use separate calls for dependent commands; no shell expansion, network, privileged commands or detached execution. Nonzero exit is returned data. Set background:true to start owned local work; tools.wait([id]) consumes completed results, tools.stop({id,reason}) cancels explicitly.");
     } else {
         text.push_str(
             "\nLocal process execution is disabled unless explicitly configured in workspace mode.",
@@ -292,7 +297,9 @@ impl<'a> Estimator<'a> {
                     Message::System { content } | Message::Tool { content, .. } => {
                         content.len() as u64 / 3
                     }
-                    Message::User { content, images } => {
+                    Message::User {
+                        content, images, ..
+                    } => {
                         content.len() as u64 / 3
                             + images.len() as u64 * nib::image::ESTIMATED_TOKENS
                     }
@@ -354,11 +361,35 @@ pub fn estimate(messages: &[Message]) -> u64 {
 
 pub const SUMMARY_PREFIX: &str = "Earlier session summary:\n";
 
+/// Owned data-only snapshot, including placeholders for unpaired calls.
+/// Nothing in this snapshot launches or shares execution state.
+pub fn fork_snapshot(
+    history: &[Message],
+    assistant: &Message,
+    completed: &[Message],
+) -> Vec<Message> {
+    let mut result = history.to_vec();
+    result.push(assistant.clone());
+    result.extend_from_slice(completed);
+    if let Message::Assistant { tool_calls, .. } = assistant {
+        for call in tool_calls.iter().skip(completed.len()) {
+            result.push(Message::Tool {
+                tool_call_id: call.id.clone(),
+                content: "[pending parent tool call]".into(),
+            });
+        }
+    }
+    result
+}
+
 pub fn summary_request(history: &[Message], focus: &str) -> Vec<Message> {
     let mut request = history.to_vec();
     // Older images become metadata placeholders, not pixel inputs.
     for message in &mut request {
-        if let Message::User { content, images } = message {
+        if let Message::User {
+            content, images, ..
+        } = message
+        {
             for image in images.drain(..) {
                 if !content.is_empty() {
                     content.push('\n');
@@ -375,6 +406,7 @@ pub fn summary_request(history: &[Message], focus: &str) -> Vec<Message> {
     request.push(Message::User {
         content,
         images: vec![],
+        local: Default::default(),
     });
     request
 }
@@ -464,11 +496,11 @@ impl CompactPlan {
         let pinned = if pending
             .iter()
             .chain(&history[end..])
-            .any(|m| matches!(m, Message::User { .. }))
+            .any(|m| matches!(m, Message::User { local, .. } if local.ordinary()))
         {
             None
         } else {
-            history[1..end].iter().rposition(|m| matches!(m, Message::User { content, .. } if !content.starts_with(SUMMARY_PREFIX))).map(|i| i + 1)
+            history[1..end].iter().rposition(|m| matches!(m, Message::User { content,local,.. } if local.ordinary() && !content.starts_with(SUMMARY_PREFIX))).map(|i| i + 1)
         };
         let pending_tokens = estimate(pending);
         let limit = estimate(history).saturating_sub(1).min(window / 2).min(
@@ -554,6 +586,7 @@ impl CompactPlan {
             Message::User {
                 content: format!("{SUMMARY_PREFIX}{}", summary.trim()),
                 images: vec![],
+                local: Default::default(),
             },
         ];
         if let Some(i) = self.pinned.filter(|&i| i < self.cut) {
@@ -693,10 +726,12 @@ mod tests {
         let original = Message::User {
             content: "look".into(),
             images: vec![image],
+            local: Default::default(),
         };
         let plain = Message::User {
             content: "look".into(),
             images: vec![],
+            local: Default::default(),
         };
         assert_eq!(
             estimate(std::slice::from_ref(&original)),
@@ -704,7 +739,7 @@ mod tests {
         );
         let request = summary_request(&[original], " keep auth decisions ");
         assert!(
-            matches!(&request[0],Message::User{content,images} if content=="look\n[image shot.png 1280×720 omitted]" && images.is_empty())
+            matches!(&request[0],Message::User{content,images,..} if content=="look\n[image shot.png 1280×720 omitted]" && images.is_empty())
         );
         assert!(
             matches!(&request[1],Message::User{content,..} if content.ends_with("\n\nAdditional focus from the user: keep auth decisions"))
@@ -859,6 +894,7 @@ mod tests {
         let user = |text: &str| Message::User {
             content: text.into(),
             images: vec![],
+            local: Default::default(),
         };
         let call = |id: &str| ToolCall {
             id: id.into(),
@@ -943,5 +979,43 @@ mod tests {
         assert!(preview.starts_with(&"界".repeat(85)));
         assert!(preview.contains("[2490 bytes omitted by compaction;"));
         assert!(!preview.contains('\u{fffd}'));
+    }
+    #[test]
+    fn compaction_pins_real_user_not_background_or_undo_source() {
+        use crate::provider::LocalUser;
+        let user = |text: &str, source: Option<&str>| Message::User {
+            content: text.into(),
+            images: vec![],
+            local: LocalUser {
+                source: source.map(str::to_owned),
+                ..Default::default()
+            },
+        };
+        let assistant = |text: &str| Message::Assistant {
+            content: Some(text.into()),
+            tool_calls: vec![],
+            phase: None,
+            reasoning_content: None,
+            continuation: None,
+            step_effort: None,
+            legacy_reasoning: None,
+        };
+        let history = vec![
+            Message::System {
+                content: "system".into(),
+            },
+            user("real constraint", None),
+            assistant(&"old".repeat(1800)),
+            user("background result", Some("background")),
+            assistant(&"other".repeat(1200)),
+            user("undo record", Some("undo")),
+            assistant("latest"),
+        ];
+        let Plan::Ready(plan) =
+            CompactPlan::plan(&history, &[], 16384, None, Estimator::default(), 400)
+        else {
+            panic!("compaction plan unavailable")
+        };
+        assert_eq!(plan.pinned, Some(1));
     }
 }

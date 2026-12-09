@@ -158,6 +158,10 @@ pub struct RunRecord {
     file_tools: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     process_tools: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    background_tools: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    llm_tools: bool,
 }
 
 // Exact pure computation result, independent of the preview and timing.
@@ -174,6 +178,10 @@ pub struct PureResult {
     pub file_tools: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub process_tools: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_tools: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub llm_tools: bool,
 }
 
 impl RunRecord {
@@ -195,7 +203,15 @@ impl RunRecord {
             elapsed_ms: 0,
             file_tools: true,
             process_tools: false,
+            background_tools: false,
+            llm_tools: false,
         }
+    }
+    pub fn llm_tools(&self) -> bool {
+        self.llm_tools
+    }
+    pub fn background_tools(&self) -> bool {
+        self.background_tools
     }
     pub fn process_tools(&self) -> bool {
         self.process_tools
@@ -282,6 +298,12 @@ impl RunRecord {
             {
                 operation["detail"] = json!(detail);
             }
+            if let Some(id) = &call.detail.id {
+                operation["id"] = json!(id);
+            }
+            if call.detail.background {
+                operation["background"] = json!(true);
+            }
             if let Some(code) = call.detail.bash_exit {
                 operation["exit_code"] = json!(code);
             }
@@ -339,6 +361,8 @@ impl RunRecord {
             error: self.error,
             file_tools: self.file_tools,
             process_tools: self.process_tools,
+            background_tools: self.background_tools,
+            llm_tools: self.llm_tools,
         })
     }
 
@@ -523,15 +547,11 @@ impl Capabilities for NoCapabilities {
 }
 
 struct VirtualFileNames {
-    process_tools: bool,
+    names: Vec<&'static str>,
 }
 impl Capabilities for VirtualFileNames {
     fn names(&self) -> &[&str] {
-        if self.process_tools {
-            file_host::PROCESS_NAMES
-        } else {
-            file_host::FILE_NAMES
-        }
+        &self.names
     }
     fn timers_enabled(&self) -> bool {
         false
@@ -556,6 +576,10 @@ struct CallDetail {
     search_query: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    background: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     bash_exit: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -625,12 +649,28 @@ impl CallRecords {
     }
 
     fn process_result(&mut self, index: usize, name: &str, text: &str) {
+        if name == "agent" {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
+                && let Some(entry) = self.entries.get_mut(index)
+            {
+                entry.detail.id = value["id"].as_str().map(str::to_owned);
+                entry.detail.background = value["background"] == true;
+            }
+            return;
+        }
         if name != "bash" {
             return;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
             return;
         };
+        if value["background"] == true {
+            if let Some(entry) = self.entries.get_mut(index) {
+                entry.detail.id = value["id"].as_str().map(str::to_owned);
+                entry.detail.background = true;
+            }
+            return;
+        }
         self.bash_completed += 1;
         let code = value["exit_code"].as_i64().map(|n| n as i32);
         let timed = value["timed_out"].as_bool() == Some(true);
@@ -686,6 +726,8 @@ pub fn replay(
     legacy_diagnostics: bool,
     file_tools: bool,
     process_tools: bool,
+    background_tools: bool,
+    llm_tools: bool,
 ) -> (RunRecord, bool, bool) {
     let clock = ReplayClock {
         start_ms,
@@ -697,7 +739,9 @@ pub fn replay(
         Arc::new(AtomicBool::new(false)),
         Limits::default(),
         if file_tools {
-            Arc::new(VirtualFileNames { process_tools })
+            Arc::new(VirtualFileNames {
+                names: file_host::capability_names(process_tools, background_tools, llm_tools),
+            })
         } else {
             Arc::new(NoCapabilities)
         },
@@ -727,6 +771,8 @@ fn run_inner(
     let started = Instant::now();
     let file_tools = capabilities.names().contains(&"read");
     let process_tools = capabilities.names().contains(&"bash");
+    let background_tools = capabilities.names().contains(&"wait");
+    let llm_tools = capabilities.names().contains(&"llm");
     let budget = Budget::new(started, limits.time, cancel.clone());
     let console = Rc::new(RefCell::new(Capture::default()));
     let calls = Rc::new(RefCell::new(CallRecords::default()));
@@ -780,6 +826,8 @@ fn run_inner(
         elapsed_ms: started.elapsed().as_millis(),
         file_tools,
         process_tools,
+        background_tools,
+        llm_tools,
     }
 }
 

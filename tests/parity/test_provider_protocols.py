@@ -119,6 +119,7 @@ class Mock(http.server.ThreadingHTTPServer):
         self.posts, self.handshakes, self.frames, self.errors = [], [], [], []
         self.pongs = 0
         self.step_codes = None
+        self.query_replies = None
         self.stopping = threading.Event()
         self.stall_started = threading.Event()
         self.socket_closed = threading.Event()
@@ -175,7 +176,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(payload)
                 return
-            if mock.provider == "anthropic":
+            if mock.query_replies is not None and body.get("prompt_cache_key","").endswith(":llm"):
+                text=mock.query_replies.pop(0)
+                events=responses(False)
+                for item in events:
+                    if item["type"]=="response.output_text.delta":
+                        item["delta"]=text
+                    if item["type"] in ("response.output_item.added","response.output_item.done") and item["item"]["type"]=="message":
+                        item["item"]["content"][0]["text"]=text
+            elif mock.provider == "anthropic":
                 tool = not any(b["type"] == "tool_result" for m in body["messages"] for b in m["content"])
                 events = messages(tool)
             else:
@@ -316,7 +325,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(frame(json.dumps(event("response.output_item.done",output_index=300,item={"type":"reasoning"})).encode()))
                     self.wfile.flush()
                     continue
-                if mock.mode == "stale" and count == 1:
+                if mock.query_replies is not None and count==1 and mock.step_codes:
+                    events=responses(True,True,code=mock.step_codes[0])
+                elif mock.query_replies and not body.get("tools"):
+                    text=mock.query_replies.pop(0)
+                    events=responses(False)
+                    for item in events:
+                        if item["type"]=="response.output_text.delta":item["delta"]=text
+                        if item["type"] in ("response.output_item.added","response.output_item.done") and item["item"]["type"]=="message":
+                            item["item"]["content"][0]["text"]=text
+                elif mock.mode == "stale" and count == 1:
                     events = responses(True, True)
                 elif mock.mode == "previous-missing" and count == 2:
                     events = [event("error", code="previous_response_not_found", message="missing cache")]

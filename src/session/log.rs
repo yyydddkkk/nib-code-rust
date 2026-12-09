@@ -224,6 +224,7 @@ pub struct Log {
     calls: Option<File>,
     recording_failed: bool,
     last_fallback: Option<(u64, String)>,
+    pub(super) background_recovery: nib::background::Recovery,
 }
 
 fn create_directory(path: &Path) -> Result<()> {
@@ -743,6 +744,8 @@ impl Log {
         header["messages"] = messages_to_log(messages, header["model"].as_str().unwrap_or(""))?;
         header["context_tokens"] = json!(context::estimate(messages));
         header["at"] = json!(now_ms());
+        let mut background_recovery = nib::background::Recovery::default();
+        background_recovery.observe(&header)?;
         let mut log = Self {
             file,
             id,
@@ -755,6 +758,7 @@ impl Log {
             calls: None,
             recording_failed: false,
             last_fallback: None,
+            background_recovery,
         };
         log.append(header)?;
         Ok(log)
@@ -803,7 +807,10 @@ impl Log {
             header.as_object_mut().unwrap().remove(key);
         }
         for message in &mut history {
-            if let Message::User { content, images } = message {
+            if let Message::User {
+                content, images, ..
+            } = message
+            {
                 for image in images.drain(..) {
                     content.push('\n');
                     content.push_str(&image.omitted_text());
@@ -831,6 +838,8 @@ impl Log {
             header["from"].is_null() || header["from"] == 0,
             "invalid Session header"
         );
+        let mut background_recovery = nib::background::Recovery::default();
+        background_recovery.observe(&header)?;
         let mut origin_model = header["model"].as_str().map(str::to_owned);
         let mut model = origin_model.clone().unwrap_or_default();
         let mut history = decode_messages(&header["messages"], &header, &model)?;
@@ -871,6 +880,7 @@ impl Log {
             }
             if record["repair"] == true {
                 damaged = false;
+                background_recovery.observe(&record)?;
                 continue;
             }
             // A torn suffix is recoverable, but a committed record after an
@@ -879,6 +889,7 @@ impl Log {
                 !damaged,
                 "Invalid Session log: unrepaired interior corruption"
             );
+            background_recovery.observe(&record)?;
             if [
                 "diagnostic",
                 "agent_session",
@@ -991,6 +1002,7 @@ impl Log {
             calls: None,
             recording_failed: false,
             last_fallback: None,
+            background_recovery,
         };
         if partial {
             // Never turn a valid but unterminated JSON object into a commit.
@@ -998,6 +1010,11 @@ impl Log {
         }
         if damaged {
             log.append(json!({"repair":true}))?;
+        }
+        if repair {
+            for record in log.background_recovery.repair_records() {
+                log.append(record)?;
+            }
         }
         let directory = log.image_directory();
         for message in &mut history {

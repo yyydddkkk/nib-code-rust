@@ -80,7 +80,18 @@ impl Recovery {
                 );
                 self.pending.push((event, false));
             } else {
-                self.settle(&event.id);
+                if event.state == EventState::Finished
+                    && event.result.is_some()
+                    && let Some((pending, delivered)) =
+                        self.pending.iter_mut().find(|(pending, _)| {
+                            pending.id == event.id && pending.state == EventState::Started
+                        })
+                    && !*delivered
+                {
+                    *pending = event;
+                } else {
+                    self.settle(&event.id);
+                }
             }
             return Ok(());
         }
@@ -183,7 +194,28 @@ impl Recovery {
         self.pending
             .iter()
             .filter(|(_, delivered)| !delivered)
-            .map(|(event, _)| Completion::lost(event))
+            .map(|(event, _)| {
+                if event.state == EventState::Finished
+                    && let Some(result) = &event.result
+                {
+                    let text = if result.starts_with("[background ") {
+                        result.clone()
+                    } else {
+                        format!(
+                            "[background {} {} finished]\n{result}",
+                            event.kind.name(),
+                            event.id
+                        )
+                    };
+                    Completion {
+                        event: event.clone(),
+                        text,
+                        run_scope: None,
+                    }
+                } else {
+                    Completion::lost(event)
+                }
+            })
             .collect()
     }
     /// Old logs may contain a committed result message without a terminal

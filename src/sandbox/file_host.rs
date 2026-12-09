@@ -25,10 +25,27 @@ struct FileHost {
     undo: Option<Arc<Mutex<UndoTurn>>>,
     local_process_home: Option<PathBuf>,
     local_rust_toolchain: Option<PathBuf>,
+    jobs: Option<Arc<crate::background::Jobs>>,
+    scope: u64,
+    query: Option<Arc<dyn crate::background::QueryCapability>>,
+    query_usage: Mutex<crate::background::QueryUsage>,
+    query_calls: std::sync::atomic::AtomicUsize,
+    names: Vec<&'static str>,
 }
 pub(super) const FILE_NAMES: &[&str] = &["read", "write", "edit", "glob", "grep", "sleep"];
-pub(super) const PROCESS_NAMES: &[&str] =
-    &["read", "write", "edit", "glob", "grep", "sleep", "bash"];
+pub(super) fn capability_names(process: bool, background: bool, query: bool) -> Vec<&'static str> {
+    let mut names = FILE_NAMES.to_vec();
+    if process {
+        names.push("bash");
+    }
+    if query {
+        names.extend(["llm", "agent"]);
+    }
+    if background {
+        names.extend(["wait", "stop"]);
+    }
+    names
+}
 
 #[derive(Deserialize)]
 struct ReadArgs {
@@ -84,10 +101,21 @@ struct SearchArgs {
 
 impl Capabilities for FileHost {
     fn names(&self) -> &[&str] {
-        if self.local_process_home.is_some() {
-            PROCESS_NAMES
-        } else {
-            FILE_NAMES
+        &self.names
+    }
+    fn admit(&self, name: &str, args: &str) -> Result<(), String> {
+        match name {
+            "llm" => self
+                .query
+                .as_ref()
+                .ok_or_else(|| "tool-free query unavailable".to_owned())?
+                .admit(args),
+            "agent" => self
+                .query
+                .as_ref()
+                .ok_or_else(|| "tool-free agent unavailable".to_owned())?
+                .admit_agent(args),
+            _ => Ok(()),
         }
     }
     fn stop_flag(&self) -> Option<Arc<AtomicBool>> {
@@ -154,17 +182,143 @@ impl Capabilities for FileHost {
             let run = &self.run;
             anyhow::ensure!(!cancel.load(Ordering::Acquire), "canceled");
             Ok(match name {
+                "llm" if self.query.is_some() => {
+                    let query = self.query.as_ref().unwrap();
+                    self.query_calls.fetch_add(1, Ordering::Relaxed);
+                    let outcome = query.call(args, cancel);
+                    self.query_usage.lock().unwrap().add(&outcome.usage);
+                    outcome.result.map_err(|error| anyhow::anyhow!(error))?
+                }
+                "agent" if self.query.is_some() && self.jobs.is_some() => {
+                    use crate::background::{JobOutcome, Kind, Status};
+                    let query = self.query.as_ref().unwrap().clone();
+                    let jobs = self.jobs.as_ref().unwrap();
+                    let background = args["background"].as_bool() == Some(true);
+                    let reuse = args["id"].as_str().map(str::to_owned);
+                    let job = move |id: &str, cancel: &AtomicBool| {
+                        let result = query.agent(id, args, cancel);
+                        let usage = result.query.usage;
+                        let (status, text, error) = match result.query.result {
+                            Ok(value) => (
+                                Status::Done,
+                                value["text"].as_str().unwrap_or("").to_owned(),
+                                None,
+                            ),
+                            Err(error) => (
+                                if cancel.load(Ordering::Acquire) {
+                                    Status::Canceled
+                                } else {
+                                    Status::Failed
+                                },
+                                String::new(),
+                                Some(error),
+                            ),
+                        };
+                        let bound = |value: &str| {
+                            let value =
+                                super::redaction::mask(value, super::redaction::Text::Plain);
+                            let n = value.floor_char_boundary(value.len().min(65536));
+                            let mut text = value[..n].to_owned();
+                            if n < value.len() {
+                                text.push_str("\n[truncated]");
+                            }
+                            text
+                        };
+                        let text = bound(&text);
+                        let error = error.as_deref().map(bound);
+                        let mut agent = json!({"id":id,"ok":status==Status::Done,"text":text,"usage":usage,"changes":[]});
+                        if let Some(error) = &error {
+                            agent["error"] = json!(error);
+                        }
+                        let body = error.unwrap_or(text);
+                        let execution = json!({"agent_result":agent,"agent_session":result.session,"fork":result.fork});
+                        JobOutcome {
+                            status,
+                            body,
+                            execution: Some(execution),
+                        }
+                    };
+                    let id = if let Some(reuse) = reuse {
+                        jobs.submit_agent_reuse(&reuse, job)?
+                    } else {
+                        jobs.submit_named(Kind::Agent, job)?
+                    };
+                    if background {
+                        json!({"id":id,"background":true})
+                    } else {
+                        let waited = jobs.wait(Some(vec![id.clone()]), self.scope, cancel)?;
+                        waited["results"][0]["agent"].as_object().map(|_|waited["results"][0]["agent"].clone())
+                            .unwrap_or_else(||json!({"id":id,"ok":false,"text":"","usage":crate::background::QueryUsage::default(),"changes":[],"error":"Task canceled"}))
+                    }
+                }
                 "bash" if self.local_process_home.is_some() => {
-                    let args: crate::platform::local_command::LocalArgs =
-                        serde_json::from_value(args)?;
-                    json!(crate::platform::local_command::execute(
+                    use crate::{
+                        background::{JobOutcome, Kind, Status},
+                        platform::local_command,
+                    };
+                    let args: local_command::LocalArgs = serde_json::from_value(args)?;
+                    let background = args.background;
+                    let prepared = local_command::prepare(
                         run.paths(),
                         self.local_process_home.as_deref(),
                         run.cwd(),
                         args,
-                        cancel,
-                        self.local_rust_toolchain.as_deref()
-                    )?)
+                        self.local_rust_toolchain.as_deref(),
+                    )?;
+                    if background {
+                        let jobs = self
+                            .jobs
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("No background jobs in this Session"))?;
+                        let paths = run.paths().clone();
+                        let home = self.local_process_home.clone();
+                        let id=jobs.submit(Kind::Bash,move|cancel|{
+                            match local_command::execute_prepared(&paths,home.as_deref(),prepared,cancel) {
+                                Ok(result)=>{
+                                    let status=if result.timed_out {
+                                        if cancel.load(Ordering::Acquire){Status::Canceled}else{Status::TimedOut}
+                                    } else if result.exit_code==Some(0) {Status::Done}else{Status::Failed};
+                                    JobOutcome{status,body:result.output,execution:Some(json!({"exit_code":result.exit_code,"timed_out":result.timed_out,"elapsed_ms":result.elapsed_ms}))}
+                                }
+                                Err(error)=>JobOutcome{status:Status::Failed,body:error.to_string(),execution:None}
+                            }
+                        })?;
+                        json!({"id":id,"background":true})
+                    } else {
+                        json!(local_command::execute_prepared(
+                            run.paths(),
+                            self.local_process_home.as_deref(),
+                            prepared,
+                            cancel
+                        )?)
+                    }
+                }
+                "wait" if self.jobs.is_some() => {
+                    let ids = match args {
+                        Value::Array(values) => Some(
+                            values
+                                .into_iter()
+                                .map(|value| {
+                                    value
+                                        .as_str()
+                                        .map(str::to_owned)
+                                        .ok_or_else(|| anyhow::anyhow!("task ids must be strings"))
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                        ),
+                        Value::Object(_) => None,
+                        _ => anyhow::bail!("expected an optional array of task ids"),
+                    };
+                    self.jobs.as_ref().unwrap().wait(ids, self.scope, cancel)?
+                }
+                "stop" if self.jobs.is_some() => {
+                    let id = args["id"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("task id required"))?;
+                    let reason = args["reason"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("stop reason required"))?;
+                    json!(self.jobs.as_ref().unwrap().stop(id, reason)?)
                 }
                 "read" => {
                     let args: ReadArgs = serde_json::from_value(args)?;
@@ -214,11 +368,16 @@ pub struct RunAccess {
     pub output_directory: Option<PathBuf>,
     pub local_process_home: Option<PathBuf>,
     pub local_rust_toolchain: Option<PathBuf>,
+    pub jobs: Option<Arc<crate::background::Jobs>>,
+    pub scope: u64,
+    pub query: Option<Arc<dyn crate::background::QueryCapability>>,
 }
 
 pub struct FileRun {
     pub record: RunRecord,
     pub changes: Vec<Change>,
+    pub query_usage: crate::background::QueryUsage,
+    pub query_calls: u64,
 }
 
 /// Bind only the caller-supplied workspace, Run cwd and active Turn.
@@ -234,12 +393,23 @@ pub fn run_files(
     let stop = Arc::new(AtomicBool::new(false));
     let mut scope = workspace.run(cwd, stop.clone())?;
     scope.set_output_directory(access.output_directory);
+    let names = capability_names(
+        access.local_process_home.is_some(),
+        access.jobs.is_some() && (access.local_process_home.is_some() || access.query.is_some()),
+        access.query.is_some(),
+    );
     let capabilities = Arc::new(FileHost {
         run: scope,
         stop,
         undo,
         local_process_home: access.local_process_home,
         local_rust_toolchain: access.local_rust_toolchain,
+        jobs: access.jobs,
+        scope: access.scope,
+        query: access.query,
+        query_usage: Default::default(),
+        query_calls: 0.into(),
+        names,
     });
     let record = run_inner(
         code,
@@ -251,7 +421,14 @@ pub fn run_files(
         None,
     );
     let changes = capabilities.run.take_changes();
-    Ok(FileRun { record, changes })
+    let query_usage = capabilities.query_usage.lock().unwrap().clone();
+    let query_calls = capabilities.query_calls.load(Ordering::Relaxed) as u64;
+    Ok(FileRun {
+        record,
+        changes,
+        query_usage,
+        query_calls,
+    })
 }
 
 /// Summarize confirmed changes on a script failure, independently of raw

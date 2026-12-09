@@ -96,7 +96,9 @@ fn responses(
                     instructions = content;
                 }
             }
-            Message::User { content, images } => {
+            Message::User {
+                content, images, ..
+            } => {
                 // Responses (including Codex) uses a length instruction rather
                 // than max_output_tokens, which is not accepted by all services.
                 let content = match summary_tokens {
@@ -110,7 +112,7 @@ fn responses(
                 } else {
                     json!(budget.parts(&content, images, Wire::Responses))
                 };
-                input.push(json!({"role":"user","content":content}));
+                input.push(json!({"role":if matches!(mode,RequestMode::Query)&&p.wire.provider=="codex"&&i==1 {"developer"}else{"user"},"content":content}));
             }
             Message::Assistant {
                 content,
@@ -179,7 +181,7 @@ fn responses(
     };
     let mut body = json!({"model":p.model,"store":false,"stream":true,"instructions":instructions,
         "input":input,"include":["reasoning.encrypted_content"]});
-    if summary_tokens.is_none() {
+    if mode.tools_allowed() {
         body["tools"] = json!([tool,{"type":"function","name":rerun["name"],"description":rerun["description"],"parameters":rerun["parameters"],"strict":false}]);
     }
     if !p.wire.cache_key.is_empty() {
@@ -330,7 +332,9 @@ fn anthropic(
                 system.push(json!({"type":"text","text":content,"cache_control":ephemeral}));
                 continue;
             }
-            Message::User { content, images } => budget.parts(content, images, Wire::Anthropic),
+            Message::User {
+                content, images, ..
+            } => budget.parts(content, images, Wire::Anthropic),
             Message::Tool {
                 tool_call_id,
                 content,
@@ -405,7 +409,7 @@ fn anthropic(
     };
     let mut body = json!({"model":p.model,"max_tokens":summary_tokens.or(p.wire.max_output).unwrap_or(128000).max(budget + 1024).min(128000),
         "stream":true,"system":system,"messages":history});
-    if summary_tokens.is_none() {
+    if mode.tools_allowed() {
         body["tools"] = json!([{"name":tool["name"],"description":tool["description"],"input_schema":tool["parameters"]},{"name":rerun["name"],"description":rerun["description"],"input_schema":rerun["parameters"],"cache_control":ephemeral}]);
     }
     if let Some(level) = effort {

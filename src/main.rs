@@ -425,6 +425,13 @@ fn prepare_provider(
             local_rust_toolchain: env
                 .get("NIB_LOCAL_RUST_TOOLCHAIN")
                 .map(std::path::PathBuf::from),
+            agent_concurrency: usize::try_from(cfg.limits.agent_concurrency)?,
+            query_limits: nib::background::QueryLimits {
+                concurrency: usize::try_from(cfg.limits.llm_concurrency)?,
+                calls: usize::try_from(cfg.limits.llm_calls_per_run)?,
+                input_bytes: usize::try_from(cfg.limits.llm_input_kib * 1024)?,
+            },
+            query_small_model: cfg.small_model.map(str::to_owned),
         },
     ))
 }
@@ -877,6 +884,7 @@ fn json_event(event: SessionEvent<'_>, effort: &str) {
                 json!({"run_end": {"ok": result.ok, "output": output, "changes": changes, "tool_summary": tool_summary}}),
             );
         }
+        SessionEvent::Background(event) => emit(json!({"background":event})),
         SessionEvent::Usage(usage) => emit(json!({"usage": usage})),
         SessionEvent::Notice(text) => emit(json!({"notice":text})),
     }

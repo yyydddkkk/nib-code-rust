@@ -266,3 +266,81 @@ fn replay_wait_bytes_are_not_billed_and_fork_inherited_bytes_are_not_new() {
     assert_eq!(r.pending_bytes, 0);
     assert_eq!(r.ids.run, 3);
 }
+
+#[test]
+fn mixed_fifo_user_interjections_and_completions_commit_transactionally() {
+    let mut book = TaskBook::new(Limits::default(), TaskIds::default()).unwrap();
+    book.queue_user("first".into()).unwrap();
+    let id = book.register(Kind::Bash, false).unwrap().id;
+    book.start(&id).unwrap();
+    book.finish(&id, Status::Done, "done", None).unwrap();
+    book.queue_user("last".into()).unwrap();
+    assert!(
+        book.commit(Via::Insert, &[], false, 0, |_| anyhow::bail!(
+            "commit failed"
+        ))
+        .is_err()
+    );
+    let batch = book.commit(Via::Insert, &[], false, 0, |_| Ok(())).unwrap();
+    assert_eq!(
+        batch
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "first",
+            "[background bash b1 finished · done]\ndone",
+            "last"
+        ]
+    );
+    assert!(batch.messages[0].interjection && batch.messages[2].interjection);
+    assert_eq!(batch.deliveries.len(), 1);
+    assert_eq!(book.pending_bytes(), batch.deliveries[0].output_bytes);
+    book.queue_user("next Turn".into()).unwrap();
+    let id = book.register(Kind::Run, false).unwrap().id;
+    book.start(&id).unwrap();
+    book.finish(&id, Status::Done, "run done", None).unwrap();
+    let flushed = book.commit_background_only(|_| Ok(())).unwrap();
+    assert_eq!(flushed.messages.len(), 1);
+    assert_eq!(
+        book.commit(Via::Fold, &[], true, 3, |_| Ok(()))
+            .unwrap()
+            .fold_text,
+        "\n\n[user message]\nnext Turn"
+    );
+}
+
+#[test]
+fn completion_text_is_masked_before_utf8_clipping_and_tasks_keep_creation_order() {
+    let mut book = TaskBook::new(
+        Limits {
+            agent: 1,
+            output_bytes: 128,
+            ..Limits::default()
+        },
+        TaskIds::default(),
+    )
+    .unwrap();
+    for _ in 0..12 {
+        book.register(Kind::Agent, false).unwrap();
+    }
+    assert_eq!(
+        book.blocking(),
+        (1..=12).map(|i| format!("a{i}")).collect::<Vec<_>>()
+    );
+    book.start("a1").unwrap();
+    let token = format!("ghp_{}", "a".repeat(36));
+    book.finish(
+        "a1",
+        Status::Done,
+        &format!("{token} {}", "界".repeat(100)),
+        None,
+    )
+    .unwrap();
+    let result = book.queued().next().unwrap();
+    assert!(result.text.contains("[REDACTED]"));
+    assert!(!result.text.contains(&token));
+    assert!(result.text.len() <= 128);
+    assert!(result.text.ends_with("[truncated]"));
+}

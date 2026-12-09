@@ -452,14 +452,31 @@
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "background",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_query_and_child_retry_partial_without_rereading_timeout"
+        }
+      ],
+      "note": "Actual isolated tool-free LLM loopback partial stream retries; failed partial is not surfaced or billed."
     },
     {
       "id": "stream-idle.test_child_inherits_timeout_without_rereading_config",
       "reference": "tests/test_stream_idle.py",
       "owner": "provider-streaming",
       "due": "background",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_query_and_child_retry_partial_without_rereading_timeout"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_agent_has_actual_child_log_and_inherited_provider_snapshot"
+        }
+      ],
+      "note": "Actual tool-free child request inherits resolved transport deadlines and retries despite poisoned isolated config; no child host-action loop.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "effort.chat-wire",
@@ -677,7 +694,17 @@
       "reference": "src/provider/openai.zig",
       "owner": "provider-streaming",
       "due": "background",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_json_retry_bills_completed_attempts_and_admission_limits"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_chat_tool_free_query_isolated_prompt_and_actual_usage"
+        }
+      ],
+      "note": "Actual Chat tool-free response_format JSON object, bounded admission, parsed schema response/retry and usage."
     },
     {
       "id": "openai.custom-effort",
@@ -1377,8 +1404,13 @@
       "reference": "src/provider/responses.zig",
       "owner": "provider-protocols",
       "due": "background",
-      "tests": [],
-      "note": "Tool-free named JSON Schema belongs public LLM integration."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_codex_strict_schema_and_developer_prompt_without_parent_tools"
+        }
+      ],
+      "note": "Actual Codex Responses named strict JSON schema format, developer prompt separate from input, no tools, parse retry."
     },
     {
       "id": "responses.images",
@@ -1547,7 +1579,17 @@
       "reference": "tests/test_providers.py",
       "owner": "provider-protocols",
       "due": "background",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_custom_provider_stored_key_snapshot_is_not_reread_by_child"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_agent_has_actual_child_log_and_inherited_provider_snapshot"
+        }
+      ],
+      "note": "Actual custom provider and in-memory resolved key/model/effort inheritance to independent tool-free child after config poison."
     },
     {
       "id": "providers.help-active-provider",
@@ -1664,7 +1706,18 @@
       "reference": "tests/test_codex.py",
       "owner": "provider-protocols",
       "due": "background",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_codex_strict_schema_and_developer_prompt_without_parent_tools"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_codex_fork_child_uses_independent_websocket_transport"
+        }
+      ],
+      "note": "Actual configured Codex tool-free LLM and independent child request. Original autonomous child host actions are intentionally unavailable.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "codex.prompt-and-summary",
@@ -1867,7 +1920,14 @@
       "reference": "tests/test_codex_websocket.py",
       "owner": "provider-protocols",
       "due": "background",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_codex_fork_child_uses_independent_websocket_transport"
+        }
+      ],
+      "note": "Actual background tool-free fork query uses independent native WebSocket connection, inherited cache route, owned unpaired-call placeholder; no child host loop.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "codex-ws.prefix-payload",
@@ -2305,7 +2365,13 @@
       "reference": "tests/test_provider_login.py",
       "owner": "config-auth",
       "due": "background",
-      "tests": []
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_custom_provider_stored_key_snapshot_is_not_reread_by_child"
+        }
+      ],
+      "note": "Actual isolated synthetic stored key inherited in memory, no reread after synthetic store/config change."
     },
     {
       "id": "auth.native-browser-platform",
@@ -2407,8 +2473,21 @@
       "reference": "src/session/prompt.zig",
       "owner": "session-context",
       "due": "background",
-      "tests": [],
-      "note": "Delivery user/tool, wait guidance, background task semantics once actual background engine exists."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_user_and_tool_delivery_own_output_and_utf8_carry"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_real_approved_background_wait_receipt_and_idempotent_consumption"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_final_reply_waits_for_owned_local_job_without_showing_provisional_text"
+        }
+      ],
+      "note": "Actual explicit owned background jobs and tool-free queries, user/tool delivery, wait and final waiting barrier; no automatic arbitrary Run detachment advertised."
     },
     {
       "id": "session.prompt-footprint-fixture",
@@ -2502,8 +2581,26 @@
       "reference": "tests/test_limits.py",
       "owner": "session-context",
       "due": "background",
-      "tests": [],
-      "note": "LLM/agent call limits and child inheritance after config poison, queued jobs and result delivery."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_json_retry_bills_completed_attempts_and_admission_limits"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_query_and_tool_free_agent_concurrency_with_real_loopback_workers"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_query_and_child_retry_partial_without_rereading_timeout"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_agent_has_actual_child_log_and_inherited_provider_snapshot"
+        }
+      ],
+      "note": "Actual query input/call limits, independent bounded agent and LLM concurrency, usage and inherited provider deadlines/config. Original autonomous child Run limit/mutation assertions not reproduced for tool-free children.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "session.compact-estimate-and-plan",
@@ -2604,16 +2701,39 @@
       "reference": "src/session/compact.zig",
       "owner": "session-context",
       "due": "background",
-      "tests": [],
-      "note": "Background/trailing user source pin exclusions and owned snapshots during reclamation."
+      "tests": [
+        {
+          "path": "src/session/context.rs",
+          "symbol": "compaction_pins_real_user_not_background_or_undo_source"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_actual_resume_recovers_lost_and_completed_queued_results_and_bills_once"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_fork_uses_owned_snapshot_and_unpaired_tool_placeholder"
+        }
+      ],
+      "note": "Local source metadata survives logs/snapshots, real user pin excludes background and undo, tool-free fork owns context."
     },
     {
       "id": "session.history-fork-snapshot",
       "reference": "src/session/history.zig",
       "owner": "session-context",
       "due": "background",
-      "tests": [],
-      "note": "Owned fork snapshot, unpaired calls and independent child history."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_fork_uses_owned_snapshot_and_unpaired_tool_placeholder"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_agent_reuse_preserves_child_identity_and_parent_validation"
+        }
+      ],
+      "note": "Actual owned data-only fork snapshot, current unpaired call placeholder, separate durable child history, parent-validated reuse. No child tool loop.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "session.history-failed-turn-safe-boundary",
@@ -2798,8 +2918,34 @@
       "reference": "tests/test_session.py",
       "owner": "session-context",
       "due": "background",
-      "tests": [],
-      "note": "Independent children, inherited limits/profile/patches, progress, concurrency/timeouts, process cleanup and resume."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_agent_has_actual_child_log_and_inherited_provider_snapshot"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_fork_uses_owned_snapshot_and_unpaired_tool_placeholder"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_stopping_tool_free_child_cancels_its_actual_request_and_records_failed_result"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_query_and_tool_free_agent_concurrency_with_real_loopback_workers"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_agent_reuse_preserves_child_identity_and_parent_validation"
+        },
+        {
+          "path": "src/background/jobs.rs",
+          "symbol": "owned_mock_workers_queue_cancel_join_and_deliver_exactly_once"
+        }
+      ],
+      "note": "Actual independent tool-free child, started/terminal lifecycle, owned context, bounded concurrency, cancellation of actual local request and parent-validated resume/reuse. Original child host actions and intermediate tool progress not reproduced.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "session.host-fetch-contract",
@@ -2989,8 +3135,33 @@
       "reference": "src/session/log/replay.zig",
       "owner": "session-log",
       "due": "background",
-      "tests": [],
-      "note": "Background source/agent mappings, FIFO completion/lost-state repair, high-water task IDs, pending byte billing, parent validation and actual lifecycle rows."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_actual_resume_recovers_lost_and_completed_queued_results_and_bills_once"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_agent_reuse_preserves_child_identity_and_parent_validation"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_real_approved_background_wait_receipt_and_idempotent_consumption"
+        },
+        {
+          "path": "src/background/tests.rs",
+          "symbol": "recovery_legacy_fifo_and_structured_receipts"
+        },
+        {
+          "path": "src/background/tests.rs",
+          "symbol": "recovery_torn_and_explicit_empty_and_compaction"
+        },
+        {
+          "path": "src/background/tests.rs",
+          "symbol": "replay_wait_bytes_are_not_billed_and_fork_inherited_bytes_are_not_new"
+        }
+      ],
+      "note": "Actual Session reader feeds committed rows into Recovery; lost/finished pending results, repair events, stable highwater, actual mapping and FIFO reuse, explicit wait receipts, bytes billed once."
     },
     {
       "id": "log.run-source-and-rerun-summary",
@@ -3270,8 +3441,14 @@
       "reference": "src/sandbox/record.zig",
       "owner": "sandbox-run",
       "due": "background",
-      "tests": [],
-      "note": "Actual simultaneous background Run recording flush, recorder ownership and committed order; cannot be evidenced by sequential pure footer."
+      "tests": [
+        {
+          "path": "src/sandbox/record.rs",
+          "symbol": "concurrent_mock_recorders_transfer_owned_rows_without_interleaving_runs"
+        }
+      ],
+      "note": "Actual concurrent isolated mock Recorder buffers transfer complete owned rows. Original production automatic background Run recording/flush not implemented; explicit local-job start/wait are captured as normal Run calls.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "sandbox.virtual-replay-contract",
@@ -3527,16 +3704,40 @@
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "background",
-      "tests": [],
-      "note": "Actual background ownership/inherited isolation, with isolated fixtures."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_actual_background_approved_process_cannot_read_outside_workspace"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_real_approved_background_wait_receipt_and_idempotent_consumption"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_real_owned_stop_is_not_success_and_is_idempotent"
+        }
+      ],
+      "note": "Actual background-approved native process uses existing isolated direct-command boundary, no external host-file access, stop/wait owned. No unrestricted or detached shell.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "sandbox.test_subagent_inherits_the_sandbox",
       "reference": "tests/test_sandbox.py",
       "owner": "sandbox-run",
       "due": "background",
-      "tests": [],
-      "note": "Actual background ownership/inherited isolation, with isolated fixtures."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_child_never_executes_a_child_tool_call"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_agent_has_actual_child_log_and_inherited_provider_snapshot"
+        }
+      ],
+      "note": "Original child host-tool assertion is not reproduced. Child is bounded tool-free, inherits resolved model config but receives no host authority; attempted child tool call is actually refused.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "sandbox.run-image-handoff",
@@ -3551,8 +3752,22 @@
       "reference": "src/session/run.zig",
       "owner": "sandbox-run",
       "due": "background",
-      "tests": [],
-      "note": "Actual pending-tool threshold and job transition, requires background runtime."
+      "tests": [
+        {
+          "path": "src/background/jobs.rs",
+          "symbol": "deterministic_owned_run_workers_enforce_eight_slots_and_join_on_cancel"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_final_reply_waits_for_owned_local_job_without_showing_provisional_text"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_step_limit_settles_owned_job_without_an_extra_model_request"
+        }
+      ],
+      "note": "Actual deterministic owned mock Run workers exercise eight slots, cancellation/join and pinned single-tool threshold calculation. Production whole-Run automatic transition is intentionally not enabled; explicit owned local jobs and wait boundaries tested.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "session.prompt-file-tools-guidance",
@@ -3898,32 +4113,104 @@
       "reference": "tests/test_undo.py",
       "owner": "files",
       "due": "background",
-      "tests": [],
-      "note": "Original delegated/child/background mutation and shared Turn snapshot ownership requires actual child/background engine; local snapshot limit/storage behavior verified separately."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_child_never_executes_a_child_tool_call"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_background_tool_free_agent_wait_delivers_actual_result_and_usage_once"
+        },
+        {
+          "path": "tests/file_workflows.rs",
+          "symbol": "undo_path_limit_and_interference_are_barriers"
+        },
+        {
+          "path": "tests/file_workflows.rs",
+          "symbol": "unavailable_snapshot_storage_is_a_barrier_but_does_not_block_file_effects"
+        }
+      ],
+      "note": "Original child file mutation/shared undo assertions are NOT reproduced: tool-free children cannot write host files. Actual rejection/no file effect plus local parent-file undo limit/storage behavior; no fabricated child undo evidence.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "files.undo-limits_do_not_block_child_writes",
       "reference": "tests/test_undo.py",
       "owner": "files",
       "due": "background",
-      "tests": [],
-      "note": "Original delegated/child/background mutation and shared Turn snapshot ownership requires actual child/background engine; local snapshot limit/storage behavior verified separately."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_child_never_executes_a_child_tool_call"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_background_tool_free_agent_wait_delivers_actual_result_and_usage_once"
+        },
+        {
+          "path": "tests/file_workflows.rs",
+          "symbol": "undo_path_limit_and_interference_are_barriers"
+        },
+        {
+          "path": "tests/file_workflows.rs",
+          "symbol": "unavailable_snapshot_storage_is_a_barrier_but_does_not_block_file_effects"
+        }
+      ],
+      "note": "Original child file mutation/shared undo assertions are NOT reproduced: tool-free children cannot write host files. Actual rejection/no file effect plus local parent-file undo limit/storage behavior; no fabricated child undo evidence.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "files.undo-unwritable_snapshots_do_not_block_child_writes",
       "reference": "tests/test_undo.py",
       "owner": "files",
       "due": "background",
-      "tests": [],
-      "note": "Original delegated/child/background mutation and shared Turn snapshot ownership requires actual child/background engine; local snapshot limit/storage behavior verified separately."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_child_never_executes_a_child_tool_call"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_background_tool_free_agent_wait_delivers_actual_result_and_usage_once"
+        },
+        {
+          "path": "tests/file_workflows.rs",
+          "symbol": "undo_path_limit_and_interference_are_barriers"
+        },
+        {
+          "path": "tests/file_workflows.rs",
+          "symbol": "unavailable_snapshot_storage_is_a_barrier_but_does_not_block_file_effects"
+        }
+      ],
+      "note": "Original child file mutation/shared undo assertions are NOT reproduced: tool-free children cannot write host files. Actual rejection/no file effect plus local parent-file undo limit/storage behavior; no fabricated child undo evidence.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "files.undo-background_agent",
       "reference": "tests/test_undo.py",
       "owner": "files",
       "due": "background",
-      "tests": [],
-      "note": "Original delegated/child/background mutation and shared Turn snapshot ownership requires actual child/background engine; local snapshot limit/storage behavior verified separately."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_child_never_executes_a_child_tool_call"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_background_tool_free_agent_wait_delivers_actual_result_and_usage_once"
+        },
+        {
+          "path": "tests/file_workflows.rs",
+          "symbol": "undo_path_limit_and_interference_are_barriers"
+        },
+        {
+          "path": "tests/file_workflows.rs",
+          "symbol": "unavailable_snapshot_storage_is_a_barrier_but_does_not_block_file_effects"
+        }
+      ],
+      "note": "Original child file mutation/shared undo assertions are NOT reproduced: tool-free children cannot write host files. Actual rejection/no file effect plus local parent-file undo limit/storage behavior; no fabricated child undo evidence.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "files.host-capture-and-budget",
@@ -4124,8 +4411,18 @@
       "reference": "tests/test_hooks.py",
       "owner": "platform-process",
       "due": "background",
-      "tests": [],
-      "note": "Actual child after_edit once and root-only turn_end requires child Session integration; existing hook eligibility tested."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_child_has_no_host_hooks_and_root_turn_hook_runs_once"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_child_never_executes_a_child_tool_call"
+        }
+      ],
+      "note": "Actual root configured TurnEnd hook runs once with a tool-free child; child has no host mutations or host hooks. Original child after-edit effects not reproduced.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "platform.hooks-native-pty",
@@ -4140,8 +4437,22 @@
       "reference": "src/tools/bash/registry.zig",
       "owner": "platform-process",
       "due": "background",
-      "tests": [],
-      "note": "Existing safe approved local process lifecycle can integrate owned background job registry and stop/wait; arbitrary detached shell not within user-approved safety boundary."
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_real_approved_background_wait_receipt_and_idempotent_consumption"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_real_owned_stop_is_not_success_and_is_idempotent"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_actual_background_approved_process_cannot_read_outside_workspace"
+        }
+      ],
+      "note": "Actual owned background approved direct local process, wait/stop and native isolation; no arbitrary detached execution.",
+      "disposition": "safety-restricted-scope"
     },
     {
       "id": "platform.native-windows-job-exclusion",
@@ -4158,6 +4469,280 @@
       "due": "final-parity",
       "tests": [],
       "note": "Linux native bwrap verified. macOS local command/hook unavailable rather than unvalidated sandbox fallback; native runner or maintainer-reviewed exclusion required at final review."
+    },
+    {
+      "id": "background.owned-lifecycle",
+      "reference": "src/tools/background.zig",
+      "owner": "background",
+      "due": "background",
+      "tests": [
+        {
+          "path": "src/background/jobs.rs",
+          "symbol": "owned_mock_workers_queue_cancel_join_and_deliver_exactly_once"
+        },
+        {
+          "path": "src/background/jobs.rs",
+          "symbol": "queued_cancellation_never_launches_work_and_completed_work_is_not_canceled"
+        },
+        {
+          "path": "src/background/jobs.rs",
+          "symbol": "deterministic_owned_run_workers_enforce_eight_slots_and_join_on_cancel"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_real_owned_stop_is_not_success_and_is_idempotent"
+        }
+      ],
+      "note": "Actual owned jobs and deterministic mock workers, queued cancellation never launches, worker joins, terminal completion distinct from cancel, explicit non-detached local work."
+    },
+    {
+      "id": "background.wait-and-stop",
+      "reference": "src/tools/wait.zig",
+      "owner": "background",
+      "due": "background",
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_real_approved_background_wait_receipt_and_idempotent_consumption"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_real_owned_stop_is_not_success_and_is_idempotent"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_background_tool_free_agent_wait_delivers_actual_result_and_usage_once"
+        },
+        {
+          "path": "src/background/tests.rs",
+          "symbol": "wait_receipts_follow_nested_runs"
+        }
+      ],
+      "note": "Actual wait one-shot claim/not_pending, stop requires reason/idempotent, result and status metadata from actual safe jobs; receipts follow consuming scope."
+    },
+    {
+      "id": "background.delivery-fifo-and-billing",
+      "reference": "src/session/delivery.zig",
+      "owner": "background",
+      "due": "background",
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_user_and_tool_delivery_own_output_and_utf8_carry"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_actual_resume_recovers_lost_and_completed_queued_results_and_bills_once"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_final_reply_waits_for_owned_local_job_without_showing_provisional_text"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_step_limit_settles_owned_job_without_an_extra_model_request"
+        },
+        {
+          "path": "src/background/tests.rs",
+          "symbol": "completion_order_and_rollback_and_byte_carry"
+        }
+      ],
+      "note": "Actual Session independent events, inserted or folded completion text, own output retained, previous carry charged once, final waiting suppresses provisional text, Step limit settles without next request."
+    },
+    {
+      "id": "background.inbox-mixed-fifo",
+      "reference": "src/session/inbox.zig",
+      "owner": "background",
+      "due": "background",
+      "tests": [
+        {
+          "path": "src/background/tests.rs",
+          "symbol": "mixed_fifo_user_interjections_and_completions_commit_transactionally"
+        }
+      ],
+      "note": "Mixed user interjections/terminal completions owned transactional FIFO, user text not billed as background output, background-only flush retains user text; native TUI input integration later."
+    },
+    {
+      "id": "background.progress-order-and-masking",
+      "reference": "src/tools/progress.zig",
+      "owner": "background",
+      "due": "background",
+      "tests": [
+        {
+          "path": "src/background/tests.rs",
+          "symbol": "completion_text_is_masked_before_utf8_clipping_and_tasks_keep_creation_order"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_real_owned_stop_is_not_success_and_is_idempotent"
+        }
+      ],
+      "note": "Creation-order active tasks and terminal events, bounded masked completion; streaming working progress and visual TUI throttling remain unavailable for tool-free children/owned output-at-settlement jobs."
+    },
+    {
+      "id": "background.interjections-native-tui",
+      "reference": "tests/test_interjections.py",
+      "owner": "background",
+      "due": "tui",
+      "tests": [],
+      "note": "Native PTY user queue/draft/side-request and active interjection UI integration; mixed FIFO and background-only flush contract already tested."
+    },
+    {
+      "id": "background.llm-tool-free-protocols",
+      "reference": "tests/test_llm.py",
+      "owner": "background",
+      "due": "background",
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_chat_tool_free_query_isolated_prompt_and_actual_usage"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_json_retry_bills_completed_attempts_and_admission_limits"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_codex_strict_schema_and_developer_prompt_without_parent_tools"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_query_and_tool_free_agent_concurrency_with_real_loopback_workers"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_query_and_child_retry_partial_without_rereading_timeout"
+        }
+      ],
+      "note": "Actual tool-free configured provider requests with no parent history, strict JSON format, retries, bounded admission/concurrency and actual usage."
+    },
+    {
+      "id": "background.agent-tool-free-child",
+      "reference": "tests/test_agent.py",
+      "owner": "background",
+      "due": "background",
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_agent_has_actual_child_log_and_inherited_provider_snapshot"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_child_never_executes_a_child_tool_call"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_query_and_tool_free_agent_concurrency_with_real_loopback_workers"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_stopping_tool_free_child_cancels_its_actual_request_and_records_failed_result"
+        }
+      ],
+      "note": "Actual tool-free child logs and configured provider snapshots, safe result schema, bounded concurrency and real cancellation. Child host tools intentionally unavailable; original child edit/process effects not passed.",
+      "disposition": "safety-restricted-scope"
+    },
+    {
+      "id": "background.agent-fork-data-only",
+      "reference": "tests/test_agent_fork.py",
+      "owner": "background",
+      "due": "background",
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_fork_uses_owned_snapshot_and_unpaired_tool_placeholder"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_codex_fork_child_uses_independent_websocket_transport"
+        }
+      ],
+      "note": "Actual owned data-only fork with unpaired-call placeholders, independent durable child and inherited cache route, no tools dispatched.",
+      "disposition": "safety-restricted-scope"
+    },
+    {
+      "id": "background.agent-reuse-data-only",
+      "reference": "tests/test_agent_reuse.py",
+      "owner": "background",
+      "due": "background",
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_agent_reuse_preserves_child_identity_and_parent_validation"
+        }
+      ],
+      "note": "Actual same tool-free child Session and stable agent id, including resume, prior result/history and effort, foreign parent reuse rejected; no autonomous child tool loop.",
+      "disposition": "safety-restricted-scope"
+    },
+    {
+      "id": "background.agent-owned-background",
+      "reference": "tests/test_background_agent.py",
+      "owner": "background",
+      "due": "background",
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_background_tool_free_agent_wait_delivers_actual_result_and_usage_once"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_stopping_tool_free_child_cancels_its_actual_request_and_records_failed_result"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_tool_free_child_never_executes_a_child_tool_call"
+        }
+      ],
+      "note": "Actual owned tool-free background child, actual reply/failure/cancel and usage, no host execution. Original child host behavior deliberately not reproduced.",
+      "disposition": "safety-restricted-scope"
+    },
+    {
+      "id": "background.approved-local-process",
+      "reference": "tests/test_background_bash.py",
+      "owner": "background",
+      "due": "background",
+      "tests": [
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_actual_background_approved_process_cannot_read_outside_workspace"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_real_approved_background_wait_receipt_and_idempotent_consumption"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_real_owned_stop_is_not_success_and_is_idempotent"
+        }
+      ],
+      "note": "Actual approved isolated non-detached local process jobs; original arbitrary detached shell is intentionally unavailable.",
+      "disposition": "safety-restricted-scope"
+    },
+    {
+      "id": "background.run-lifecycle-safe-scope",
+      "reference": "tests/test_background_run.py",
+      "owner": "background",
+      "due": "background",
+      "tests": [
+        {
+          "path": "src/background/jobs.rs",
+          "symbol": "deterministic_owned_run_workers_enforce_eight_slots_and_join_on_cancel"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_final_reply_waits_for_owned_local_job_without_showing_provisional_text"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_step_limit_settles_owned_job_without_an_extra_model_request"
+        },
+        {
+          "path": "tests/parity/test_background.py",
+          "symbol": "test_user_and_tool_delivery_own_output_and_utf8_carry"
+        }
+      ],
+      "note": "Deterministic owned mock Run capacity/threshold/join and actual Session delivery/wait/limit for explicit jobs. Automatic whole-JS-Run background transition not enabled; original production transition not passed.",
+      "disposition": "safety-restricted-scope"
     }
   ]
 }

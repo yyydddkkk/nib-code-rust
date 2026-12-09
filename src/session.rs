@@ -6,6 +6,7 @@ use crate::{
     sandbox,
 };
 use anyhow::{Result, bail, ensure};
+use nib::background::{self, Jobs, TaskBook, TaskIds, Via};
 use nib::tools::{
     files::{Change, Workspace},
     undo::{UndoHistory, UndoTurn},
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -140,6 +141,9 @@ pub struct Settings {
     pub user_home: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,
     pub local_rust_toolchain: Option<PathBuf>,
+    pub agent_concurrency: usize,
+    pub query_limits: background::QueryLimits,
+    pub query_small_model: Option<String>,
 }
 
 pub struct Session<P> {
@@ -164,6 +168,14 @@ pub struct Session<P> {
     user_home: Option<PathBuf>,
     process_enabled: bool,
     local_rust_toolchain: Option<PathBuf>,
+    jobs: Arc<Jobs>,
+    job_limits: background::Limits,
+    next_scope: u64,
+    query_limits: background::QueryLimits,
+    query_small_model: Option<String>,
+    pending_agent_usage: Usage,
+    pending_agent_calls: u64,
+    agent_sessions: Arc<Mutex<HashMap<String, String>>>,
 }
 
 #[derive(Default)]
@@ -195,6 +207,7 @@ pub enum SessionEvent<'a> {
         tool_summary: &'a Value,
         changes: &'a [Change],
     },
+    Background(&'a background::Event),
     Usage(&'a Usage),
     Notice(&'a str),
 }
@@ -307,6 +320,16 @@ impl<P: Provider> Session<P> {
             user_home: None,
             process_enabled: false,
             local_rust_toolchain: None,
+            jobs: Arc::new(Jobs::new(
+                TaskBook::new(background::Limits::default(), TaskIds::default()).unwrap(),
+            )),
+            job_limits: background::Limits::default(),
+            next_scope: 0,
+            query_limits: Default::default(),
+            query_small_model: None,
+            pending_agent_usage: Default::default(),
+            pending_agent_calls: 0,
+            agent_sessions: Default::default(),
         }
     }
 
@@ -328,6 +351,29 @@ impl<P: Provider> Session<P> {
         };
         log::resolve_custom_reasoning(&mut messages, &provider)?;
         let context_tokens = log.context_tokens;
+        let output_bytes = settings.run_output_bytes.clamp(128, 1024 * 1024);
+        let job_limits = background::Limits {
+            agent: settings.agent_concurrency,
+            output_bytes,
+            tasks: (128 * 1024 * 1024 / output_bytes).min(4096),
+            ..Default::default()
+        };
+        let agent_sessions = Arc::new(Mutex::new(
+            log.background_recovery
+                .agent_sessions
+                .iter()
+                .filter_map(|row| {
+                    Some((
+                        row["id"].as_str()?.to_owned(),
+                        row["session"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect(),
+        ));
+        let jobs = Arc::new(Jobs::new(TaskBook::resume(
+            job_limits,
+            &log.background_recovery,
+        )?));
         provider.set_cache_key(log.cache_key());
         Ok(Self {
             provider,
@@ -351,6 +397,14 @@ impl<P: Provider> Session<P> {
             user_home: settings.user_home,
             process_enabled,
             local_rust_toolchain: settings.local_rust_toolchain,
+            jobs,
+            job_limits,
+            next_scope: 0,
+            query_limits: settings.query_limits,
+            query_small_model: settings.query_small_model,
+            pending_agent_usage: Default::default(),
+            pending_agent_calls: 0,
+            agent_sessions,
         })
     }
 
@@ -480,6 +534,8 @@ impl<P: Provider> Session<P> {
         self.user_home = settings.user_home;
         self.process_enabled = process_enabled;
         self.local_rust_toolchain = settings.local_rust_toolchain;
+        self.query_limits = settings.query_limits;
+        self.query_small_model = settings.query_small_model;
         Ok(false)
     }
 
@@ -524,6 +580,15 @@ impl<P: Provider> Session<P> {
         }
         self.messages.truncate(1);
         self.undo = UndoHistory::default();
+        self.jobs.cancel_all();
+        self.jobs = Arc::new(Jobs::new(TaskBook::new(
+            self.job_limits,
+            TaskIds::default(),
+        )?));
+        self.next_scope = 0;
+        self.pending_agent_usage = Default::default();
+        self.pending_agent_calls = 0;
+        self.agent_sessions = Default::default();
         if let Some(workspace) = &self.workspace {
             workspace.clear_observations();
         }
@@ -567,6 +632,89 @@ impl<P: Provider> Session<P> {
         }
         self.commit_undo_message(text.clone())?;
         Ok(text)
+    }
+
+    fn background_events(&mut self, on_event: &mut impl FnMut(SessionEvent<'_>)) -> Result<()> {
+        let (events, stops) = self.jobs.drain_events()?;
+        for event in events {
+            if event.kind == background::Kind::Agent {
+                if event.state == background::EventState::Started {
+                    self.pending_agent_calls += 1;
+                }
+                if event.state == background::EventState::Finished
+                    && let Some(execution) = &event.execution
+                {
+                    if let Some(session) = execution["agent_session"].as_str()
+                        && let Some(log) = &mut self.log
+                    {
+                        log.append(
+                            json!({"agent_session":{"id":event.id,"session":session,"fork":execution["fork"]==true}}),
+                        )?;
+                    }
+                    if let Ok(usage) =
+                        serde_json::from_value::<Usage>(execution["agent_result"]["usage"].clone())
+                    {
+                        add_usage(&mut self.pending_agent_usage, &usage);
+                    }
+                }
+            }
+            if let Some(log) = &mut self.log {
+                log.append(json!({"background":event,"task_ids":self.jobs.ids()}))?;
+            }
+            on_event(SessionEvent::Background(&event));
+        }
+        for stop in stops {
+            if let Some(log) = &mut self.log {
+                log.append(json!({"task_stop":stop}))?;
+            }
+            if let Some(notice) = stop.notice() {
+                on_event(SessionEvent::Notice(notice));
+            }
+        }
+        Ok(())
+    }
+
+    fn deliver_background(&mut self, on_event: &mut impl FnMut(SessionEvent<'_>)) -> Result<()> {
+        self.background_events(on_event)?;
+        let jobs = self.jobs.clone();
+        let ids = jobs.ids();
+        jobs.commit(Via::Insert,&[],false,0,|batch|{
+            if batch.messages.is_empty(){return Ok(())}
+            let from=self.messages.len();
+            let messages=batch.messages.iter().map(|message|Message::User{
+                content:message.content.clone(),images:vec![],
+                local:crate::provider::LocalUser{
+                    source:message.source.map(str::to_owned),
+                    background_id:message.background_id.clone(),
+                    background_kind:message.background_kind,
+                    interjection:message.interjection,
+                    background_ok:message.background_ok,
+                }
+            }).collect::<Vec<_>>();
+            self.messages.extend(messages);
+            let tokens=context::Estimator::new(&self.provider).estimate(&self.messages);
+            if let Some(log)=&mut self.log {
+                let record=json!({"from":from,"messages":log::messages_to_log(&self.messages[from..],log.header["model"].as_str().unwrap_or(""))?,
+                    "deliveries":batch.deliveries,"task_ids":ids,"context_tokens":tokens});
+                if let Err(error)=log.append(record){self.messages.truncate(from);return Err(error)}
+            }
+            self.context_tokens=tokens;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn settle_background(
+        &mut self,
+        cancel: &AtomicBool,
+        on_event: &mut impl FnMut(SessionEvent<'_>),
+    ) -> Result<()> {
+        while !self.jobs.blocking()?.is_empty() {
+            ensure!(!cancel.load(Ordering::Acquire), "Canceled");
+            self.background_events(on_event)?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.deliver_background(on_event)
     }
 
     fn run_hooks(
@@ -614,6 +762,10 @@ impl<P: Provider> Session<P> {
         self.messages.push(Message::User {
             content: content.clone(),
             images: vec![],
+            local: crate::provider::LocalUser {
+                source: Some("undo".into()),
+                ..Default::default()
+            },
         });
         let tokens = context::Estimator::new(&self.provider).estimate(&self.messages);
         if let Some(log)=&mut self.log && let Err(error)=log.append(json!({"from":from,"messages":[{"role":"user","content":content,"source":"undo"}],"context_tokens":tokens})) {
@@ -638,6 +790,9 @@ impl<P: Provider> Session<P> {
                 for message in messages.as_array_mut().unwrap() {
                     if message["role"] == "assistant" {
                         message.as_object_mut().unwrap().remove("step_effort");
+                        if record["waiting"] == true {
+                            message["waiting"] = json!(true);
+                        }
                     }
                     if message["role"] == "tool"
                         && let Some(run) = record["run_results"].as_array().and_then(|runs| {
@@ -703,6 +858,7 @@ impl<P: Provider> Session<P> {
                 images.push(nib::image::import(&directory, path)?);
             }
         }
+        self.deliver_background(&mut on_event)?;
         on_event(SessionEvent::Usage(&stats.usage));
         self.provider.begin_turn();
         let start = Instant::now();
@@ -722,6 +878,7 @@ impl<P: Provider> Session<P> {
         self.messages.push(Message::User {
             content: context::turn_budget_text(system, self.max_steps, &prompt),
             images,
+            local: Default::default(),
         });
         let undo = self.log.as_ref().map(|log| {
             let directory = log.directory.join(format!("{}.undo", log.id));
@@ -748,6 +905,8 @@ impl<P: Provider> Session<P> {
             }
         }
         if result.is_err() {
+            self.jobs.cancel_all();
+            self.jobs.discard_aborted_waits();
             if !stats.changed_paths.is_empty() {
                 let paths = stats
                     .changed_paths
@@ -776,7 +935,16 @@ impl<P: Provider> Session<P> {
                 || context::Estimator::new(&self.provider).estimate(&self.messages),
                 |log| log.context_tokens,
             );
+            if let Err(error) = self.deliver_background(&mut on_event) {
+                on_event(SessionEvent::Notice(&format!(
+                    "Background delivery failed: {error}"
+                )));
+            }
         }
+        add_usage(&mut stats.usage, &self.pending_agent_usage);
+        stats.timing.agent_calls += self.pending_agent_calls;
+        self.pending_agent_usage = Default::default();
+        self.pending_agent_calls = 0;
         stats.timing.wall_ms = elapsed(start);
         if self.hooks.turn_end_pending(
             self.log
@@ -1037,6 +1205,12 @@ impl<P: Provider> Session<P> {
         let mut seen = HashSet::new();
         for n in 1..=self.max_steps.unwrap_or(usize::MAX) {
             ensure!(!cancel.load(Ordering::Acquire), "Canceled");
+            if *committed == self.messages.len() && !self.tuning.tool_delivery() {
+                self.deliver_background(on_event)?;
+                *committed = self.messages.len();
+            } else {
+                self.background_events(on_event)?;
+            }
             self.compact(committed, stats, cancel, on_event)?;
             let start = Instant::now();
             on_event(SessionEvent::Step(n));
@@ -1045,6 +1219,8 @@ impl<P: Provider> Session<P> {
             let mut partial = String::new();
             let keep_reasoning = self.provider.keeps_partial_reasoning();
             let mut partial_reasoning = String::new();
+            let hold_stream = !self.jobs.blocking()?.is_empty() || self.jobs.pending()?;
+            let mut held = Vec::new();
             let reply = self.provider.complete(
                 &self.messages,
                 &mut |event| {
@@ -1053,10 +1229,12 @@ impl<P: Provider> Session<P> {
                             attempts += 1;
                             partial.clear();
                             partial_reasoning.clear();
+                            held.clear();
                         }
                         StreamEvent::Retry { .. } => {
                             partial.clear();
                             partial_reasoning.clear();
+                            held.clear();
                         }
                         StreamEvent::AttemptFinished(report) => reports.push(report.clone()),
                         StreamEvent::Text(text) => partial.push_str(text),
@@ -1065,7 +1243,13 @@ impl<P: Provider> Session<P> {
                         }
                         _ => {}
                     }
-                    on_event(SessionEvent::Stream(event));
+                    if hold_stream
+                        && matches!(&event, StreamEvent::Text(_) | StreamEvent::Reasoning(_))
+                    {
+                        held.push(event);
+                    } else {
+                        on_event(SessionEvent::Stream(event));
+                    }
                 },
                 cancel,
             );
@@ -1074,7 +1258,15 @@ impl<P: Provider> Session<P> {
                 log.record_fallbacks(&reports, n)?;
             }
             if cancel.load(Ordering::Acquire) {
-                self.commit_interrupted(committed, partial, partial_reasoning)?;
+                self.commit_interrupted(
+                    committed,
+                    if hold_stream { String::new() } else { partial },
+                    if hold_stream {
+                        String::new()
+                    } else {
+                        partial_reasoning
+                    },
+                )?;
                 bail!("Canceled");
             }
             let mut reply = match reply {
@@ -1095,7 +1287,7 @@ impl<P: Provider> Session<P> {
             else {
                 bail!("expected assistant reply");
             };
-            let answer = if tool_calls.is_empty() {
+            let mut answer = if tool_calls.is_empty() {
                 ensure!(
                     reply.finish_reason == "stop",
                     "provider did not complete the answer: {}",
@@ -1119,11 +1311,22 @@ impl<P: Provider> Session<P> {
                 }
                 None
             };
+            let waiting =
+                answer.is_some() && (!self.jobs.blocking()?.is_empty() || self.jobs.pending()?);
+            if waiting {
+                answer = None;
+            } else {
+                for event in held {
+                    on_event(SessionEvent::Stream(event));
+                }
+            }
             let mut results = Vec::new();
             let mut tools = Vec::new();
             let mut run_ms = 0;
             let mut output_bytes = 0;
             let mut tool_bytes = 0;
+            let mut query_usage = background::QueryUsage::default();
+            let mut query_calls = 0u64;
             let mut call_records = Vec::new();
             let mut calls_omitted = 0;
             let mut output_tokens = 0u64;
@@ -1134,6 +1337,7 @@ impl<P: Provider> Session<P> {
             };
             let step = self.log.as_ref().map_or(0, |log| log.ordinal + 1);
             let mut recorded = Vec::new();
+            let mut scopes = Vec::new();
             let host_recorder = recording_id
                 .as_ref()
                 .map(|_| Rc::new(RefCell::new(sandbox::record::Recorder::new(true))));
@@ -1168,6 +1372,11 @@ impl<P: Provider> Session<P> {
                     source = Some(row);
                     on_event(SessionEvent::RunStart(&run.code));
                 }
+                self.next_scope = self
+                    .next_scope
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("Run scope exhausted"))?;
+                scopes.push(self.next_scope);
                 let run_start = Instant::now();
                 let start_ms = recording_id.as_ref().map(|_| log::now_ms());
                 let run_recorder = host_recorder
@@ -1198,12 +1407,34 @@ impl<P: Provider> Session<P> {
                                     .clone()
                                     .filter(|_| self.process_enabled),
                                 local_rust_toolchain: self.local_rust_toolchain.clone(),
+                                jobs: Some(self.jobs.clone()),
+                                scope: self.next_scope,
+                                query: self.provider.isolated_query(
+                                    self.query_limits,
+                                    self.query_small_model.as_deref(),
+                                    self.log.as_ref().map(|log| crate::provider::QueryParent {
+                                        session_id: log.id.clone(),
+                                        directory: log.directory.clone(),
+                                        cwd: log.header["cwd"]
+                                            .as_str()
+                                            .map(PathBuf::from)
+                                            .unwrap_or_default(),
+                                        agent_sessions: self.agent_sessions.clone(),
+                                        snapshot: context::fork_snapshot(
+                                            &self.messages,
+                                            &reply.message,
+                                            &tools,
+                                        ),
+                                    }),
+                                ),
                             },
                         )?;
                         let preview = files
                             .record
                             .session_preview(self.run_output_bytes, None)
                             .expect("unreferenced preview");
+                        query_usage.add(&files.query_usage);
+                        query_calls += files.query_calls;
                         (preview, Some(files.record), files.changes)
                     } else {
                         let (result, owned) = execute(
@@ -1216,6 +1447,7 @@ impl<P: Provider> Session<P> {
                         );
                         (result, owned, Vec::new())
                     };
+                self.background_events(on_event)?;
                 let hook_payload = if self.hooks.after_edit_pending(changes.len(), false) {
                     let paths = changes
                         .iter()
@@ -1368,7 +1600,11 @@ impl<P: Provider> Session<P> {
                                 start_ms,
                                 self.run_output_bytes,
                                 Some(id),
-                                owned.process_tools(),
+                                (
+                                    owned.process_tools(),
+                                    owned.background_tools(),
+                                    owned.llm_tools(),
+                                ),
                             );
                             ensure!(
                                 recorder.enabled()
@@ -1413,11 +1649,30 @@ impl<P: Provider> Session<P> {
                 });
             }
             ensure!(!cancel.load(Ordering::Acquire), "Canceled");
+            if waiting {
+                self.provider.clear_previous_response();
+                if let Message::Assistant {
+                    content,
+                    continuation,
+                    reasoning_content,
+                    phase,
+                    legacy_reasoning,
+                    ..
+                } = &mut reply.message
+                {
+                    *content = Some("Waiting.".into());
+                    *continuation = None;
+                    *reasoning_content = None;
+                    *phase = None;
+                    *legacy_reasoning = None;
+                }
+            }
             if let Message::Assistant { step_effort, .. } = &mut reply.message {
                 *step_effort = Some(crate::provider::StepEffort {
                     effort: self.effort.clone(),
                 });
             }
+            let fold = self.tuning.tool_delivery() && !tools.is_empty();
             self.messages.push(reply.message);
             self.messages.extend(tools);
             let tokens = reply
@@ -1429,12 +1684,58 @@ impl<P: Provider> Session<P> {
             } else {
                 tokens.saturating_add(output_tokens)
             };
-            let mut record = json!({"usage":reply.usage,"turn_step":n,"effort":self.effort,
+            self.background_events(on_event)?;
+            let agent_calls = self.pending_agent_calls;
+            let mut step_usage = reply.usage.clone();
+            add_usage(&mut step_usage, &self.pending_agent_usage);
+            add_usage(
+                &mut step_usage,
+                &Usage {
+                    prompt_tokens: query_usage.prompt_tokens,
+                    completion_tokens: query_usage.completion_tokens,
+                    prompt_cache_hit_tokens: query_usage.prompt_cache_hit_tokens,
+                    prompt_cache_write_tokens: query_usage.prompt_cache_write_tokens,
+                },
+            );
+            let mut record = json!({"usage":step_usage,"llm_calls":query_calls,"agent_calls":agent_calls,"turn_step":n,"effort":self.effort,
                 "ms":elapsed(start),"model_ms":model_ms,"run_ms":run_ms,"attempts":attempts.max(1),
                 "tool_bytes":tool_bytes,"output_bytes":output_bytes,"run_results":results,"calls":call_records,"calls_omitted":calls_omitted,
                 "deliveries":[]});
+            if waiting {
+                record["waiting"] = json!(true);
+            }
             log::step_metrics(&mut record, &reports);
-            self.publish(*committed, record)?;
+            let jobs = self.jobs.clone();
+            let ids = jobs.ids();
+            let batch = jobs.commit(
+                if fold { Via::Fold } else { Via::Wait },
+                &scopes,
+                true,
+                output_bytes,
+                |batch| {
+                    if !batch.fold_text.is_empty()
+                        && let Some(Message::Tool { content, .. }) = self.messages.last_mut()
+                    {
+                        if let Some(last) = record["run_results"]
+                            .as_array_mut()
+                            .and_then(|rows| rows.last_mut())
+                        {
+                            last["output"] = json!(content);
+                        }
+                        content.push_str(&batch.fold_text);
+                        self.context_tokens = self
+                            .context_tokens
+                            .saturating_add(batch.fold_text.len() as u64 / 3 + 1);
+                    }
+                    record["output_bytes"] = json!(batch.output_bytes);
+                    record["deliveries"] = json!(batch.deliveries);
+                    if ids != TaskIds::default() {
+                        record["task_ids"] = json!(ids);
+                    }
+                    self.publish(*committed, record)
+                },
+            )?;
+            let charged_bytes = batch.output_bytes.unwrap_or(output_bytes);
             *committed = self.messages.len();
             if let Some(log) = &mut self.log {
                 log.ordinal += 1;
@@ -1444,13 +1745,24 @@ impl<P: Provider> Session<P> {
             stats.timing.model_ms += model_ms;
             stats.timing.run_ms += run_ms;
             stats.timing.tool_bytes += tool_bytes;
-            stats.timing.output_bytes += output_bytes;
-            add_usage(&mut stats.usage, &reply.usage);
+            stats.timing.output_bytes += charged_bytes;
+            stats.timing.llm_calls += query_calls;
+            stats.timing.agent_calls += agent_calls;
+            self.pending_agent_usage = Default::default();
+            self.pending_agent_calls = 0;
+            add_usage(&mut stats.usage, &step_usage);
             on_event(SessionEvent::Usage(&stats.usage));
+            if waiting {
+                on_event(SessionEvent::Notice("Waiting."));
+                self.settle_background(cancel, on_event)?;
+                *committed = self.messages.len();
+            }
             if let Some(answer) = answer {
                 return Ok(answer);
             }
         }
+        self.settle_background(cancel, on_event)?;
+        *committed = self.messages.len();
         bail!(
             "Turn stopped after {} steps (Step limit)",
             self.max_steps.unwrap_or(usize::MAX)
@@ -1729,6 +2041,9 @@ mod tests {
             user_home: None,
             codex_home: None,
             local_rust_toolchain: None,
+            agent_concurrency: 4,
+            query_limits: Default::default(),
+            query_small_model: None,
         };
         let mut session = Session::open(
             Mock {
@@ -1786,6 +2101,9 @@ mod tests {
             user_home: None,
             codex_home: None,
             local_rust_toolchain: None,
+            agent_concurrency: 4,
+            query_limits: Default::default(),
+            query_small_model: None,
         };
         let mut session = Session::open(
             Mock {
@@ -1843,6 +2161,9 @@ mod tests {
             user_home: None,
             codex_home: None,
             local_rust_toolchain: None,
+            agent_concurrency: 4,
+            query_limits: Default::default(),
+            query_small_model: None,
         };
         let mut reply = call("first");
         if let Message::Assistant { tool_calls, .. } = &mut reply.message {
@@ -1905,6 +2226,7 @@ mod tests {
             Message::User {
                 content: "exact constraint".into(),
                 images: vec![],
+                local: Default::default(),
             },
             answer(&"old".repeat(4500)).message,
             answer(&"older".repeat(3000)).message,

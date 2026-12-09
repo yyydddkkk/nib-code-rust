@@ -107,6 +107,7 @@ fn responses_restored_reasoning_serializes_independent_messages() {
             Message::User {
                 content: "next".into(),
                 images: vec![],
+                local: Default::default(),
             },
         ])
         .unwrap();
@@ -326,6 +327,7 @@ fn responses_system_placement_and_thinking_defaults() {
         Message::User {
             content: "quoted \"text\"".into(),
             images: vec![],
+            local: Default::default(),
         },
         Message::System {
             content: "last\nsystem".into(),
@@ -535,6 +537,7 @@ fn anthropic_restored_history_and_adaptive_effort_matrix() {
     let user = |text: &str| Message::User {
         content: text.into(),
         images: vec![],
+        local: Default::default(),
     };
     let history = [
         user("first"),

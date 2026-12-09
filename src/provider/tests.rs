@@ -85,6 +85,7 @@ fn chat_wire_omits_null_fields_and_tools_for_summary() {
         Message::User {
             content: "hi".into(),
             images: vec![],
+            local: Default::default(),
         },
         Message::Assistant {
             content: Some(String::new()),
@@ -660,6 +661,7 @@ fn rejects_large_upload_before_body_and_does_not_retry() {
             &[Message::User {
                 content: "x".repeat(16 * 1024 * 1024),
                 images: vec![],
+                local: Default::default(),
             }],
             &mut |e| {
                 assert!(matches!(
@@ -716,6 +718,7 @@ fn rejection_after_partial_upload_stops_producer_with_client_alive() {
             &[Message::User {
                 content: "x".repeat(16 * 1024 * 1024),
                 images: vec![],
+                local: Default::default(),
             }],
             &mut |e| events.push(e),
             &AtomicBool::new(false),

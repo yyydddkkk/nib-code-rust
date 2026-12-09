@@ -1,6 +1,6 @@
 (() => {
-    const entries = JSON.parse(__entries), start = __start, script = __script, log = __log, native = __nativeFileTools, processTools = __nativeProcessTools;
-    delete globalThis.__entries; delete globalThis.__start; delete globalThis.__script; delete globalThis.__log; delete globalThis.__nativeFileTools; delete globalThis.__nativeProcessTools;
+    const entries = JSON.parse(__entries), start = __start, script = __script, log = __log, native = __nativeFileTools, processTools = __nativeProcessTools, backgroundTools=__nativeBackgroundTools,llmTools=__nativeLlmTools;
+    delete globalThis.__entries; delete globalThis.__start; delete globalThis.__script; delete globalThis.__log; delete globalThis.__nativeFileTools; delete globalThis.__nativeProcessTools; delete globalThis.__nativeBackgroundTools; delete globalThis.__nativeLlmTools;
     const stringify = JSON.stringify, parse = JSON.parse, str = String, NativeDate = Date;
     const equal = (a,b) => {
         if (a === b) return true;
@@ -32,7 +32,7 @@
     const pending = [];
     let index = 0, seq = 0, divergence = null;
     const expected = e => e ? 'name='+e.name+' args='+stringify(e.args) : 'no call';
-    const names = new Set([...(native ? ['read','write','edit','glob','grep','sleep',...(processTools?['bash']:[])] : ['mcp','mcp_schema','sleep','read','view','edit','write','grep','glob','fetch','search','bash','stop','llm','agent']), ...entries.map(e=>e.name)]);
+    const names = new Set([...(native ? ['read','write','edit','glob','grep','sleep',...(processTools?['bash']:[]),...(llmTools?['llm','agent']:[]),...(backgroundTools?['wait','stop']:[])] : ['mcp','mcp_schema','sleep','read','view','edit','write','grep','glob','fetch','search','bash','stop','llm','agent']), ...entries.map(e=>e.name)]);
     const invoke = (name,args={}) => new Promise((resolve,reject) => {
         if (native && name==='grep' && args?.pattern instanceof RegExp)
             args={...args,pattern:args.pattern.source,ignore_case:args.ignore_case??args.pattern.ignoreCase};

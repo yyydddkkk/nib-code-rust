@@ -192,7 +192,14 @@ impl Recorder {
         start_ms_epoch: u64,
         run_output_bytes: usize,
     ) {
-        self.finish_with_identity(created, end, start_ms_epoch, run_output_bytes, None, false)
+        self.finish_with_identity(
+            created,
+            end,
+            start_ms_epoch,
+            run_output_bytes,
+            None,
+            (false, false, false),
+        )
     }
 
     pub fn finish_with_identity(
@@ -202,7 +209,7 @@ impl Recorder {
         start_ms_epoch: u64,
         run_output_bytes: usize,
         identity: Option<&str>,
-        process_tools: bool,
+        tool_flags: (bool, bool, bool),
     ) {
         if !self.active {
             return;
@@ -214,8 +221,14 @@ impl Recorder {
         if let Some(identity) = identity {
             row["meta"]["rust_recording_id"] = json!(identity);
             row["meta"]["output_policy"] = json!(3);
-            if process_tools {
+            if tool_flags.0 {
                 row["meta"]["rust_process_tools"] = json!(true);
+            }
+            if tool_flags.1 {
+                row["meta"]["rust_background_tools"] = json!(true);
+            }
+            if tool_flags.2 {
+                row["meta"]["rust_llm_tools"] = json!(true);
             }
         }
         let _ = self.line(row);
@@ -307,5 +320,46 @@ mod tests {
         assert_eq!(r.value.as_deref(), Some("42"));
         assert!(!recorder.borrow().enabled());
         assert!(recorder.borrow().rows().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod concurrent_fixture {
+    use super::*;
+    #[test]
+    fn concurrent_mock_recorders_transfer_owned_rows_without_interleaving_runs() {
+        let (send, recv) = std::sync::mpsc::channel();
+        let workers = (0..2)
+            .map(|run| {
+                let send = send.clone();
+                std::thread::spawn(move || {
+                    let mut recorder = Recorder::new(true);
+                    recorder.begin(1, run);
+                    let result = json!({"fixture":run}).to_string();
+                    recorder.capture(0, "echo", "{}", true, &result);
+                    recorder.finish(1, &super::super::End::Ok, 0, 32768);
+                    send.send(recorder.rows().to_vec()).unwrap();
+                })
+            })
+            .collect::<Vec<_>>();
+        drop(send);
+        let mut runs = Vec::new();
+        for rows in recv {
+            let rows = std::str::from_utf8(&rows)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["run"], rows[1]["run"]);
+            assert_eq!(rows[0]["seq"], 0);
+            assert_eq!(rows[1]["meta"]["incomplete"], false);
+            runs.push(rows[0]["run"].as_u64().unwrap());
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        runs.sort_unstable();
+        assert_eq!(runs, [0, 1]);
     }
 }

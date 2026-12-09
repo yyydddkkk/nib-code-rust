@@ -15,16 +15,20 @@ pub struct LocalArgs {
     command: String,
     cwd: Option<PathBuf>,
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub background: bool,
+    #[serde(default)]
+    detached: bool,
 }
 
 #[derive(Serialize)]
 pub struct LocalResult {
-    exit_code: Option<i32>,
-    output: String,
+    pub exit_code: Option<i32>,
+    pub output: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    timed_out: bool,
+    pub timed_out: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    elapsed_ms: Option<u64>,
+    pub elapsed_ms: Option<u64>,
 }
 
 fn developer_argv(command: &str) -> Result<Vec<String>> {
@@ -91,14 +95,21 @@ pub(super) fn validated_toolchain(
     Ok(path)
 }
 
-pub fn execute(
+pub struct Prepared {
+    argv: Vec<String>,
+    cwd: PathBuf,
+    timeout: Duration,
+    rust_toolchain: Option<PathBuf>,
+}
+
+pub fn prepare(
     paths: &WorkspacePaths,
     user_home: Option<&Path>,
     base: &Path,
     args: LocalArgs,
-    cancel: &AtomicBool,
     configured_toolchain: Option<&Path>,
-) -> Result<LocalResult> {
+) -> Result<Prepared> {
+    ensure!(!args.detached, "Detached execution is not available");
     let mut argv = developer_argv(&args.command)?;
     let mut rust_toolchain = None;
     if matches!(
@@ -128,16 +139,30 @@ pub fn execute(
         (1..=1_800_000).contains(&timeout),
         "timeout_ms must be between 1 and 1800000"
     );
+    Ok(Prepared {
+        argv,
+        cwd,
+        timeout: Duration::from_millis(timeout),
+        rust_toolchain,
+    })
+}
+
+pub fn execute_prepared(
+    paths: &WorkspacePaths,
+    user_home: Option<&Path>,
+    prepared: Prepared,
+    cancel: &AtomicBool,
+) -> Result<LocalResult> {
     let result = super::isolated::run_argv(
         paths,
         user_home,
-        &cwd,
+        &prepared.cwd,
         super::isolated::Program {
-            argv: &argv,
-            rust_toolchain: rust_toolchain.as_deref(),
+            argv: &prepared.argv,
+            rust_toolchain: prepared.rust_toolchain.as_deref(),
         },
         &[],
-        Duration::from_millis(timeout),
+        prepared.timeout,
         cancel,
     )?;
     let output =

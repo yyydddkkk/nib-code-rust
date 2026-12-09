@@ -3,6 +3,7 @@ mod metrics;
 #[cfg(test)]
 mod protocol_tests;
 mod protocols;
+mod query;
 #[cfg(test)]
 mod tests;
 mod timing;
@@ -41,6 +42,8 @@ pub enum Message {
         content: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<nib::image::Image>,
+        #[serde(flatten)]
+        local: LocalUser,
     },
     Assistant {
         content: Option<String>,
@@ -62,6 +65,27 @@ pub enum Message {
         tool_call_id: String,
         content: String,
     },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalUser {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_kind: Option<nib::background::Kind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interjection: bool,
+}
+impl LocalUser {
+    pub fn ordinary(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_none_or(|source| !matches!(source, "background" | "undo"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,6 +247,13 @@ pub enum StreamEvent {
     },
 }
 
+pub(crate) struct QueryParent {
+    pub session_id: String,
+    pub directory: std::path::PathBuf,
+    pub cwd: std::path::PathBuf,
+    pub snapshot: Vec<Message>,
+    pub agent_sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+}
 pub trait Provider {
     // Session owns the stable cache identity, including inherited fork routes.
     fn set_cache_key(&mut self, _key: &str) {}
@@ -244,6 +275,14 @@ pub trait Provider {
 
     fn supports_images(&self) -> bool {
         false
+    }
+    fn isolated_query(
+        &self,
+        _limits: nib::background::QueryLimits,
+        _small_model: Option<&str>,
+        _parent: Option<QueryParent>,
+    ) -> Option<std::sync::Arc<dyn nib::background::QueryCapability>> {
+        None
     }
 
     fn complete(
@@ -308,13 +347,18 @@ struct CodexLogin {
 #[derive(Clone, Copy)]
 enum RequestMode {
     Interactive,
+    Query,
+    ChildQuery,
     Summary { max_tokens: u32 },
 }
 
 impl RequestMode {
+    fn tools_allowed(self) -> bool {
+        matches!(self, Self::Interactive)
+    }
     fn summary_tokens(self) -> Option<u32> {
         match self {
-            Self::Interactive => None,
+            Self::Interactive | Self::Query | Self::ChildQuery => None,
             Self::Summary { max_tokens } => Some(max_tokens),
         }
     }
@@ -508,7 +552,7 @@ impl ChatCompletions {
         if self.wire.protocol != Protocol::ChatCompletions {
             return wire::body(self, messages, &tool, &rerun, mode);
         }
-        let tools = summary_tokens.is_none().then(
+        let tools = mode.tools_allowed().then(
             || json!([{"type":"function","function":tool},{"type":"function","function":rerun}]),
         );
         let thinking = if summary_tokens.is_some() {
@@ -549,8 +593,20 @@ impl ChatCompletions {
             .iter_mut()
             .zip(messages)
         {
-            if let Message::User { content, images } = message {
-                wire_message.as_object_mut().unwrap().remove("images");
+            if let Message::User {
+                content, images, ..
+            } = message
+            {
+                for key in [
+                    "images",
+                    "source",
+                    "background_id",
+                    "background_kind",
+                    "background_ok",
+                    "interjection",
+                ] {
+                    wire_message.as_object_mut().unwrap().remove(key);
+                }
                 if !images.is_empty() {
                     wire_message["content"] =
                         json!(budget.parts(content, images, nib::image::Wire::Chat));
@@ -815,6 +871,19 @@ impl Provider for ChatCompletions {
 
     fn supports_images(&self) -> bool {
         self.wire.vision
+    }
+    fn isolated_query(
+        &self,
+        limits: nib::background::QueryLimits,
+        small_model: Option<&str>,
+        parent: Option<QueryParent>,
+    ) -> Option<std::sync::Arc<dyn nib::background::QueryCapability>> {
+        Some(std::sync::Arc::new(query::IsolatedQuery::new(
+            self,
+            limits,
+            small_model,
+            parent,
+        )))
     }
 
     fn complete(

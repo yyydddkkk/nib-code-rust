@@ -1,4 +1,8 @@
-//! Background bookkeeping only. No job execution, threads, I/O or Session hooks.
+//! Background task identity, owned local workers and transactional delivery.
+mod jobs;
+mod query;
+pub use jobs::{JobOutcome, Jobs};
+pub use query::{AgentOutcome, QueryCapability, QueryLimits, QueryOutcome, QueryUsage};
 mod recovery;
 pub use recovery::Recovery;
 
@@ -133,9 +137,14 @@ pub struct Delivery {
 pub struct Message {
     pub role: &'static str,
     pub content: String,
-    pub source: &'static str,
-    pub background_id: String,
-    pub background_kind: Kind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_kind: Option<Kind>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interjection: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_ok: Option<bool>,
 }
@@ -170,9 +179,10 @@ impl Completion {
         Message {
             role: "user",
             content: self.text.clone(),
-            source: "background",
-            background_id: self.event.id.clone(),
-            background_kind: self.event.kind,
+            source: Some("background"),
+            background_id: Some(self.event.id.clone()),
+            background_kind: Some(self.event.kind),
+            interjection: false,
             background_ok: self.event.ok,
         }
     }
@@ -212,6 +222,7 @@ struct Task {
     kind: Kind,
     detached: bool,
     status: Status,
+    creation: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -238,6 +249,15 @@ impl Default for Limits {
 
 pub const STOP_NOTICE: &str =
     "Task canceled; unfinished validation has no passing result. Restarting repeats its work.";
+/// A single pending operation receives the same bounded foreground grace as
+/// the reference. The native whole-Run transition is not enabled by this helper.
+pub fn auto_background_threshold(limit_ms: u64, pending: usize) -> u64 {
+    if pending == 1 {
+        limit_ms.saturating_add(limit_ms.saturating_mul(2).min(20_000))
+    } else {
+        limit_ms
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Stop {
     pub id: String,
@@ -250,15 +270,21 @@ impl Stop {
     }
 }
 
+enum InboxItem {
+    Completion(Completion),
+    User(String),
+}
+
 /// Only bookkeeping: callers manually supply mock outcomes. No callbacks launch work.
 pub struct TaskBook {
     limits: Limits,
     ids: TaskIds,
     tasks: BTreeMap<String, Task>,
-    inbox: VecDeque<Completion>,
+    inbox: VecDeque<InboxItem>,
     waited: Vec<(u64, Completion)>,
     pending_bytes: u64,
     recovered_slots: usize,
+    next_creation: usize,
 }
 
 impl TaskBook {
@@ -285,6 +311,7 @@ impl TaskBook {
             waited: vec![],
             pending_bytes: 0,
             recovered_slots: 0,
+            next_creation: 0,
         })
     }
     /// Resume bookkeeping only; lost invocations never regain execution occupancy.
@@ -296,7 +323,8 @@ impl TaskBook {
             "task capacity reached on resume"
         );
         book.recovered_slots = lost.len();
-        book.inbox.extend(lost);
+        book.inbox
+            .extend(lost.into_iter().map(InboxItem::Completion));
         book.pending_bytes = recovery.pending_bytes;
         Ok(book)
     }
@@ -334,15 +362,55 @@ impl TaskBook {
             "concurrency limit reached"
         );
         let id = self.ids.allocate(kind)?;
+        let creation = self.next_creation;
+        self.next_creation += 1;
         self.tasks.insert(
             id.clone(),
             Task {
                 kind,
                 detached,
                 status: Status::Queued,
+                creation,
             },
         );
         Ok(Event::new(id, kind, EventState::Started, None))
+    }
+    pub fn register_agent_reuse(&mut self, id: &str) -> Result<Event> {
+        let number = id
+            .strip_prefix('a')
+            .and_then(|n| n.parse::<u64>().ok())
+            .context("invalid agent id")?;
+        ensure!(number > 0 && number <= self.ids.agent, "unknown agent id");
+        ensure!(
+            !self.status(id).is_some_and(Status::active),
+            "agent is already active"
+        );
+        ensure!(
+            !self.queued().any(|c| c.event.id == id),
+            "wait for the previous agent result before reuse"
+        );
+        ensure!(
+            self.tasks.contains_key(id)
+                || self.tasks.len() + self.recovered_slots < self.limits.tasks,
+            "task capacity reached"
+        );
+        let creation = self.next_creation;
+        self.next_creation += 1;
+        self.tasks.insert(
+            id.into(),
+            Task {
+                kind: Kind::Agent,
+                detached: false,
+                status: Status::Queued,
+                creation,
+            },
+        );
+        Ok(Event::new(
+            id.into(),
+            Kind::Agent,
+            EventState::Started,
+            None,
+        ))
     }
     pub fn start(&mut self, id: &str) -> Result<()> {
         let task = self.tasks.get(id).context("unknown background task")?;
@@ -385,19 +453,21 @@ impl TaskBook {
         } else {
             format!("[background {} {id} finished]\n", t.kind.name())
         };
-        let text = bounded_text(prefix, body, self.limits.output_bytes);
-        let event = Event::new(
+        let body = crate::sandbox::redaction::mask(body, crate::sandbox::redaction::Text::Plain);
+        let text = bounded_text(prefix, &body, self.limits.output_bytes);
+        let mut event = Event::new(
             id.into(),
             t.kind,
             EventState::Finished,
             Some(state == Status::Done),
         );
+        event.result = Some(text.clone());
         t.status = state;
-        self.inbox.push_back(Completion {
+        self.inbox.push_back(InboxItem::Completion(Completion {
             event,
             text,
             run_scope,
-        });
+        }));
         Ok(())
     }
     /// Synchronous cancellation of an inert mock task. There is no worker to join.
@@ -416,11 +486,13 @@ impl TaskBook {
     /// Ordinary tasks must settle before normal Turn completion; detached tasks
     /// are excluded. A failed/aborted Turn or Session exit uses cancel_all.
     pub fn blocking(&self) -> Vec<String> {
-        self.tasks
+        let mut tasks = self
+            .tasks
             .iter()
-            .filter(|(_, t)| !t.detached && t.status.active())
-            .map(|(id, _)| id.clone())
-            .collect()
+            .filter(|(_, task)| !task.detached && task.status.active())
+            .collect::<Vec<_>>();
+        tasks.sort_by_key(|(_, task)| task.creation);
+        tasks.into_iter().map(|(id, _)| id.clone()).collect()
     }
     /// Teardown cancels outstanding identities without promising a result delivery.
     /// Already queued completions are retained until the owner discards the book.
@@ -435,13 +507,36 @@ impl TaskBook {
         canceled
     }
     pub fn queued(&self) -> impl Iterator<Item = &Completion> {
-        self.inbox.iter()
+        self.inbox.iter().filter_map(|item| match item {
+            InboxItem::Completion(c) => Some(c),
+            InboxItem::User(_) => None,
+        })
+    }
+    pub fn queue_user(&mut self, text: String) -> Result<()> {
+        ensure!(
+            !text.trim().is_empty() && text.len() <= 1024 * 1024,
+            "invalid queued user input"
+        );
+        ensure!(
+            self.inbox.len() < self.limits.tasks,
+            "inbox capacity reached"
+        );
+        self.inbox.push_back(InboxItem::User(text));
+        Ok(())
     }
     /// Claim the oldest queued result by ID once. Receipts follow the consuming
     /// Run's scope, including when the owner Run is itself subsequently claimed.
     pub fn claim(&mut self, id: &str, scope: u64) -> Option<Completion> {
-        let index = self.inbox.iter().position(|c| c.event.id == id)?;
-        let c = self.inbox.remove(index).unwrap();
+        let index = self
+            .inbox
+            .iter()
+            .position(|item| matches!(item,InboxItem::Completion(c) if c.event.id==id))?;
+        let InboxItem::Completion(c) = self.inbox.remove(index).unwrap() else {
+            unreachable!()
+        };
+        if !self.tasks.contains_key(id) {
+            self.recovered_slots = self.recovered_slots.saturating_sub(1);
+        }
         if let Some(owner) = c.run_scope {
             for (by, _) in &mut self.waited {
                 if *by == owner {
@@ -453,8 +548,11 @@ impl TaskBook {
         Some(c)
     }
     pub fn discard_aborted_waits(&mut self) {
-        self.waited
-            .retain(|(scope, _)| self.inbox.iter().any(|c| c.run_scope == Some(*scope)));
+        self.waited.retain(|(scope, _)| {
+            self.inbox
+                .iter()
+                .any(|item| matches!(item,InboxItem::Completion(c) if c.run_scope==Some(*scope)))
+        });
     }
     pub fn pending_bytes(&self) -> u64 {
         self.pending_bytes
@@ -470,6 +568,23 @@ impl TaskBook {
         scopes: &[u64],
         model_step: bool,
         own_output_bytes: u64,
+        persist: impl FnOnce(&Batch) -> Result<()>,
+    ) -> Result<Batch> {
+        self.commit_selected(via, scopes, model_step, own_output_bytes, true, persist)
+    }
+    pub fn commit_background_only(
+        &mut self,
+        persist: impl FnOnce(&Batch) -> Result<()>,
+    ) -> Result<Batch> {
+        self.commit_selected(Via::Insert, &[], false, 0, false, persist)
+    }
+    fn commit_selected(
+        &mut self,
+        via: Via,
+        scopes: &[u64],
+        model_step: bool,
+        own_output_bytes: u64,
+        include_users: bool,
         persist: impl FnOnce(&Batch) -> Result<()>,
     ) -> Result<Batch> {
         ensure!(
@@ -493,7 +608,28 @@ impl TaskBook {
         };
         let mut pending = if model_step { 0 } else { self.pending_bytes };
         if via != Via::Wait {
-            for c in &self.inbox {
+            for item in &self.inbox {
+                let InboxItem::Completion(c) = item else {
+                    if include_users && let InboxItem::User(text) = item {
+                        match via {
+                            Via::Insert => batch.messages.push(Message {
+                                role: "user",
+                                content: text.clone(),
+                                source: None,
+                                background_id: None,
+                                background_kind: None,
+                                background_ok: None,
+                                interjection: true,
+                            }),
+                            Via::Fold => {
+                                batch.fold_text.push_str("\n\n[user message]\n");
+                                batch.fold_text.push_str(text);
+                            }
+                            Via::Wait => unreachable!(),
+                        }
+                    }
+                    continue;
+                };
                 let receipt = c.receipt(via);
                 pending = pending
                     .checked_add(receipt.output_bytes)
@@ -519,7 +655,12 @@ impl TaskBook {
         }
         persist(&batch)?;
         if via != Via::Wait {
-            self.inbox.clear();
+            if include_users {
+                self.inbox.clear();
+            } else {
+                self.inbox.retain(|item| matches!(item, InboxItem::User(_)));
+            }
+            self.recovered_slots = 0;
         }
         self.waited
             .retain(|(scope, _)| !selected_scopes.contains(scope));

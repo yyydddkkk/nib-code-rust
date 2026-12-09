@@ -128,9 +128,14 @@ files/platform-process owners.
   process completion summaries use creation indices, not source text.
   Unsupported native platforms fail closed pending their own review.
   Maintainer-approved safety differences are recorded in the platform review.
-- **Background:** move owned Run/job state and delivery independently of UI,
-  preserve task IDs/cancellation, account for actual child/wait observations,
-  handle concurrent recording ownership and auto-background thresholds.
+- **Background:** Session owns an actual bounded local job registry with
+  cancel/join, stable identities, transactional FIFO and wait receipts.
+  Approved isolated local commands and tool-free child requests may run
+  in owned background jobs; no detached/unrestricted or recursive child
+  host-action loop. Data-only fork/reuse and actual durable recovery are
+  implemented. Automatic whole-Run transitions remain an explicit safety
+  difference; deterministic mock Run workers validate their core limits.
+  See the background review for exact limitations.
 - **Replay/images:** connect canonical host capture to durable Session
   recording, including committed hash recovery and strict recorded/virtual
   call replay. Preserve images and actual result references at handoff.

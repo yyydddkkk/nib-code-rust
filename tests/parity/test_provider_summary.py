@@ -60,8 +60,9 @@ def fixture(provider, model, protocol, failure="partial", reasoning_summary="off
     requests = []
     received_at = []
     stop = threading.Event()
-    # Meaningful reported context growth, as in the reference provider mock.
-    replies = [stream(protocol, "x" * 1400,prompt_tokens=n) for n in (400,900,1400)]
+    # Meaningful reported context growth, with room for the expanded tool guidance.
+    # Keep the exact conversation-based summary budget independent of prompt size.
+    replies = [stream(protocol, "x" * 1400,prompt_tokens=n) for n in (400,900,1750)]
     if failure in ("partial", "idle"):
         replies += [stream(protocol, FAILED, complete=False), stream(protocol, SUMMARY)]
     elif failure == "terminal":
@@ -100,7 +101,7 @@ def fixture(provider, model, protocol, failure="partial", reasoning_summary="off
             path.mkdir()
         base = f"http://127.0.0.1:{server.server_port}"
         env = dict(HOME=directory, USERPROFILE=directory, NIB_HOME=str(home), CODEX_HOME=str(codex),
-                   NIB_PROVIDER=provider, NIB_MODEL=model, NIB_BASE_URL=base, NIB_CONTEXT_WINDOW="2000",
+                   NIB_PROVIDER=provider, NIB_MODEL=model, NIB_BASE_URL=base, NIB_CONTEXT_WINDOW="2400",
                    NIB_API_KEY=KEY, OPENAI_API_KEY=KEY, ANTHROPIC_API_KEY=KEY, XAI_API_KEY=KEY,
                    LOCAL_API_KEY=KEY, DEEPSEEK_API_KEY=KEY, NIB_CODEX_TRANSPORT="sse", NIB_REASONING_SUMMARY=reasoning_summary,
                    NO_PROXY="127.0.0.1")
@@ -109,7 +110,7 @@ def fixture(provider, model, protocol, failure="partial", reasoning_summary="off
         if provider == "local":
             (home / "config.toml").write_text(
                 '[providers.local]\nprotocol = "chat_completions"\napi_key_env = "LOCAL_API_KEY"\nmax_output = 4096\n'
-                f'base_url = "{base}"\nmodel = "{model}"\ncontext_window = 2000\n')
+                f'base_url = "{base}"\nmodel = "{model}"\ncontext_window = 2400\n')
         if provider == "codex":
             (codex / "auth.json").write_text(json.dumps({"tokens": {
                 "access_token": KEY, "account_id": "synthetic-account", "refresh_token": "synthetic-refresh"}}))
@@ -279,7 +280,7 @@ class ProviderSummary(unittest.TestCase):
         with fixture("chat_completions","mock","chat") as (home,cwd,env,requests,replies,_):
             events,records=self.seed_and_compact(home,cwd,env)
             self.assertIn("Earlier session summary:\\n"+SUMMARY,json.dumps(records))
-            replies.extend(stream("chat","new"*450,prompt_tokens=n) for n in (400,900,1400))
+            replies.extend(stream("chat","new"*450,prompt_tokens=n) for n in (400,900,1750))
             replies.extend([stream("chat","updated handoff"),stream("chat",FINAL)])
             for _ in range(3):self.ask(cwd,env,"-c","newer history")
             events=self.ask(cwd,env,"-c",PENDING)
