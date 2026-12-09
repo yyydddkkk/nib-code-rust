@@ -51,7 +51,12 @@ class Terminal:
         return bytes(self.data)
 
     def rows(self):
-        return screen(self.read(), self.width, self.height)
+        # Rendering uses synchronized updates. A single PTY read may end
+        # mid-frame; a real terminal displays the last complete frame.
+        data = self.read()
+        marker = b"\x1b[?2026l"
+        end = data.rfind(marker)
+        return screen(data[:end + len(marker)] if end >= 0 else b"", self.width, self.height)
 
     def wait(self, predicate, message):
         until = time.monotonic() + 5
@@ -203,7 +208,7 @@ class TuiTest(unittest.TestCase):
             t.expect("codex/gpt-6.2-sol")
             t.send("gpt-6.1-t")
             t.expect("openai/gpt-6.1-terra")
-            self.assertTrue(t.shown("codex/gpt-6.1-terra"))
+            t.expect("codex/gpt-6.1-terra")
             t.send("\x1b[B\t")
             t.expect("/model openai/gpt-6.1-terra")
             self.assertFalse(t.shown("active model unchanged"))
@@ -285,6 +290,7 @@ class TuiTest(unittest.TestCase):
             t.send("First prompt\r")
             t.expect("First answer")
             t.wait(lambda: len(log.read_bytes().splitlines()) == 2, "first Step committed")
+            t.wait(lambda: not t.shown("Generating response") and not t.shown("Waiting for model"), "first Turn ended")
             before = log.read_bytes()
             t.send("/model deepseek/deepseek-v4-pro\r")
             t.expect("Enter select")
@@ -310,6 +316,7 @@ class TuiTest(unittest.TestCase):
                 self.assertEqual(requests[1]["messages"][0], requests[0]["messages"][0])
                 self.assertEqual(requests[1]["messages"][2]["content"], "First answer")
                 self.assertNotIn("reasoning_content", requests[1]["messages"][2])
+                resumed.wait(lambda: not resumed.shown("Generating response") and not resumed.shown("Waiting for model"), "second Turn ended")
                 resumed.send("/model deepseek/deepseek-flash\r")
                 resumed.expect("Enter select")
                 resumed.send("\r")
@@ -320,6 +327,7 @@ class TuiTest(unittest.TestCase):
                 self.assertEqual(requests[2]["model"], "deepseek-flash")
                 self.assertEqual(requests[2]["messages"][2]["reasoning_content"], "synthetic original reasoning")
                 self.assertEqual(requests[2]["messages"][4]["content"], "Second answer")
+                resumed.wait(lambda: not resumed.shown("Generating response") and not resumed.shown("Waiting for model"), "third Turn ended")
                 resumed.send("\x04")
                 self.assert_restored_terminal(resumed)
             self.assertEqual(log.read_bytes().splitlines()[0], header)
@@ -754,8 +762,10 @@ class TuiTest(unittest.TestCase):
             time.sleep(.1)
             self.assertNotIn(b"\x1b]52;c;", t.read()[start:])
             t.send(mouse(2,8,1) + mouse(2,8,1,True))
-            t.wait(lambda: b"\x1b]52;c;" in t.read()[start:], "explicit copy")
-            matches = re.findall(rb"\x1b\]52;c;([A-Za-z0-9+/=]*)\x1b\\", t.read()[start:])
+            # A PTY read can split an OSC escape; wait for its terminator as well.
+            pattern = rb"\x1b\]52;c;([A-Za-z0-9+/=]*)\x1b\\"
+            t.wait(lambda: re.search(pattern, t.read()[start:]) is not None, "complete explicit copy")
+            matches = re.findall(pattern, t.read()[start:])
             copied = base64.b64decode(matches[-1]).decode()
             numbers = list(map(int,re.findall(r"line-(\d{3})",copied)))
             self.assertGreater(len(numbers),32,copied)

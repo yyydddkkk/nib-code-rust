@@ -483,7 +483,25 @@ fn backpressured_upload_releases_connection_on_completion_or_cancellation() {
 
 #[test]
 fn repeated_reuse_cancel_and_recovery_release_all_sockets() {
-    const CYCLES: usize = 4;
+    reuse_cancel_cycles(4, || {});
+}
+
+// Run alone: cargo test --locked macos_transport_resource_soak -- --ignored --test-threads=1
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "isolated long-running descriptor and socket lifecycle check"]
+fn macos_transport_resource_soak() {
+    fn descriptors() -> usize {
+        std::fs::read_dir("/dev/fd").unwrap().count()
+    }
+    let baseline = descriptors();
+    // The fixture owns one listener; canceled attempts own neither a
+    // connection nor a runtime. The peer may still be closing one socket.
+    reuse_cancel_cycles(64, || assert!(descriptors() <= baseline + 2));
+    assert_eq!(descriptors(), baseline);
+}
+
+fn reuse_cancel_cycles(cycles: usize, after_cancel: impl Fn()) {
     const REQUESTS: usize = 8;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/", listener.local_addr().unwrap());
@@ -491,7 +509,7 @@ fn repeated_reuse_cancel_and_recovery_release_all_sockets() {
     let cancel = AtomicBool::new(false);
     thread::scope(|scope| {
         scope.spawn(|| {
-            for _ in 0..CYCLES {
+            for _ in 0..cycles {
                 let mut socket = accept(&listener);
                 for _ in 0..REQUESTS {
                     read_request(&mut socket);
@@ -506,7 +524,7 @@ fn repeated_reuse_cancel_and_recovery_release_all_sockets() {
             write_sse(&mut socket, SSE.len());
             assert_closed(&mut socket);
         });
-        for _ in 0..CYCLES {
+        for _ in 0..cycles {
             for _ in 0..REQUESTS {
                 assert!(
                     attempt(
@@ -532,6 +550,7 @@ fn repeated_reuse_cancel_and_recovery_release_all_sockets() {
             assert!(matches!(result, Err(e) if e.reason == "provider request canceled"));
             assert!(transport.connection.borrow().is_none());
             cancel.store(false, Ordering::Release);
+            after_cancel();
         }
         assert!(attempt(&transport, &endpoint, header_limits()).0.is_ok());
         assert!(transport.connection.borrow().is_some());

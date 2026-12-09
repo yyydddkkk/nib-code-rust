@@ -339,7 +339,7 @@ fn retry_notice_cancellation_and_sanitized_http_errors() {
         .unwrap();
     assert!(error.to_string().contains("canceled"));
     assert!(
-        matches!(&events[..], [StreamEvent::AttemptStarted, StreamEvent::AttemptFinished(_), StreamEvent::Retry { attempt: 1, delay_ms: 1000, reason }] if reason == "provider HTTP 503")
+        matches!(&events[..], [StreamEvent::AttemptStarted, StreamEvent::AttemptFinished(_), StreamEvent::Retry { attempt: 1, delay_ms: 1000, reason }] if reason == "provider HTTP 503: [redacted]")
     );
     worker.join().unwrap();
 
@@ -737,4 +737,122 @@ fn pre_canceled_request_never_connects() {
         .unwrap();
     assert!(error.to_string().contains("canceled"));
     assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn http_rejection_detail_is_bounded_and_preserves_status_class() {
+    for (status, payload, expected) in [
+        (
+            400,
+            "invalid request".to_owned(),
+            "provider HTTP 400: invalid request",
+        ),
+        (429, "try later".to_owned(), "provider HTTP 429: try later"),
+        (
+            503,
+            "service unavailable".to_owned(),
+            "provider HTTP 503: service unavailable",
+        ),
+        (
+            400,
+            "synthetic-\x1bkey".to_owned(),
+            "provider HTTP 400: [redacted]",
+        ),
+        (400, "x".repeat(64 * 1024 + 1), "provider HTTP 400"),
+    ] {
+        let (provider, worker) = server(move |socket, _| {
+            write!(
+                socket,
+                "HTTP/1.1 {status} Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .unwrap();
+            socket.write_all(payload.as_bytes()).unwrap();
+            closed(socket);
+        });
+        let failure = provider
+            .attempt(
+                &provider.body(&[]).unwrap(),
+                &mut |_| {},
+                &AtomicBool::new(false),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(failure.reason, expected);
+        assert_eq!(failure.retry, status == 429 || status >= 500);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn argument_only_stream_retries_with_fresh_timing_and_ordered_attempts() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        for attempt in 0..3 {
+            let (mut socket, _) = listener.accept().unwrap();
+            request(&mut socket);
+            headers(&mut socket, "text/event-stream");
+            if attempt < 2 {
+                socket.write_all(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"old\",\"function\":{\"name\":\"run\",\"arguments\":\"failed\"}}]}}],\"usage\":{\"prompt_tokens\":999}}\n\n").unwrap();
+            } else {
+                socket.write_all(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"new\",\"function\":{\"name\":\"run\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":7}}\n\ndata: [DONE]\n\n").unwrap();
+            }
+        }
+    });
+    let mut provider = ChatCompletions::new(&url, "mock".into(), None).unwrap();
+    let mut events = Vec::new();
+    let reply = provider
+        .complete(&[], &mut |e| events.push(e), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(reply.usage.prompt_tokens, 7);
+    let mut sequence = Vec::new();
+    let mut data = 0;
+    for event in &events {
+        match event {
+            StreamEvent::AttemptStarted => {
+                sequence.push("started");
+                data = 0;
+            }
+            StreamEvent::Data(n) => data += n,
+            StreamEvent::AttemptFinished(report) => {
+                assert!(data > 0);
+                sequence.push("finished");
+                if report.error.is_none() {
+                    assert_eq!(report.codes.len(), 1);
+                    assert_eq!(report.codes[0].tool_call_id, "new");
+                    assert_eq!(
+                        report.codes[0]
+                            .progress
+                            .iter()
+                            .map(|p| p[1])
+                            .collect::<Vec<_>>(),
+                        [1, 2]
+                    );
+                    assert_eq!(report.content_bytes, 2);
+                }
+            }
+            StreamEvent::Retry {
+                attempt, delay_ms, ..
+            } => {
+                assert_eq!(*delay_ms, 1000 << (*attempt - 1));
+                sequence.push("retry");
+            }
+            StreamEvent::ToolArguments { .. } => {}
+            other => panic!("unexpected visible event: {other:?}"),
+        }
+    }
+    assert_eq!(
+        sequence,
+        [
+            "started", "finished", "retry", "started", "finished", "retry", "started", "finished"
+        ]
+    );
+    let Message::Assistant { tool_calls, .. } = reply.message else {
+        panic!("expected assistant")
+    };
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(tool_calls[0].id, "new");
+    assert_eq!(tool_calls[0].function.arguments, "{}");
+    worker.join().unwrap();
 }

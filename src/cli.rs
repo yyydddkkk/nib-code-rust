@@ -16,6 +16,7 @@ Usage:
   nib logout <service>                  Remove nib's stored credential
   nib config show                       Show resolved configuration
   nib extensions                       Inspect local extension metadata
+  nib files <root> read|tail|diff|replace ...  Explicit offline text workflow
   nib replay                           Inspect recorded Runs offline
   nib images clear <id>                Delete stored images for an inactive Session
   nib session fork <id>                Copy committed history into a new inactive Session
@@ -62,6 +63,7 @@ pub enum Command {
     Logout(Vec<String>),
     ConfigShow,
     Extensions(Vec<String>),
+    Files(Vec<String>),
     Replay(Vec<String>),
     ClearImages(String),
     ForkSession(String),
@@ -153,6 +155,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, Error> {
             });
         }
         Some("extensions") => return Ok(Command::Extensions(args[1..].to_vec())),
+        Some("files") => return Ok(Command::Files(args[1..].to_vec())),
         Some("replay") => return Ok(Command::Replay(args[1..].to_vec())),
         Some("images") if args.len() == 3 && args[1] == "clear" => {
             return Ok(Command::ClearImages(args[2].clone()));

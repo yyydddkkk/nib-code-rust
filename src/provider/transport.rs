@@ -974,15 +974,26 @@ impl Transport {
                 401 => Failure::terminal(super::AUTH_FAILURE),
                 // An HTTP forwarding proxy can echo its credentials in its
                 // own error body. Never expose untrusted proxy detail.
-                413 if forwarded => Failure::terminal("HTTP 413"),
-                413 => rejection_detail(&mut response, key, clock).await,
-                _ => Failure {
-                    reason: format!("provider HTTP {status}"),
-                    retry: status == 429 || status >= 500,
-                    fallback: false,
-                    immediate: false,
-                    delay_ms: None,
-                },
+                _ => {
+                    let mut failure = Failure {
+                        reason: if status == 413 {
+                            "HTTP 413".into()
+                        } else {
+                            format!("provider HTTP {status}")
+                        },
+                        retry: status == 429 || status >= 500,
+                        fallback: false,
+                        immediate: false,
+                        delay_ms: None,
+                    };
+                    if !forwarded
+                        && let Some(detail) = rejection_detail(&mut response, key, clock).await
+                    {
+                        failure.reason.push_str(": ");
+                        failure.reason.push_str(&detail);
+                    }
+                    failure
+                }
             });
         }
         let media_type = response
@@ -1057,7 +1068,7 @@ async fn rejection_detail(
     response: &mut Response<Incoming>,
     key: Option<&str>,
     clock: &Clock<'_>,
-) -> Failure {
+) -> Option<String> {
     const LIMIT: usize = 64 * 1024;
     let mut bytes = Vec::new();
     // Only retain a complete, bounded explanation, as before. Never include
@@ -1067,23 +1078,22 @@ async fn rejection_detail(
             Ok(Ok(Some(chunk))) if chunk.len() <= LIMIT - bytes.len() => {
                 // Error detail isn't model output or attempt data metrics.
                 if !chunk.is_empty() && clock.network_progress().is_err() {
-                    return Failure::terminal("HTTP 413");
+                    return None;
                 }
                 bytes.extend_from_slice(&chunk);
             }
             Ok(Ok(None)) => break,
-            _ => return Failure::terminal("HTTP 413"),
+            _ => return None,
         }
     }
-    let detail = String::from_utf8(bytes).unwrap_or_default();
+    let detail: String = String::from_utf8(bytes)
+        .ok()?
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
     let detail = match key.filter(|k| !k.is_empty()) {
         Some(key) => detail.replace(key, "[redacted]"),
         None => detail,
     };
-    let detail: String = detail.chars().filter(|c| !c.is_control()).collect();
-    if detail.trim().is_empty() {
-        Failure::terminal("HTTP 413")
-    } else {
-        Failure::terminal(format!("HTTP 413: {}", detail.trim()))
-    }
+    (!detail.trim().is_empty()).then(|| detail.trim().to_owned())
 }
