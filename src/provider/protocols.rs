@@ -360,6 +360,7 @@ fn response_error(v: &Value, p: &ChatCompletions) -> Failure {
         safe_detail(e["message"].as_str().unwrap_or(code), p)
     };
     Failure {
+        error_name: "ProviderFailure",
         retry: !fatal,
         fallback: false,
         immediate: false,
@@ -515,6 +516,7 @@ impl Anthropic {
             "error" => {
                 let kind = v["error"]["type"].as_str().unwrap_or("api_error");
                 return Err(Failure {
+                    error_name: "ProviderFailure",
                     retry: matches!(kind, "overloaded_error" | "api_error" | "rate_limit_error"),
                     fallback: false,
                     immediate: false,

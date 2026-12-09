@@ -93,7 +93,7 @@ impl From<WireUsage> for Usage {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Chunk {
-    choices: Vec<Choice>,
+    choices: Option<Vec<Choice>>,
     usage: Option<WireUsage>,
     error: Option<serde::de::IgnoredAny>,
 }
@@ -146,7 +146,7 @@ struct Accumulator {
 }
 
 fn invalid() -> Failure {
-    Failure::retry("InvalidResponse: invalid provider response")
+    Failure::retry("InvalidResponse: invalid provider response").named("InvalidResponse")
 }
 
 impl Accumulator {
@@ -158,15 +158,18 @@ impl Accumulator {
     ) -> AttemptResult<()> {
         let chunk: Chunk = serde_json::from_slice(data).map_err(|_| invalid())?;
         if chunk.error.is_some() {
-            return Err(Failure::terminal("provider stream reported an error"));
+            return Err(
+                Failure::terminal("provider stream reported an error").named("ProviderFailed")
+            );
         }
-        if chunk.choices.len() > 1 || chunk.choices.iter().any(|c| c.index != 0) {
+        let choices = chunk.choices.ok_or_else(invalid)?;
+        if choices.len() > 1 || choices.iter().any(|c| c.index != 0) {
             return Err(invalid());
         }
         if let Some(usage) = chunk.usage {
             self.usage = usage.into();
         }
-        for choice in chunk.choices {
+        for choice in choices {
             if let Some(reason) = choice.finish_reason {
                 self.finish_reason = Some(reason);
             }
@@ -185,7 +188,9 @@ impl Accumulator {
             }
             for call in d.tool_calls {
                 if call.index >= MAX_CALLS {
-                    return Err(Failure::terminal("too many provider tool calls"));
+                    return Err(
+                        Failure::terminal("too many provider tool calls").named("TooManyToolCalls")
+                    );
                 }
                 if self.calls.len() <= call.index {
                     self.calls.resize_with(call.index + 1, PartialCall::default);
@@ -250,7 +255,7 @@ impl Accumulator {
 
 fn validate_calls(calls: &[ToolCall], finish_reason: &str) -> AttemptResult<()> {
     if calls.len() > MAX_CALLS {
-        return Err(Failure::terminal("too many provider tool calls"));
+        return Err(Failure::terminal("too many provider tool calls").named("TooManyToolCalls"));
     }
     let mut ids = std::collections::BTreeSet::new();
     if (finish_reason == "tool_calls" && calls.is_empty())
@@ -309,7 +314,8 @@ pub(super) async fn stream(
                 "IncompleteResponse: missing provider completion event"
             } else {
                 "incomplete provider response: missing [DONE]"
-            }));
+            })
+            .named("IncompleteResponse"));
         };
         emit(StreamEvent::Data(chunk.len()));
         total += chunk.len();

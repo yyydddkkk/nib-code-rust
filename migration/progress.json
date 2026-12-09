@@ -4,5 +4,10 @@
     "status": "prototype",
     "evidence": "Initial Rust Session/Provider/Run loop: 8 unit tests and 3 offline black-box tests passed on macOS arm64; not full parity."
   },
-  "accepted": {}
+  "accepted": {
+    "provider-streaming": {
+      "review": "Maintainer explicitly approved this slice after source and assertion review. All 41 due groups mapped; native Linux gate passed including observed pending TCP release, HTTP/HTTPS proxy forwarding and independently verified TLS hops, terminal retry taxonomy and 413 no-retry regression (16/40 failures under single-core contention before fix, 0/40 after). Chat reasoning matches by service as approved. Retain Rust system proxy/NO_PROXY and secure CONNECT policy and concurrent transport boundary as reviewed language/library differences; deferred protocol, record and native platform evidence remains assigned to later slices. See migration/provider-streaming-review.md.",
+      "accepted_at": "2026-12-09T05:49:35.136654+00:00"
+    }
+  }
 }

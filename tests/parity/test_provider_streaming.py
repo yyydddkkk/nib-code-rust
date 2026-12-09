@@ -10,9 +10,8 @@ covers wire and observable JSON behavior. Companion evidence includes:
 * src/provider/tests.rs and tests/parity/test_provider_summary.py for omitted
   null fields, reasoning replay, and tool-free request encoding and summaries.
   Interactive ask always advertises a tool.
-Native cancellation of a continuously pending kernel TCP handshake is still
-unverified. Provider/model reasoning mismatch and Codex diagnostic detail require
-separate review. Passing this gate alone does not establish full slice parity.
+The native Linux pending TCP handshake fixture is run separately by migrate.py.
+Codex diagnostic detail requires separate review. Passing this gate alone does not establish full slice parity.
 Run with NIB_TEST_BIN or target/debug/nib, never with a configured live provider.
 """
 import http.server

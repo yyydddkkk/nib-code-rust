@@ -2,7 +2,7 @@
 
 The target is full behavioral parity with nib 0.34.0, followed by a separately approved cutover. The current Rust Session loop is a prototype, not an accepted parity slice. The Zig reference is the sibling `../nib-code` at `87d4578afce2723267de4599b8df178185e200c8`. Read committed reference files with `git -C ../nib-code show <commit>:<path>` so the reference does not drift while Zig development continues. Do not edit the Zig repository.
 
-For linked Git worktrees, the runner first looks for the configured reference relative to that checkout, then falls back to the primary checkout's directory if the local path is absent. The pinned commit and inventory checks are unchanged.
+For linked Git worktrees, the runner first looks for the configured reference relative to that checkout, then falls back to the primary checkout's directory if the local path is absent. At each location, if `../nib-code` is absent, the runner also recognizes the renamed sibling `../nibcode`. The pinned commit and inventory checks are unchanged.
 
 The [execution plan](execution-plan.md) defines preparation, shared contracts, slice dependencies, case-level coverage and the review/delegation workflow. Keep preparation separate from acceptance. `cases.json` now records case ownership, due slices and planned test symbols; the runner checks due evidence, but assertion equivalence requires review.
 
@@ -19,7 +19,7 @@ python3 scripts/migrate.py next
 python3 scripts/migrate.py check
 ```
 
-The check requires the slice's actual parity test file, runs format, Clippy, all Rust unit tests, a debug build, existing black-box tests and every previously accepted parity gate. A failure stops the iteration; no progress is recorded. Review the diff and reference assertions, then explicitly accept:
+The check requires the slice's actual parity test file, runs format, Clippy, all Rust unit tests, a debug build, existing black-box tests and every previously accepted parity gate. On Linux, the provider streaming gate additionally runs the opt-in native pending TCP cancellation test. The CLI/release gate uses a separately built Release binary for its archive validation; other gates retain the Debug binary. A failure stops the iteration; no progress is recorded. Review the diff and reference assertions, then explicitly accept:
 
 ```sh
 python3 scripts/migrate.py accept --review 'Specific evidence from review and tests'
@@ -58,4 +58,4 @@ The final slice is more than a local green check:
 - Measure the full Rust and Zig agents on the same host, same workload and equivalent features using the reference memory, scheduler and prompt fixtures. Record cold/warm builds and target disk usage as well as release bytes, idle and working PSS/RSS, and latency. Never treat prototype measurements as parity measurements.
 - Preserve the dependency audit and release/install checks. Do not replace the installed Zig binary or publish a release without separate approval.
 
-`progress.json` records accepted slices, not an estimated completion percentage. The first migration task is streaming Chat Completions; missing `tests/parity/test_provider_streaming.py` is currently expected and intentionally blocks acceptance.
+`progress.json` records accepted slices, not an estimated completion percentage. The streaming Chat Completions gate now passes on native Linux (see [Linux validation](linux-native-validation.md)); assertion-equivalence review and maintainer acceptance remain separate.

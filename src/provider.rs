@@ -394,7 +394,7 @@ impl ChatCompletions {
             body["tools"] = tools;
         }
         // Strip opaque continuation from Chat wire messages, and only replay
-        // reasoning from the matching model/service (or legacy untagged Chat).
+        // reasoning from the matching Chat service (or legacy untagged Chat).
         let mut budget = wire::ImageBudget::new(messages, self.wire.vision);
         for (wire_message, message) in body["messages"]
             .as_array_mut()
@@ -459,9 +459,9 @@ impl ChatCompletions {
 
     fn matches(&self, continuation: &Continuation) -> bool {
         continuation.provider == self.wire.provider
-            && !continuation.model.is_empty()
-            && continuation.model == self.model
             && continuation.protocol == self.wire.protocol
+            && (self.wire.protocol == Protocol::ChatCompletions
+                || (!continuation.model.is_empty() && continuation.model == self.model))
     }
 
     fn continuation(&self, items: Vec<Value>) -> Continuation {
@@ -505,8 +505,7 @@ impl ChatCompletions {
                 .transport
                 .request_provider(self, bytes, &clock, on_event)
                 .await;
-            clock.check()?;
-            result
+            clock.check_result(result)
         });
         let result = result.map_err(|mut failure| {
             if failure.reason == AUTH_FAILURE {
@@ -526,6 +525,7 @@ type AttemptResult<T> = std::result::Result<T, Failure>;
 #[derive(Debug)]
 struct Failure {
     reason: String,
+    error_name: &'static str,
     retry: bool,
     fallback: bool,
     immediate: bool,
@@ -533,9 +533,23 @@ struct Failure {
 }
 
 impl Failure {
+    fn is_transient(&self) -> bool {
+        self.retry
+            && !matches!(
+                self.error_name,
+                "HttpStatus"
+                    | "InvalidCredentials"
+                    | "ProviderFailed"
+                    | "Canceled"
+                    | "OutOfMemory"
+                    | "TooManyToolCalls"
+            )
+    }
+
     fn retry(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
+            error_name: "ProviderFailure",
             retry: true,
             fallback: false,
             immediate: false,
@@ -557,9 +571,15 @@ impl Failure {
         }
     }
 
+    fn named(mut self, error_name: &'static str) -> Self {
+        self.error_name = error_name;
+        self
+    }
+
     fn terminal(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
+            error_name: "ProviderFailure",
             retry: false,
             fallback: false,
             immediate: false,
@@ -570,7 +590,7 @@ impl Failure {
 
 fn check_cancel(cancel: &AtomicBool) -> AttemptResult<()> {
     if cancel.load(Ordering::Acquire) {
-        Err(Failure::terminal("provider request canceled"))
+        Err(Failure::terminal("provider request canceled").named("Canceled"))
     } else {
         Ok(())
     }
@@ -641,12 +661,30 @@ impl ChatCompletions {
         on_event: &mut dyn FnMut(StreamEvent),
         cancel: &AtomicBool,
     ) -> Result<Reply> {
+        self.complete_with(body, mode, on_event, cancel, Self::attempt_at)
+    }
+
+    fn complete_with(
+        &mut self,
+        body: Value,
+        mode: RequestMode,
+        on_event: &mut dyn FnMut(StreamEvent),
+        cancel: &AtomicBool,
+        mut request: impl FnMut(
+            &Self,
+            &Value,
+            &mut dyn FnMut(StreamEvent),
+            &AtomicBool,
+            Instant,
+        ) -> AttemptResult<Reply>,
+    ) -> Result<Reply> {
         check_cancel(cancel).map_err(|e| anyhow::anyhow!(e.reason))?;
         let step_started = Instant::now();
         let mut immediate_used = false;
         for attempt in 1..=MAX_ATTEMPTS {
             let mut visible = false;
-            let result = self.attempt_at(
+            let result = request(
+                self,
                 &body,
                 &mut |event| {
                     visible |= matches!(event, StreamEvent::Text(_) | StreamEvent::Reasoning(_));
@@ -656,6 +694,9 @@ impl ChatCompletions {
                 step_started,
             );
             match result {
+                Err(failure) if cancel.load(Ordering::Acquire) || !failure.is_transient() => {
+                    bail!(failure.reason)
+                }
                 Err(failure) if failure.fallback && attempt < MAX_ATTEMPTS => {
                     self.wire.codex_websocket = false;
                     on_event(StreamEvent::Retry {
@@ -676,10 +717,9 @@ impl ChatCompletions {
                     return Ok(reply);
                 }
                 Err(failure)
-                    if !failure.retry
-                        || (visible
-                            && matches!(mode, RequestMode::Interactive)
-                            && self.wire.provider != "codex")
+                    if (visible
+                        && matches!(mode, RequestMode::Interactive)
+                        && self.wire.provider != "codex")
                         || attempt == MAX_ATTEMPTS =>
                 {
                     bail!(failure.reason)

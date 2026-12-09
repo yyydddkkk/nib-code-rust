@@ -140,7 +140,8 @@ class SessionLogTest(unittest.TestCase):
         self.assertEqual(self.requests[-1][2]["messages"][2]["reasoning_content"], "synthetic-chat-reason")
 
         # A reference-style later Step changes the active model. The old
-        # reasoning must not be relabeled or sent to that other model.
+        # Keep the original provenance; Zig replays Chat reasoning across
+        # models within the same service.
         history_len = len(self.requests[-1][2]["messages"]) + 1
         with path.open("a") as fp:
             fp.write(json.dumps({"from":history_len, "model":"other",
@@ -149,7 +150,9 @@ class SessionLogTest(unittest.TestCase):
         events = self.ask("--resume", path.stem, "three")
         request = self.requests[-1][2]
         self.assertEqual(request["model"], "other")
-        self.assertEqual(request["messages"][2], {"role":"assistant","content":"first"})
+        self.assertEqual(request["messages"][2], {"role":"assistant","content":"first",
+                                                "reasoning_content":"synthetic-chat-reason"})
+        self.assertEqual(self.records(path)[1]["messages"][-1], recorded)
         self.assertNotIn("synthetic-chat-reason", json.dumps(events))
 
     def test_stats_read_actual_records(self):

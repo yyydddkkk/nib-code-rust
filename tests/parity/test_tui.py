@@ -465,7 +465,7 @@ class TuiTest(unittest.TestCase):
                 self.assertEqual(requests[1]["reasoning_effort"], "low")
                 self.assertEqual(requests[1]["messages"][0], requests[0]["messages"][0])
                 self.assertEqual(requests[1]["messages"][2]["content"], "First answer")
-                self.assertNotIn("reasoning_content", requests[1]["messages"][2])
+                self.assertEqual(requests[1]["messages"][2]["reasoning_content"], "synthetic original reasoning")
                 resumed.wait(lambda: not resumed.shown("Generating response") and not resumed.shown("Waiting for model"), "second Turn ended")
                 resumed.send("/model deepseek/deepseek-flash\r")
                 resumed.expect("Enter select")

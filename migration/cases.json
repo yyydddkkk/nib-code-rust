@@ -367,6 +367,10 @@
         {
           "path": "src/provider/tests.rs",
           "symbol": "request_effort_and_sse_round_trip"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "chat_missing_choices_is_invalid_even_with_done"
         }
       ]
     },
@@ -455,6 +459,14 @@
         {
           "path": "tests/parity/test_provider_streaming.py",
           "symbol": "test_exhausted_retries_fail_clearly"
+        },
+        {
+          "path": "src/provider/timing.rs",
+          "symbol": "timeout_diagnostic_retains_prior_protocol_detail_and_cancel_wins"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "stalled_http_rejection_keeps_status_without_exposing_partial_detail"
         }
       ]
     },
@@ -586,6 +598,18 @@
         {
           "path": "src/provider/tests.rs",
           "symbol": "retry_notice_cancellation_and_sanitized_http_errors"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "chat_terminal_errors_preserve_classification_and_do_not_retry"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "http_rejection_detail_is_bounded_and_preserves_status_class"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "shared_retry_preserves_all_pinned_terminal_classes_and_attempt_limit"
         }
       ]
     },
@@ -609,6 +633,10 @@
         {
           "path": "src/provider/tests.rs",
           "symbol": "retry_notice_cancellation_and_sanitized_http_errors"
+        },
+        {
+          "path": "src/provider/tests.rs",
+          "symbol": "cancellation_at_attempt_finish_suppresses_retry_notice"
         }
       ]
     },
@@ -736,8 +764,17 @@
       "reference": "src/provider/cancel.zig",
       "owner": "provider-streaming",
       "due": "provider-streaming",
-      "tests": [],
-      "note": "Actual Hickory loopback DNS cancellation releases its UDP socket; owned pending connector future destruction and pending TLS socket closure pass. Native continuously pending kernel TCP establishment is still unverified: 18 loopback backlog attempts on macOS completed or reset, none remained pending. Do not treat the owned-future test as kernel TCP proof."
+      "tests": [
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "canceled_hickory_dns_releases_loopback_udp_socket"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "native_pending_tcp_connect_cancellation_releases_socket"
+        }
+      ],
+      "note": "Native Linux loopback run observed the owned kernel TCP socket continuously in SYN_SENT for at least 200 ms, then verified cancellation and descriptor release. Actual Hickory DNS socket release is separately tested. The native fixture remains opt-in outside the Linux migration gate; macOS pending handshake evidence is unavailable. See linux-native-validation.md."
     },
     {
       "id": "transport.rejection-after-upload-start",
@@ -857,9 +894,21 @@
         {
           "path": "src/provider/transport_tests.rs",
           "symbol": "unsupported_proxy_is_rejected_instead_of_bypassed"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "https_proxy_authenticates_both_hops_and_reuses_connection"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "https_proxy_rejects_wrong_certificates_on_either_hop"
+        },
+        {
+          "path": "src/provider/transport_tests.rs",
+          "symbol": "cancellation_closes_https_proxy_waiting_for_connect_response"
         }
       ],
-      "note": "Plain HTTP forwarding/CONNECT verified; exact proxy selection precedence and other schemes need compatibility review."
+      "note": "HTTP/HTTPS forwarding and CONNECT with verified independent TLS hops, pooling and NO_PROXY. Retain the Rust system matcher, loopback direct policy, and fail-closed unsupported schemes rather than copying Zig standard-library quirks, as delegated by maintainer."
     }
   ]
 }

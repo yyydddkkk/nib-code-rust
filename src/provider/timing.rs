@@ -45,6 +45,7 @@ impl Expired {
             "{name} timeout after {}s {detail}.",
             duration.as_secs_f64()
         ))
+        .named(self.error_name())
     }
 }
 
@@ -149,6 +150,26 @@ impl Clock<'_> {
         self.state.0.lock().unwrap().check(Instant::now())
     }
 
+    // A deadline can expire while obtaining a protocol diagnostic. Keep the
+    // already sanitized error detail, but let cancellation take precedence.
+    pub(super) fn check_result<T>(&self, result: AttemptResult<T>) -> AttemptResult<T> {
+        match self.check() {
+            Ok(()) => result,
+            Err(mut expired) => {
+                if expired.error_name != "Canceled"
+                    && let Err(previous) = result
+                {
+                    if previous.error_name == expired.error_name {
+                        return Err(previous);
+                    }
+                    expired.reason.push('\n');
+                    expired.reason.push_str(&previous.reason);
+                }
+                Err(expired)
+            }
+        }
+    }
+
     // Cancellation and total deadline apply before upload completion too.
     // The future owns the pending I/O; a cancellation/deadline drops it.
     // Check again after readiness so late progress cannot revive an attempt.
@@ -210,7 +231,9 @@ impl Clock<'_> {
             .unwrap()
             .metrics
             .arguments(index, count, self.step_started.elapsed())
-            .map_err(|_| Failure::terminal("argument timing allocation failed"))
+            .map_err(|_| {
+                Failure::terminal("argument timing allocation failed").named("OutOfMemory")
+            })
     }
 
     pub fn clear_arguments(&self) {
@@ -225,7 +248,9 @@ impl Clock<'_> {
         state
             .metrics
             .final_arguments(index, len, self.step_started.elapsed())
-            .map_err(|_| Failure::terminal("argument timing allocation failed"))?;
+            .map_err(|_| {
+                Failure::terminal("argument timing allocation failed").named("OutOfMemory")
+            })?;
         state.metrics.bind(index, call_index);
         Ok(())
     }
@@ -234,15 +259,8 @@ impl Clock<'_> {
         let mut state = self.state.0.lock().unwrap();
         let start_ms = state.started.duration_since(self.step_started).as_millis() as u64;
         let explicit_bindings = state.explicit_bindings;
-        // Deadline expiry is latched by the Clock, not inferred from retry text.
-        // Cancellation takes precedence in check_cancel, even over a latched expiry.
-        let error_name = result.as_ref().err().map(|failure| {
-            if failure.reason == "provider request canceled" {
-                "Canceled"
-            } else {
-                state.expired.map_or("ProviderFailure", Expired::error_name)
-            }
-        });
+        // The failure carries its classification independently of display text.
+        let error_name = result.as_ref().err().map(|failure| failure.error_name);
         let metrics = &mut state.metrics;
         let codes = if let Ok(Reply {
             message: Message::Assistant { tool_calls, .. },
@@ -259,13 +277,16 @@ impl Clock<'_> {
                             call.function.arguments.len(),
                             self.step_started.elapsed(),
                         )
-                        .map_err(|_| Failure::terminal("argument timing allocation failed"))?;
+                        .map_err(|_| {
+                            Failure::terminal("argument timing allocation failed")
+                                .named("OutOfMemory")
+                        })?;
                 }
                 metrics.bind(index, index);
             }
-            metrics
-                .finish(tool_calls)
-                .map_err(|_| Failure::terminal("argument timing allocation failed"))?
+            metrics.finish(tool_calls).map_err(|_| {
+                Failure::terminal("argument timing allocation failed").named("OutOfMemory")
+            })?
         } else {
             Vec::new()
         };
@@ -348,6 +369,33 @@ mod tests {
         s.last_byte = now + Duration::from_secs(4);
         s.last_content = s.last_byte;
         assert!(matches!(s.deadline().1, Expired::Request));
+    }
+
+    #[test]
+    fn timeout_diagnostic_retains_prior_protocol_detail_and_cancel_wins() {
+        let cancel = AtomicBool::new(false);
+        let clock = Clock::new(Limits::default(), &cancel, Instant::now());
+        let prior = || Failure::retry("Codex stream diagnostic").named("InvalidResponse");
+        let failure = clock.check_result::<()>(Err(prior())).unwrap_err();
+        assert_eq!(failure.reason, "Codex stream diagnostic");
+        assert_eq!(failure.error_name, "InvalidResponse");
+
+        clock.state.0.lock().unwrap().expired = Some(Expired::Idle);
+        let failure = clock.check_result::<()>(Err(prior())).unwrap_err();
+        assert_eq!(failure.error_name, "StreamIdleTimeout");
+        assert_eq!(
+            failure.reason,
+            "Stream idle timeout after 300s without receiving bytes.\nCodex stream diagnostic"
+        );
+        let reason = failure.reason.clone();
+        assert_eq!(
+            clock.check_result::<()>(Err(failure)).unwrap_err().reason,
+            reason
+        );
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        let failure = clock.check_result::<()>(Err(prior())).unwrap_err();
+        assert_eq!(failure.error_name, "Canceled");
+        assert_eq!(failure.reason, "provider request canceled");
     }
 
     #[test]

@@ -807,7 +807,7 @@ fn proxy_transport(matcher: Matcher) -> Transport {
     }
 }
 
-fn proxy_head(socket: &mut TcpStream) -> String {
+fn proxy_head(socket: &mut impl Read) -> String {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
@@ -1064,12 +1064,7 @@ fn verified_tls_over_connect_reuses_socket_and_stops_raw_progress_after_headers(
         websocket: RefCell::new(None),
         loopback: false,
         connection: RefCell::new(Some(
-            Connection::with_tls(
-                Dns::system(),
-                Some(Arc::new(matcher)),
-                hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(client_config),
-            )
-            .unwrap(),
+            Connection::with_tls(Dns::system(), Some(Arc::new(matcher)), client_config).unwrap(),
         )),
     };
     thread::scope(|scope| {
@@ -1136,6 +1131,218 @@ fn verified_tls_over_connect_reuses_socket_and_stops_raw_progress_after_headers(
         assert_eq!(report.bytes, 0);
         assert_eq!(data, 0);
         assert_eq!(report.first_data_ms, None);
+    });
+}
+
+fn test_certificate(roots: &mut rustls::RootCertStore, name: &str) -> Arc<rustls::ServerConfig> {
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+    roots.add(cert.der().clone()).unwrap();
+    Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )
+            .unwrap(),
+    )
+}
+
+#[test]
+fn https_proxy_authenticates_both_hops_and_reuses_connection() {
+    let mut roots = rustls::RootCertStore::empty();
+    let proxy_config = test_certificate(&mut roots, "127.0.0.1");
+    let origin_config = test_certificate(&mut roots, "provider.invalid");
+    let client_config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // An HTTPS proxy needs to support both absolute-form requests and
+    // CONNECT followed by an independent, certificate-verified origin TLS.
+    for endpoint in ["http://provider.invalid/", "https://provider.invalid/"] {
+        let tunneled = endpoint.starts_with("https:");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let matcher = Matcher::builder()
+            .all(format!(
+                "https://user:secret@{}",
+                listener.local_addr().unwrap()
+            ))
+            .build();
+        let transport = Transport {
+            websocket: RefCell::new(None),
+            loopback: false,
+            connection: RefCell::new(Some(
+                Connection::with_tls(
+                    Dns::system(),
+                    Some(Arc::new(matcher)),
+                    client_config.clone(),
+                )
+                .unwrap(),
+            )),
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut proxy = rustls::StreamOwned::new(rustls::ServerConnection::new(proxy_config.clone()).unwrap(), accept(&listener));
+                // Use the same assertions for the plaintext HTTP request on
+                // either of the two TLS-protected streams.
+                fn respond(stream: &mut (impl Read + Write), tunneled: bool) {
+                    for _ in 0..2 {
+                        let head = proxy_head(stream);
+                        if tunneled {
+                            assert!(head.starts_with("POST / HTTP/1.1\r\n"));
+                            assert!(!head.to_ascii_lowercase().contains("proxy-authorization"));
+                        } else {
+                            assert!(head.starts_with("POST http://provider.invalid/ HTTP/1.1\r\n"));
+                            assert!(head.contains("proxy-authorization: Basic dXNlcjpzZWNyZXQ=\r\n"));
+                        }
+                        let mut body = [0; 2];
+                        stream.read_exact(&mut body).unwrap();
+                        assert_eq!(&body, b"{}");
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n", SSE.len()).unwrap();
+                        stream.write_all(SSE).unwrap();
+                        stream.flush().unwrap();
+                    }
+                }
+                if tunneled {
+                    let head = proxy_head(&mut proxy);
+                    assert!(head.starts_with("CONNECT provider.invalid:443 HTTP/1.1\r\n"));
+                    assert!(head.contains("Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=\r\n"));
+                    proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                    proxy.flush().unwrap();
+                    let mut origin = rustls::StreamOwned::new(rustls::ServerConnection::new(origin_config.clone()).unwrap(), proxy);
+                    respond(&mut origin, true);
+                } else {
+                    respond(&mut proxy, false);
+                }
+            });
+            for _ in 0..2 {
+                let (result, report, data) = attempt(&transport, endpoint, header_limits());
+                assert!(result.is_ok(), "{:?}", result.err().map(|e| e.reason));
+                assert_eq!(report.bytes, SSE.len() as u64);
+                assert_eq!(data, SSE.len());
+            }
+        });
+    }
+}
+
+#[test]
+fn https_proxy_rejects_wrong_certificates_on_either_hop() {
+    let mut roots = rustls::RootCertStore::empty();
+    let proxy_config = test_certificate(&mut roots, "127.0.0.1");
+    let wrong_config = test_certificate(&mut roots, "wrong.invalid");
+    let client_config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    for wrong_proxy in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let matcher = Matcher::builder()
+            .all(format!(
+                "https://user:secret@{}",
+                listener.local_addr().unwrap()
+            ))
+            .build();
+        let transport = Transport {
+            websocket: RefCell::new(None),
+            loopback: false,
+            connection: RefCell::new(Some(
+                Connection::with_tls(
+                    Dns::system(),
+                    Some(Arc::new(matcher)),
+                    client_config.clone(),
+                )
+                .unwrap(),
+            )),
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let config = if wrong_proxy {
+                    wrong_config.clone()
+                } else {
+                    proxy_config.clone()
+                };
+                let mut proxy = rustls::StreamOwned::new(
+                    rustls::ServerConnection::new(config).unwrap(),
+                    accept(&listener),
+                );
+                if wrong_proxy {
+                    // Proxy credentials cannot be sent before its certificate is verified.
+                    assert_eq!(
+                        proxy.read(&mut [0]).unwrap_err().kind(),
+                        ErrorKind::InvalidData
+                    );
+                } else {
+                    let head = proxy_head(&mut proxy);
+                    assert!(head.starts_with("CONNECT provider.invalid:443 HTTP/1.1\r\n"));
+                    assert!(!head.contains("synthetic-model-key"));
+                    proxy.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                    proxy.flush().unwrap();
+                    let mut origin = rustls::StreamOwned::new(
+                        rustls::ServerConnection::new(wrong_config.clone()).unwrap(),
+                        proxy,
+                    );
+                    // Even with a verified proxy, the origin cannot receive model credentials when its certificate is wrong.
+                    assert_eq!(
+                        origin.read(&mut [0]).unwrap_err().kind(),
+                        ErrorKind::InvalidData
+                    );
+                }
+            });
+            let cancel = AtomicBool::new(false);
+            let clock = clock(&cancel);
+            let result = transport.run(transport.request(
+                "https://provider.invalid/",
+                Some("synthetic-model-key"),
+                b"{}".to_vec(),
+                &clock,
+                &mut |_| {},
+            ));
+            assert!(matches!(result, Err(e) if e.reason == "provider request failed"));
+            assert!(transport.connection.borrow().is_none());
+        });
+    }
+}
+
+#[test]
+fn cancellation_closes_https_proxy_waiting_for_connect_response() {
+    let mut roots = rustls::RootCertStore::empty();
+    let server = test_certificate(&mut roots, "127.0.0.1");
+    let client = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let matcher = Matcher::builder()
+        .all(format!("https://{}", listener.local_addr().unwrap()))
+        .build();
+    let transport = Transport {
+        websocket: RefCell::new(None),
+        loopback: false,
+        connection: RefCell::new(Some(
+            Connection::with_tls(Dns::system(), Some(Arc::new(matcher)), client).unwrap(),
+        )),
+    };
+    let cancel = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut proxy = rustls::StreamOwned::new(
+                rustls::ServerConnection::new(server).unwrap(),
+                accept(&listener),
+            );
+            assert!(
+                proxy_head(&mut proxy).starts_with("CONNECT provider.invalid:443 HTTP/1.1\r\n")
+            );
+            cancel.store(true, Ordering::Release);
+            assert_closed(&mut proxy.sock);
+        });
+        let clock = clock(&cancel);
+        let result = transport.run(transport.request(
+            "https://provider.invalid/",
+            None,
+            b"{}".to_vec(),
+            &clock,
+            &mut |_| {},
+        ));
+        assert!(matches!(result, Err(e) if e.error_name == "Canceled"));
+        assert!(transport.connection.borrow().is_none());
     });
 }
 

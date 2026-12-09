@@ -76,6 +76,28 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual(migrate.Migration(self.root).reference, (self.root / "reference").resolve())
             git.assert_not_called()
 
+    def test_renamed_reference_checkout(self):
+        self.plan["baseline"]["repository"] = "../nib-code"
+        checkout = self.root / "rust"
+        self.root = checkout
+        (checkout / "migration").mkdir(parents=True)
+        self.write()
+        alternate = checkout.parent / "nibcode"
+        alternate.mkdir()
+        self.assertEqual(migrate.Migration(checkout).reference, alternate)
+        configured = checkout.parent / "nib-code"
+        configured.mkdir()
+        self.assertEqual(migrate.Migration(checkout).reference, configured)
+        configured.rmdir()
+        linked = checkout.parent / "worktrees" / "linked"
+        linked.mkdir(parents=True)
+        self.root = linked
+        (linked / "migration").mkdir()
+        self.write()
+        self.file(".git", "gitdir: /unused/worktrees/linked\n")
+        with patch.object(subprocess, "check_output", return_value=str(checkout / ".git") + "\n"):
+            self.assertEqual(migrate.Migration(linked).reference, alternate)
+
     def test_inventory_and_prompt(self):
         m = migrate.Migration(self.root)
         with patch.object(m, "git", return_value=["src/main.zig", "tests/test_first.py"]):
@@ -317,6 +339,37 @@ class MigrationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing symbol"):
                 m.check(None)
             command.assert_not_called()
+
+    def test_native_transport_and_release_gate_use_correct_builds(self):
+        streaming = "tests/parity/test_provider_streaming.py"
+        release = "tests/parity/test_cli_release.py"
+        self.plan["tasks"][0]["gate"] = streaming
+        self.plan["tasks"][1]["gate"] = release
+        self.progress["accepted"] = {"one": {}}
+        self.file(streaming)
+        self.file(release)
+        m = self.migration()
+        calls = []
+
+        def command(args, env):
+            calls.append((args, env.get("NIB_TEST_BIN")))
+
+        with patch.object(migrate.sys, "platform", "linux"), patch.object(m, "command", side_effect=command), \
+                contextlib.redirect_stdout(io.StringIO()):
+            m.check(m.current())
+        self.assertEqual(calls, [
+            (["cargo", "fmt", "--check"], None),
+            (["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"], None),
+            (["cargo", "test", "--locked"], None),
+            (["cargo", "test", "--locked", "--bin", "nib",
+              "provider::transport::tests::native_pending_tcp_connect_cancellation_releases_socket",
+              "--", "--ignored", "--exact", "--test-threads=1"], None),
+            (["cargo", "build", "--locked"], None),
+            (["cargo", "build", "--locked", "--release"], None),
+            *[([sys.executable, gate], str(self.root / "target/debug/nib"))
+              for gate in ("tests/test_loop.py", "tests/test_migration.py", streaming)],
+            ([sys.executable, release], str(self.root / "target/release/nib")),
+        ])
 
     def test_actual_baseline_inventory(self):
         self.assertEqual(migrate.Migration(ROOT).inventory(), (166, 45))

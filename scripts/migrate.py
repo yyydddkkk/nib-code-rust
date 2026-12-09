@@ -45,7 +45,18 @@ class Migration:
     def reference_path(self):
         location = Path(self.baseline["repository"])
         candidate = (self.root / location).resolve()
-        if candidate.exists() or location.is_absolute() or not (self.root / ".git").is_file():
+        if candidate.exists() or location.is_absolute():
+            return candidate
+        # The Zig checkout is also named nibcode on some development hosts.
+        # Only relocate the configured sibling; the pinned inventory still
+        # has to match exactly.
+        def renamed(path):
+            return path.with_name("nibcode") if location == Path("../nib-code") else path
+
+        alternate = renamed(candidate)
+        if alternate.exists():
+            return alternate
+        if not (self.root / ".git").is_file():
             return candidate
         # Linked worktrees may live anywhere, while the configured Zig
         # reference remains beside the primary checkout. Resolve the common
@@ -56,7 +67,13 @@ class Migration:
         ).strip()
         git_dir = Path(common)
         if git_dir.name == ".git":
-            return (git_dir.parent / location).resolve()
+            primary = (git_dir.parent / location).resolve()
+            if primary.exists():
+                return primary
+            alternate = renamed(primary)
+            if alternate.exists():
+                return alternate
+            return primary
         return candidate
 
     @staticmethod
@@ -243,10 +260,20 @@ Run python3 scripts/migrate.py check. Report changed files, tests and remaining 
             self.command(["cargo", "fmt", "--check"], build_env)
             self.command(["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"], build_env)
             self.command(["cargo", "test", "--locked"], build_env)
+            if sys.platform == "linux" and "tests/parity/test_provider_streaming.py" in gates:
+                self.command(["cargo", "test", "--locked", "--bin", "nib",
+                              "provider::transport::tests::native_pending_tcp_connect_cancellation_releases_socket",
+                              "--", "--ignored", "--exact", "--test-threads=1"], build_env)
             self.command(["cargo", "build", "--locked"], build_env)
-            env["NIB_TEST_BIN"] = str(binary)
+            release_gate = "tests/parity/test_cli_release.py"
+            if release_gate in gates:
+                self.command(["cargo", "build", "--locked", "--release"], build_env)
             for gate in ["tests/test_loop.py", "tests/test_migration.py", *gates]:
-                self.command([sys.executable, gate], env)
+                # Archive validation must test the actual stripped release artifact,
+                # not a potentially oversized debug executable.
+                gate_binary = (binary.parent.parent / "release" / binary.name
+                               if gate == release_gate else binary)
+                self.command([sys.executable, gate], dict(env, NIB_TEST_BIN=str(gate_binary)))
         if task is None:
             print("Local checks passed for all accepted slices.")
         else:

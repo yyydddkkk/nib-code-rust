@@ -152,6 +152,18 @@ fn chat_wire_omits_null_fields_and_tools_for_summary() {
     let off = provider.body(&messages).unwrap();
     assert_eq!(off["thinking"], json!({"type":"disabled"}));
     assert!(off.get("reasoning_effort").is_none());
+    for origin in ["other-model", ""] {
+        let mut tag = provider.continuation(vec![]);
+        tag.model = origin.into();
+        let Message::Assistant { continuation, .. } = &mut messages[3] else {
+            panic!("missing assistant")
+        };
+        *continuation = Some(tag);
+        assert_eq!(
+            provider.body(&messages).unwrap()["messages"][3],
+            json!({"role":"assistant","reasoning_content":"r"})
+        );
+    }
     let mut foreign = provider.continuation(vec![]);
     foreign.provider = "other".into();
     let Message::Assistant { continuation, .. } = &mut messages[3] else {
@@ -504,6 +516,87 @@ fn retry_notice_cancellation_and_sanitized_http_errors() {
     assert!(error.to_string().contains("NIB_API_KEY"));
     assert!(!error.to_string().contains("synthetic-key"));
     worker.join().unwrap();
+}
+
+#[test]
+fn cancellation_at_attempt_finish_suppresses_retry_notice() {
+    let (mut provider, worker) = server(|socket, _| {
+        socket.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 9\r\nConnection: close\r\n\r\ntry later").unwrap();
+    });
+    let cancel = AtomicBool::new(false);
+    let mut events = Vec::new();
+    let error = provider
+        .complete(
+            &[],
+            &mut |event| {
+                if matches!(event, StreamEvent::AttemptFinished(_)) {
+                    cancel.store(true, Ordering::Release);
+                }
+                events.push(event);
+            },
+            &cancel,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), "provider HTTP 503: try later");
+    assert!(
+        matches!(&events[..], [StreamEvent::AttemptStarted, StreamEvent::AttemptFinished(report)] if report.error_name == Some("HttpTransient"))
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn shared_retry_preserves_all_pinned_terminal_classes_and_attempt_limit() {
+    let mut provider = ChatCompletions::new("http://127.0.0.1:1", "mock".into(), None).unwrap();
+    for error_name in [
+        "HttpTransient",
+        "HttpStatus",
+        "InvalidCredentials",
+        "ProviderFailed",
+        "OutOfMemory",
+        "TooManyToolCalls",
+        "Canceled",
+    ] {
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let mut calls = 0;
+        let error = provider
+            .complete_with(
+                json!({}),
+                RequestMode::Interactive,
+                &mut |e| events.push(e),
+                &cancel,
+                |_, _, emit, cancel, started| {
+                    calls += 1;
+                    emit(StreamEvent::AttemptStarted);
+                    let mut failure = Failure::retry("synthetic terminal detail").named(error_name);
+                    // The real backoff schedule is covered by the wire tests.
+                    failure.delay_ms = Some(0);
+                    timing::Clock::new(Limits::default(), cancel, started)
+                        .finish(Err(failure), emit)
+                },
+            )
+            .err()
+            .unwrap();
+        let expected = if error_name == "HttpTransient" {
+            MAX_ATTEMPTS
+        } else {
+            1
+        };
+        assert_eq!(calls, expected);
+        assert_eq!(error.to_string(), "synthetic terminal detail");
+        assert_eq!(events.len(), expected * 3 - 1);
+        for (i, pair) in events.chunks(3).enumerate() {
+            assert!(
+                matches!(&pair[..2], [StreamEvent::AttemptStarted, StreamEvent::AttemptFinished(report)] if report.error_name == Some(error_name) && report.error.as_deref() == Some("synthetic terminal detail"))
+            );
+            if i + 1 < expected {
+                assert!(
+                    matches!(&pair[2], StreamEvent::Retry { attempt, reason, .. } if *attempt == i + 1 && reason == "synthetic terminal detail")
+                );
+            }
+        }
+    }
 }
 
 fn upload_length(reader: &mut impl BufRead) -> usize {
@@ -922,6 +1015,124 @@ fn http_rejection_detail_is_bounded_and_preserves_status_class() {
             .unwrap();
         assert_eq!(failure.reason, expected);
         assert_eq!(failure.retry, status == 429 || status >= 500);
+        assert_eq!(
+            failure.error_name,
+            if failure.retry {
+                "HttpTransient"
+            } else {
+                "HttpStatus"
+            }
+        );
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn stalled_http_rejection_keeps_status_without_exposing_partial_detail() {
+    let (mut provider, worker) = server(|socket, _| {
+        socket.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 100\r\nConnection: close\r\n\r\nsynthetic-key").unwrap();
+        closed(socket);
+    });
+    provider.limits = fast_limits();
+    let mut events = Vec::new();
+    let error = provider
+        .attempt(
+            &provider.body(&[]).unwrap(),
+            &mut |e| events.push(e),
+            &AtomicBool::new(false),
+        )
+        .err()
+        .unwrap();
+    assert!(error.retry);
+    assert_eq!(error.error_name, "StreamIdleTimeout");
+    assert_eq!(
+        error.reason,
+        "Stream idle timeout after 0.15s without receiving bytes.\nprovider HTTP 503"
+    );
+    assert!(
+        matches!(&events[..], [StreamEvent::AttemptStarted, StreamEvent::AttemptFinished(report)] if report.error_name == Some(error.error_name) && report.error.as_deref() == Some(error.reason.as_str()) && report.bytes == 0)
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn chat_terminal_errors_preserve_classification_and_do_not_retry() {
+    for (body, name, reason) in [
+        (
+            "data: {\"error\":{\"message\":\"synthetic-key\"}}\n\n",
+            "ProviderFailed",
+            "provider stream reported an error",
+        ),
+        (
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":65,\"function\":{}}]}}]}\n\n",
+            "TooManyToolCalls",
+            "too many provider tool calls",
+        ),
+    ] {
+        let (mut provider, worker) = server(move |socket, _| {
+            headers(socket, "text/event-stream");
+            socket.write_all(body.as_bytes()).unwrap();
+            closed(socket);
+        });
+        let mut events = Vec::new();
+        let error = provider
+            .complete(
+                &[],
+                &mut |e| {
+                    assert!(!matches!(e, StreamEvent::Retry { .. }));
+                    events.push(e);
+                },
+                &AtomicBool::new(false),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), reason);
+        assert!(matches!(events.first(), Some(StreamEvent::AttemptStarted)));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, StreamEvent::AttemptStarted))
+                .count(),
+            1
+        );
+        assert!(
+            matches!(events.last(), Some(StreamEvent::AttemptFinished(report)) if report.error_name == Some(name) && report.error.as_deref() == Some(reason))
+        );
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn chat_missing_choices_is_invalid_even_with_done() {
+    for body in [
+        "{}",
+        "{\"choices\":null}",
+        "{\"usage\":{\"prompt_tokens\":5}}",
+    ] {
+        let (provider, worker) = server(move |socket, _| {
+            headers(socket, "text/event-stream");
+            write!(socket, "data: {body}\n\ndata: [DONE]\n\n").unwrap();
+            closed(socket);
+        });
+        let mut events = Vec::new();
+        let error = provider
+            .attempt(
+                &provider.body(&[]).unwrap(),
+                &mut |e| events.push(e),
+                &AtomicBool::new(false),
+            )
+            .err()
+            .unwrap();
+        assert!(error.retry);
+        assert_eq!(error.error_name, "InvalidResponse");
+        assert!(
+            matches!(events.last(), Some(StreamEvent::AttemptFinished(report)) if report.error_name == Some("InvalidResponse"))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Text(_) | StreamEvent::Reasoning(_)))
+        );
         worker.join().unwrap();
     }
 }

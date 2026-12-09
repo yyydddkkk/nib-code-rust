@@ -1,5 +1,5 @@
 //! Reusable HTTP/1 client. Only the current-thread runtime drives network I/O.
-//! Plain HTTP proxies support forwarding and HTTPS CONNECT. Other matched
+//! HTTP and HTTPS proxies support forwarding and HTTPS CONNECT. Other matched
 //! proxy schemes are rejected; loopback and NO_PROXY remain direct.
 use super::{
     AttemptResult, ChatCompletions, Failure, Protocol, Reply, StreamEvent, WireConfig, decode,
@@ -10,7 +10,7 @@ use hickory_resolver::{TokioResolver, config::LookupIpStrategy};
 use http::{Extensions, Request, Response, Uri, header};
 use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::{Body as _, Frame, Incoming};
-use hyper_rustls::HttpsConnector;
+use hyper_rustls::{ConfigBuilderExt, HttpsConnector, MaybeHttpsStream};
 use hyper_util::{
     client::{
         legacy::{
@@ -114,6 +114,7 @@ struct RequestWrites {
     delimiter: u32,
     head_done: bool,
     flushed: bool,
+    failed: bool,
 }
 
 impl RequestWrites {
@@ -123,6 +124,7 @@ impl RequestWrites {
             delimiter: 0,
             head_done: false,
             flushed: false,
+            failed: false,
         }
     }
 
@@ -245,6 +247,21 @@ impl HeaderObserver {
         });
     }
 
+    // A peer can close its read side after sending an early rejection. A
+    // failed upload write must not destroy Hyper's pending response read.
+    fn defer_write_failure(&self, id: &SocketId) -> bool {
+        let mut deferred = false;
+        self.with_selected(id, |active| {
+            if active.outgoing.head_done && !active.phase.done {
+                active.outgoing.failed = true;
+                active.clock.activate();
+                active.upload.send_replace(Upload::Pause);
+                deferred = true;
+            }
+        });
+        deferred
+    }
+
     // Hyper may flush buffered upload bytes after publishing response headers
     // but before the request future runs. A write error terminates its
     // dispatcher and drops the response body. Stop writes at the rejection
@@ -252,7 +269,10 @@ impl HeaderObserver {
     // bounded detail read and failure teardown drops the pending writes.
     fn pause_writes(&self, id: &SocketId) -> bool {
         let active = self.0.lock().unwrap();
-        let Some(active) = active.as_ref().filter(|a| a.phase.rejected) else {
+        let Some(active) = active
+            .as_ref()
+            .filter(|a| a.phase.rejected || a.outgoing.failed)
+        else {
             return false;
         };
         let mut extras = Extensions::new();
@@ -302,6 +322,15 @@ impl HeaderObserver {
 struct HeaderGuard(HeaderObserver);
 
 impl HeaderGuard {
+    fn upload_failed(&self) -> bool {
+        self.0
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|active| active.outgoing.failed)
+    }
+
     fn upload_flushed(&self) -> bool {
         self.0
             .0
@@ -328,6 +357,33 @@ struct ObservedIo<T> {
     attempt: Option<SocketId>,
     plaintext: bool,
     forwarded: bool,
+}
+
+impl<T> ObservedIo<T> {
+    fn preserve_response<U>(
+        &self,
+        cx: &Context<'_>,
+        result: Poll<io::Result<U>>,
+    ) -> Poll<io::Result<U>> {
+        if self.plaintext
+            && let Poll::Ready(Err(error)) = &result
+            && matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::NotConnected
+            )
+            && self.observer.defer_write_failure(&self.id)
+        {
+            // The dispatcher polls reads before writes. Wake it to consume
+            // the response even if the write side can never become writable.
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            result
+        }
+    }
 }
 
 impl<T: ConnectedIo> ConnectedIo for ObservedIo<T> {
@@ -374,6 +430,7 @@ impl<T: hyper::rt::Write + Unpin> AsyncWrite for ObservedIo<T> {
             return Poll::Pending;
         }
         let result = Pin::new(&mut self.inner).poll_write(cx, bytes);
+        let result = self.preserve_response(cx, result);
         if self.plaintext
             && let Poll::Ready(Ok(n)) = result
         {
@@ -386,6 +443,7 @@ impl<T: hyper::rt::Write + Unpin> AsyncWrite for ObservedIo<T> {
             return Poll::Pending;
         }
         let result = Pin::new(&mut self.inner).poll_flush(cx);
+        let result = self.preserve_response(cx, result);
         if self.plaintext && matches!(result, Poll::Ready(Ok(()))) {
             self.observer.flushed(&self.id);
         }
@@ -406,6 +464,7 @@ impl<T: hyper::rt::Write + Unpin> AsyncWrite for ObservedIo<T> {
             return Poll::Pending;
         }
         let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        let result = self.preserve_response(cx, result);
         if self.plaintext
             && let Poll::Ready(Ok(mut n)) = result
         {
@@ -423,7 +482,8 @@ impl<T: hyper::rt::Write + Unpin> AsyncWrite for ObservedIo<T> {
 }
 
 type RawIo = TokioIo<ObservedIo<TokioIo<tokio::net::TcpStream>>>;
-type SecureIo = hyper_rustls::MaybeHttpsStream<RawIo>;
+type ProxyIo = MaybeHttpsStream<RawIo>;
+type SecureIo = MaybeHttpsStream<ProxyIo>;
 
 #[derive(Clone)]
 struct TcpConnector<C = HttpConnector<Dns>> {
@@ -465,13 +525,14 @@ where
 #[derive(Clone)]
 struct ProxyConnector {
     tcp: TcpConnector,
+    tls: HttpsConnector<TcpConnector>,
     matcher: Option<Arc<Matcher>>,
 }
 
 impl Service<Uri> for ProxyConnector {
-    type Response = RawIo;
+    type Response = ProxyIo;
     type Error = BoxError;
-    type Future = BoxFuture<Result<RawIo, BoxError>>;
+    type Future = BoxFuture<Result<ProxyIo, BoxError>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.tcp.poll_ready(cx)
@@ -483,25 +544,30 @@ impl Service<Uri> for ProxyConnector {
             .as_ref()
             .and_then(|matcher| matcher.intercept(&uri));
         let Some(proxy) = proxy else {
-            return self.tcp.call(uri);
+            let future = self.tcp.call(uri);
+            return Box::pin(async move { Ok(MaybeHttpsStream::Http(future.await?)) });
         };
-        if proxy.uri().scheme_str() != Some("http") {
+        if !matches!(proxy.uri().scheme_str(), Some("http" | "https")) {
             return Box::pin(async {
                 Err(io::Error::other("unsupported provider proxy scheme").into())
             });
         }
         if uri.scheme_str() == Some("https") {
-            let mut tunnel = Tunnel::new(proxy.uri().clone(), self.tcp.clone());
+            let mut tunnel = Tunnel::new(proxy.uri().clone(), self.tls.clone());
             if let Some(auth) = proxy.basic_auth() {
                 tunnel = tunnel.with_auth(auth.clone());
             }
             let future = tunnel.call(uri);
             Box::pin(async move { Ok(future.await?) })
         } else {
-            let future = self.tcp.call(proxy.uri().clone());
+            let future = self.tls.call(proxy.uri().clone());
             Box::pin(async move {
                 let mut socket = future.await?;
-                socket.inner_mut().forwarded = true;
+                let raw = match &mut socket {
+                    MaybeHttpsStream::Http(raw) => raw,
+                    MaybeHttpsStream::Https(tls) => tls.inner_mut().get_mut().0.inner_mut(),
+                };
+                raw.inner_mut().forwarded = true;
                 Ok(socket)
             })
         }
@@ -617,14 +683,16 @@ impl Connection {
         Self::with_tls(
             dns,
             matcher,
-            hyper_rustls::HttpsConnectorBuilder::new().with_webpki_roots(),
+            rustls::ClientConfig::builder()
+                .with_webpki_roots()
+                .with_no_client_auth(),
         )
     }
 
     fn with_tls(
         dns: Dns,
         matcher: Option<Arc<Matcher>>,
-        tls: hyper_rustls::HttpsConnectorBuilder<hyper_rustls::builderstates::WantsSchemes>,
+        tls: rustls::ClientConfig,
     ) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -633,16 +701,20 @@ impl Connection {
         let mut tcp = HttpConnector::new_with_resolver(dns);
         tcp.enforce_http(false);
         tcp.set_nodelay(true);
-        let inner = tls
-            .https_or_http()
-            .enable_http1()
-            .wrap_connector(ProxyConnector {
-                tcp: TcpConnector {
-                    inner: tcp,
-                    observer: observer.clone(),
-                },
+        let tcp = TcpConnector {
+            inner: tcp,
+            observer: observer.clone(),
+        };
+        let tls = Arc::new(tls);
+        // Separate TLS handshakes authenticate the proxy and the origin.
+        let inner = HttpsConnector::from((
+            ProxyConnector {
+                tls: HttpsConnector::from((tcp.clone(), tls.clone())),
+                tcp,
                 matcher: matcher.clone(),
-            });
+            },
+            tls,
+        ));
         let client = Client::builder(TokioExecutor::new())
             .retry_canceled_requests(false)
             .build(ObservedConnector {
@@ -971,7 +1043,7 @@ impl Transport {
             // read. Bytes already accepted by the OS may still be in flight.
             upload.0.send_replace(Upload::Pause);
             return Err(match status {
-                401 => Failure::terminal(super::AUTH_FAILURE),
+                401 => Failure::terminal(super::AUTH_FAILURE).named("HttpStatus"),
                 // An HTTP forwarding proxy can echo its credentials in its
                 // own error body. Never expose untrusted proxy detail.
                 _ => {
@@ -980,6 +1052,11 @@ impl Transport {
                             "HTTP 413".into()
                         } else {
                             format!("provider HTTP {status}")
+                        },
+                        error_name: if status == 429 || status >= 500 {
+                            "HttpTransient"
+                        } else {
+                            "HttpStatus"
                         },
                         retry: status == 429 || status >= 500,
                         fallback: false,
@@ -995,6 +1072,9 @@ impl Transport {
                     failure
                 }
             });
+        }
+        if headers.upload_failed() {
+            return Err(Failure::retry("provider request failed"));
         }
         let media_type = response
             .headers()
@@ -1054,7 +1134,7 @@ fn selected_proxy(matcher: Option<&Matcher>, uri: &Uri) -> AttemptResult<Option<
     let proxy = matcher.and_then(|matcher| matcher.intercept(uri));
     if proxy
         .as_ref()
-        .is_some_and(|proxy| proxy.uri().scheme_str() != Some("http"))
+        .is_some_and(|proxy| !matches!(proxy.uri().scheme_str(), Some("http" | "https")))
     {
         Err(Failure::terminal(
             "configured provider proxy scheme is unsupported by the HTTP transport",
