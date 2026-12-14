@@ -4,6 +4,7 @@ use std::{
     io::{self, BufRead, IsTerminal, Read, Write},
 };
 
+pub(crate) mod lite;
 pub(crate) mod status;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -12,6 +13,7 @@ pub const HELP: &str = "nib · a coding agent whose unit of work is a Run
 
 Usage:
   nib [options]                         Open the TUI
+  nib --lite [-c|--resume ID]           Inspect saved Runs offline (explicit NIB_HOME)
   nib ask [options] [prompt|-]           Ask once; prompts on a terminal if omitted
   nib js [--record] <code>               Run sandbox JavaScript
   nib login [service] [--device]        Sign in or store a key; no service lists them
@@ -43,7 +45,8 @@ TUI: Enter sends · Shift+Enter adds a line · Esc cancels · Ctrl+O opens lates
 Development isolation: NIB_HOME defaults to ~/.nib-rust, not ~/.nib.
 CODEX_HOME defaults to $NIB_HOME/codex; set it explicitly to use another store.
 
-Lite, plugin execution and in-place updates require further integration.
+Lite is read-only: /help, /status (saved settings), /run N, /quit. No live Turns.
+Plugin execution and in-place updates require further integration.
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -69,6 +72,7 @@ pub enum Command {
     Extensions(Vec<String>),
     Files(Vec<String>),
     Replay(Vec<String>),
+    Lite(Option<Resume>),
     ClearImages(String),
     ForkSession(String),
     Js {
@@ -119,6 +123,19 @@ impl Error {
     }
 }
 
+fn validate_session_id(id: &str) -> Result<(), Error> {
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Error::new(
+            "Session ID must be exactly 32 lowercase hexadecimal characters.",
+        ));
+    }
+    Ok(())
+}
+
 pub fn json_requested(args: &[OsString]) -> bool {
     args.first().is_some_and(|arg| arg == "ask")
         && args
@@ -134,6 +151,21 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, Error> {
         && args.len() == 2
     {
         return Ok(Command::Extensions(vec!["plugin".into(), "--help".into()]));
+    }
+    // Lite has its own grammar and line commands, before global help or ask.
+    if args.first().is_some_and(|arg| arg == "--lite") {
+        return match &args[1..] {
+            [] => Ok(Command::Lite(None)),
+            [flag] if flag == "-c" || flag == "--continue" => {
+                Ok(Command::Lite(Some(Resume::Latest)))
+            }
+            [flag, id] if flag == "--resume" => {
+                let id = id.to_str().ok_or_else(Error::utf8)?;
+                validate_session_id(id)?;
+                Ok(Command::Lite(Some(Resume::Id(id.to_owned()))))
+            }
+            _ => Err(Error::invalid()),
+        };
     }
     // Metadata is usable even with broken configuration or non-UTF-8 input.
     if args
@@ -179,7 +211,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, Error> {
             return Ok(Command::ForkSession(args[2].clone()));
         }
         Some("session") => return Err(Error::invalid()),
-        Some("update" | "--lite") => {
+        Some("update") => {
             return Err(Error::new("Command unavailable in this implementation"));
         }
         _ => {}
@@ -214,15 +246,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, Error> {
                     return Err(Error::new("Conflicting resume options"));
                 }
                 let id = args.next().ok_or_else(|| Error::new("MissingSessionId"))?;
-                if id.len() != 32
-                    || !id
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
-                    return Err(Error::new(
-                        "Session ID must be exactly 32 lowercase hexadecimal characters.",
-                    ));
-                }
+                validate_session_id(&id)?;
                 options.resume = Some(Resume::Id(id));
             }
             "--effort" => {

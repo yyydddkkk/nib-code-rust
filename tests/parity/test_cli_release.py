@@ -211,6 +211,121 @@ class CliTest(unittest.TestCase):
             self.assertEqual(result.stderr, "nib: Unknown option: --x · run nib --help\n".encode())
         self.assertEqual(list(home.iterdir()), [home / "config.toml"])
 
+    def lite_fixture(self, session_id, output, cwd=None):
+        home = Path(self.env["NIB_HOME"])
+        sessions = home / "sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        (home / "config.toml").write_text("[malformed")
+        path = sessions / (session_id + ".jsonl")
+        code = 'await tools.write({path:"proof",content:"executed"})'
+        calls = [
+            {"id": "skip", "function": {"name": "other", "arguments": "{}"}},
+            {"id": "a", "function": {"name": "run", "arguments": json.dumps({"code": code})}},
+            {"id": "b", "function": {"name": "rerun", "arguments": "malformed"}},
+            {"id": "c", "function": {"name": "run", "arguments": "{}"}},
+        ]
+        rows = [
+            {"from": 0, "cwd": str((cwd or self.root).resolve()), "provider": "custom",
+             "custom_provider": "offline", "model": "old", "messages": [{"role": "system"}]},
+            {"from": 1, "messages": [{"role": "user", "content": "private prompt"}]},
+            {"from": 2, "messages": [
+                {"role": "assistant", "tool_calls": calls},
+                {"role": "tool", "tool_call_id": "b", "content": "failed\x1b[2J\r\n"},
+                {"role": "tool", "tool_call_id": "a", "content": "folded private delivery"},
+                {"role": "tool", "tool_call_id": "c", "content": "background placeholder"},
+            ], "run_results": [
+                {"tool_call_id": "a", "ok": True, "output": output},
+                {"tool_call_id": "b", "ok": False},
+                {"tool_call_id": "c", "background_id": "task-1"},
+            ]},
+            {"from": 6, "model": "saved\nmodel", "selected_effort": "high", "messages": []},
+            {"from": 0, "messages": [{"role": "assistant", "tool_calls": calls}]},
+        ]
+        path.write_bytes(b"".join(json.dumps(row).encode() + b"\n" for row in rows))
+        return path
+
+    def test_lite_read_only_navigation(self):
+        sid = "a" * 32
+        log = self.lite_fixture(sid, "saved 文本")
+        with log.open("ab") as f:
+            f.write(b'{"from":1,"messages":[')
+        self.lite_fixture("b" * 32, "wrong directory", self.root / "other")
+        proof = self.root / "proof"
+        proof.write_text("do not rerun")
+        before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        for selection in (("--resume", sid), ("-c",), ("--continue",)):
+            with self.subTest(selection=selection):
+                result = self.invoke("--lite", *selection, input=(
+                    b"/help\n/status\n/run 2\n/run 999\n/run 0\n/run 3\n/run 01\n/quit\nignored\n"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+                shown = result.stdout.decode()
+                self.assertTrue(shown.startswith("nib > /help"))
+                for text in ("/status", "/run N", "/quit", f"Saved Session: {sid}",
+                             "Provider: offline\nModel: saved\\x0amodel\nEffort: high",
+                             "Runs: 3\nRun 1 · completed\nRun 2 · failed",
+                             "Run 2 output\nfailed\\x1b[2J\\x0d\n", "No such Run",
+                             "Use /run N", "No saved output", "Run 1 output\nsaved 文本\n"):
+                    self.assertIn(text, shown)
+                for text in ("private", "wrong directory", "placeholder", "tools.write", "\x1b"):
+                    self.assertNotIn(text, shown)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    def test_lite_background_and_verified_output(self):
+        sid = "d" * 32
+        data = b"full saved output"
+        folder = Path(self.env["NIB_HOME"]) / "sessions" / (sid + ".outputs")
+        artifact = folder / (hashlib.sha256(data).hexdigest()[:32] + ".txt")
+        log = self.lite_fixture(sid, f"preview\n[full output: {artifact}]")
+        event = {"id": "task-1", "state": "finished",
+                 "completion": {"step": 1, "run_index": 3, "ok": True, "output": "finished task"}}
+        with log.open("a") as f:
+            f.write(json.dumps({"background": event}) + "\n")
+        folder.mkdir()
+        artifact.write_bytes(data)
+        args = ("--lite", "--resume", sid)
+        result = self.invoke(*args, input=b"/run 1\n/run 3\n/quit\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"Run 1 output\nfull saved output\n", result.stdout)
+        self.assertIn(b"Run 3 output\nfinished task\n", result.stdout)
+        artifact.write_bytes(b"tampered")
+        result = self.invoke(*args, input=b"/run 1\n")
+        self.assertIn(b"Run 1 output\npreview\n", result.stdout)
+        self.assertNotIn(b"tampered", result.stdout)
+        if os.name == "posix":
+            outside = self.root / "outside"
+            outside.write_bytes(data)
+            artifact.unlink()
+            artifact.symlink_to(outside)
+            result = self.invoke(*args, input=b"/run 1\n")
+            self.assertNotIn(data, result.stdout)
+            self.assertIn(b"preview", result.stdout)
+
+    def test_lite_explicit_offline_dispatch(self):
+        sid = "e" * 32
+        for args in (("--lite", "--resume", "A" * 32), ("--lite", "--resume", "../outside"),
+                     ("--lite", "-c", "--resume", sid), ("--lite", "ask", "hello"),
+                     ("--lite", "--help"), ("--lite", "--effort", "high"),
+                     ("--lite", "--resume", sid), ("__lite_turn", "x", "ask", "-")):
+            with self.subTest(args=args):
+                result = self.invoke(*args)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, b"")
+        result = self.invoke("--lite", input=b"live prompt\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"does not support live Turns", result.stderr)
+        self.assertFalse(Path(self.env["NIB_HOME"]).exists())
+        self.lite_fixture(sid, "must not auto-select")
+        result = self.invoke("--lite", input=b"x" * 16385 + b"\n\xff\n/status\n/run 1\n/quit\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for text in (b"line limit", b"not valid UTF-8", b"No saved Session selected", b"No runs"):
+            self.assertIn(text, result.stdout)
+        self.assertNotIn(b"must not auto-select", result.stdout)
+        del self.env["NIB_HOME"]
+        result = self.invoke("--lite", "--resume", sid)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"explicit NIB_HOME", result.stderr)
+
     def test_version(self):
         for flag in ("--version", "-V"):
             result = self.invoke(flag)
