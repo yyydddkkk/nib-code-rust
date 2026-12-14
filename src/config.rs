@@ -1,12 +1,15 @@
 //! Configuration resolution without provider transport or process-global state.
 pub mod catalog;
+mod mcp;
 mod persist;
 #[cfg(test)]
 mod tests;
 use crate::auth::{Credential, Lookup, Store};
 use anyhow::{Context, Result, bail, ensure};
 pub use catalog::Protocol;
-pub use persist::{add_endpoint, save_codex_fast, save_codex_reuse, save_effort, save_model};
+pub use persist::{
+    add_endpoint, save_codex_fast, save_codex_reuse, save_effort, save_mcp, save_model,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -311,8 +314,8 @@ pub struct FileConfig {
     pub plugins: BTreeMap<String, bool>,
     pub hooks: Hooks,
     pub sandbox: Sandbox,
-    // The extensions slice owns MCP semantic validation.
-    pub mcp: Option<toml::Value>,
+    pub mcp: BTreeMap<String, bool>,
+    pub mcp_servers: Vec<crate::extensions::Server>,
 }
 fn decode<T: serde::de::DeserializeOwned>(value: toml::Value, label: &str) -> Result<T> {
     value
@@ -462,22 +465,17 @@ fn settings(value: toml::Value, id: &str, custom: bool, text: &str) -> Result<Se
 impl FileConfig {
     pub fn parse(text: &str) -> Result<Self> {
         ensure!(text.len() as u64 <= FILE_CAP, "Configuration exceeds 1 MiB");
-        // TOML errors can contain the input line; never propagate it to diagnostics.
-        let table: toml::Table = toml::from_str(text).map_err(|err| {
-            let line = err
-                .span()
-                .map(|span| {
-                    text.as_bytes()
-                        .iter()
-                        .take(span.start)
-                        .filter(|&&byte| byte == b'\n')
-                        .count()
-                        + 1
-                })
-                .unwrap_or(1);
-            anyhow::anyhow!("config.toml:{line}: Invalid TOML configuration")
-        })?;
+        let doc = mcp::document(text)?;
+        Self::from_document(&doc)
+    }
+    fn from_document(doc: &mcp::Source<'_>) -> Result<Self> {
+        let text: &str = doc.raw();
+        let mut table: toml::Table =
+            toml::from_str(text).map_err(|_| anyhow::anyhow!("Invalid TOML configuration"))?;
         let mut out = Self::default();
+        mcp::load(doc, &mut out)?;
+        table.remove("mcp");
+        table.remove("MCP");
         for (key, value) in table {
             let problem = |message: &str| config_error(text, &[&key], message);
             match key.as_str() {
@@ -590,10 +588,6 @@ impl FileConfig {
                     }
                     out.sandbox = decode(value, "sandbox")
                         .map_err(|_| problem("Invalid sandbox configuration"))?;
-                }
-                "mcp" => {
-                    ensure!(value.is_table(), "Invalid MCP configuration");
-                    out.mcp = Some(value);
                 }
                 "providers" => {
                     for (id, value) in value.as_table().context("Expected providers table")? {

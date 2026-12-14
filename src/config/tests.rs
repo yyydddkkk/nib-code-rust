@@ -493,3 +493,74 @@ fn configuration_diagnostics_keep_source_lines_without_echoing_values() {
         assert!(!error.contains("synthetic-secret"));
     }
 }
+
+#[test]
+fn mcp_switches_preserve_definition_bytes_and_other_config_edits() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    let original = concat!(
+        "effort = \"high\" # preference\r\n",
+        "[ mcp ] # switches\r\n\tx\t= false  # keep\r\n# retained\r\n",
+        "[mcp.x] # definition\r\ncommand = \"fixture\" # keep\r\n",
+        "args = [\"#literal\", \"[MCP]\"]\r\nenv = [\"FIXTURE_TOKEN\"]\r\n",
+    );
+    fs::write(&path, original).unwrap();
+    save_mcp(home.path(), "x", true).unwrap();
+    let enabled = original.replace("false", "true");
+    assert_eq!(fs::read_to_string(&path).unwrap(), enabled);
+    save_mcp(home.path(), "new", false).unwrap();
+    let inserted = enabled.replace("[mcp.x]", "new = false\r\n[mcp.x]");
+    assert_eq!(fs::read_to_string(&path).unwrap(), inserted);
+    save_effort(home.path(), Effort::Low).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        inserted.replace("high", "low")
+    );
+    let parsed = FileConfig::load(home.path()).unwrap();
+    assert!(!parsed.mcp["new"]);
+    assert!(parsed.mcp_servers[0].enabled);
+    assert_eq!(parsed.mcp_servers[0].args, ["#literal", "[MCP]"]);
+}
+
+#[test]
+fn mcp_append_after_definition_ignores_multiline_string_headers() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    let input = "open = \"\"\"\n[mcp]\nx = false\n[plugins]\nfake = true\n\"\"\"\n[mcp.x]\ncommand = \"fixture\"";
+    fs::write(&path, input).unwrap();
+    assert!(!FileConfig::load(home.path()).unwrap().mcp_servers[0].enabled);
+    save_mcp(home.path(), "x", true).unwrap();
+    let expected = format!("{input}\n[mcp]\nx = true\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    let parsed = FileConfig::load(home.path()).unwrap();
+    assert!(parsed.mcp_servers[0].enabled);
+    assert!(parsed.plugins.is_empty());
+    assert!(parsed.open.unwrap().starts_with("[mcp]"));
+    assert!(save_mcp(home.path(), "bad.name", false).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+}
+
+#[test]
+fn mcp_invalid_config_is_never_rewritten_or_echoed() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    for invalid in [
+        "[mcp]\nx = true\nx = false",
+        "[mcp]\n\"x\" = true",
+        "[mcp]\nx = { command = \"fixture\" }",
+        "[mcp.\"x\"]\ncommand = \"fixture\"",
+        "[MCP]\nx = true",
+        "[mcp.x]\ncommand = 'fixture'",
+        "[mcp.x]\ncommand = \"fixture\"\nargs = [\n\"stdio\"\n]",
+        "[mcp.x]\ncommand = \"fixture\"\nargs = [\"\\t\"]",
+        "[mcp]\nx = true\n[mcp.x]\ncommand = \"fixture\"\nunknown = \"sensitive\"",
+        "[mcp]\nx = false\n[mcp.x]\nurl = \"https://user:sensitive@example.invalid\"",
+        "[mcp]\nx = true\n[mcp.x]\ncommand = \"fixture\"\n[limits]\nmax_steps = 0",
+    ] {
+        fs::write(&path, invalid).unwrap();
+        let err = save_mcp(home.path(), "x", true).unwrap_err();
+        assert!(!err.to_string().contains("sensitive"));
+        assert!(save_codex_fast(home.path(), true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
+}

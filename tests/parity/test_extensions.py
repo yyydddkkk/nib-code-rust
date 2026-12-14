@@ -225,6 +225,18 @@ class Extensions(unittest.TestCase):
         self.settings('[mcp]\nremote = "true"\n')
         self.assertIn("Enablement must be a boolean", self.snapshot(ok=False))
 
+    def test_mcp_collision_does_not_bypass_toml_validation(self):
+        prefix = '[mcp]\nx = true\n[mcp.x]\ncommand = "fixture-not-executed"\n'
+        for suffix in ('[mcp]\ny = false\n', '[mcp.x]\ncommand = "second"\n',
+                       'env = ["BAD=value"]\n', 'args = [1]\n', 'token = "private"\n',
+                       '[limits]\nmax_steps = 1\nmax_steps = 2\n'):
+            with self.subTest(suffix=suffix):
+                self.settings(prefix + suffix)
+                error = self.snapshot(ok=False)
+                self.assertIn("config.toml:", error)
+                self.assertNotIn("private", error)
+        self.assertFalse((self.data / "mcp").exists())
+
     def test_unavailable_package_only_fails_when_enabled(self):
         self.package()
         self.write(self.data / "plugins/installed/example", str(self.root))
@@ -270,6 +282,22 @@ class SessionExtensions(unittest.TestCase):
     def path(self, session):
         return self.data / "sessions" / (session + ".jsonl")
 
+    def test_standalone_mcp_config_reaches_session_without_execution(self):
+        text = ('[mcp.local] # disabled\r\ncommand = "fixture-not-executed"\r\n'
+                '[mcp] # switches\r\nlocal = false\r\nremote = true # keep\r\n'
+                '[mcp.remote]\r\nurl = "https://example.invalid/mcp"\r\n'
+                'header_env = "FIXTURE_TOKEN"\r\n')
+        path = self.data / "config.toml"
+        path.write_bytes(text.encode())
+        messages, records, _ = self.ask("plain")
+        servers = records[0]["mcp_servers"]
+        self.assertEqual([s["id"] for s in servers], ["remote"])
+        self.assertEqual(servers[0]["header_env"], "FIXTURE_TOKEN")
+        self.assertNotIn(self.env["FIXTURE_TOKEN"], json.dumps(records))
+        self.assertNotIn("example.invalid", json.dumps(messages))
+        self.assertEqual(path.read_bytes(), text.encode())
+        self.assertFalse((self.data / "mcp").exists())
+
     def test_selected_index_and_frozen_resume(self):
         self.write(self.project / "AGENTS.md", "PROJECT-INSTRUCTIONS")
         bare, _, _ = self.ask("plain")
@@ -287,8 +315,19 @@ class SessionExtensions(unittest.TestCase):
         self.assertLess(system.index("PROJECT-INSTRUCTIONS"), system.index("<available_skills>"))
         self.assertIn("Example &lt;task&gt;", system)
         self.assertIn(str(skill), system)
-        for marker in ("FULL-BODY", "Manual description", "MANUAL-BODY", "tools.read"):
+        for marker in ("FULL-BODY", "Manual description", "MANUAL-BODY"):
             self.assertNotIn(marker, system)
+        # The base Run prompt already documents tools.read. Enabling extensions
+        # must preserve that prompt verbatim and add only the frozen index.
+        base = bare[0]["content"]
+        self.assertEqual(system.count("tools.read"), base.count("tools.read"))
+        self.assertEqual(system, base + (
+            "\n\nThe following skill descriptions are selected by the user. Skill bodies are "
+            "available only when the user explicitly mentions $name or invokes an enabled "
+            "package entry. Host reads and execution are unavailable.\n\n"
+            "<available_skills>\n  <skill>\n    <name>example</name>\n"
+            "    <description>Example &lt;task&gt;</description>\n"
+            f"    <location>{skill}</location>\n  </skill>\n</available_skills>"))
         header = records[0]
         summary = header["skills"]
         self.assertEqual((summary["count"], summary["found"], summary["missing"]), (1, 2, 1))

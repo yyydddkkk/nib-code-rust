@@ -7,12 +7,11 @@ fn edit(
 ) -> Result<()> {
     let path = home.join("config.toml");
     let text = read_optional(&path)?.unwrap_or_default();
-    let parsed = FileConfig::parse(&text)?;
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|_| anyhow::anyhow!("Invalid TOML configuration"))?;
+    let source = mcp::document(&text)?;
+    let parsed = FileConfig::from_document(&source)?;
+    let mut doc = source.into_mut();
     action(&mut doc, &parsed)?;
-    let mut result = doc.to_string();
+    let mut result = mcp::restore(doc.to_string())?;
     if text.contains("\r\n") && !text.replace("\r\n", "").contains('\n') {
         result = result.replace("\r\n", "\n").replace('\n', "\r\n");
     }
@@ -22,6 +21,53 @@ fn edit(
     }
     Ok(())
 }
+pub fn save_mcp(home: &Path, name: &str, enabled: bool) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+        "Invalid MCP switch name"
+    );
+    let path = home.join("config.toml");
+    let mut text = read_optional(&path)?.unwrap_or_default();
+    let source = mcp::document(&text)?;
+    FileConfig::from_document(&source)?;
+    let switches = source.as_table().get("MCP").and_then(Item::as_table);
+    if let Some(range) = switches.and_then(|t| t.get(name)).and_then(Item::span) {
+        if text[range.clone()] == enabled.to_string() {
+            return Ok(());
+        }
+        text.replace_range(range, &enabled.to_string());
+    } else {
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut end = text.len();
+        if let Some(table) = switches {
+            let start = table.span().unwrap().start;
+            // Switch values are booleans; the next header terminates the section.
+            let mut offset = start;
+            for line in text[start..].split_inclusive('\n') {
+                if offset > start && line.trim_start().starts_with('[') {
+                    end = offset;
+                    break;
+                }
+                offset += line.len();
+            }
+        }
+        let mut insert = String::new();
+        if end > 0 && !text[..end].ends_with('\n') {
+            insert.push_str(newline);
+        }
+        if switches.is_none() {
+            insert.push_str(&format!("[mcp]{newline}"));
+        }
+        insert.push_str(&format!("{name} = {enabled}{newline}"));
+        text.insert_str(end, &insert);
+    }
+    FileConfig::parse(&text)?;
+    atomic_write(&path, text.as_bytes(), true)
+}
+
 fn set(table: &mut Table, key: &str, mut item: Item) {
     if let Some(existing) = table.get_mut(key) {
         if let (Some(old), Some(new)) = (existing.as_value(), item.as_value_mut()) {
