@@ -1,0 +1,81 @@
+# Wave 16 — background (M9) source audit
+
+Rust `d2632b108eb890ffa6cc1c57f290d8ceb0a609c1` vs Zig `87d4578afce2723267de4599b8df178185e200c8` (reference blobs via `git -C /Users/derekyang/mycode/nib-code show <rev>:<path>`). **Partial parity.** Explicit owned jobs reach the Session. A long JavaScript Run does not become one, and busy-terminal input does not reach the current Step. The first two findings are independent of granting any new host capability.
+
+Focused, timeboxed static review: all eight assigned scripts below (test inventory and targeted bodies), shared `tests/background_assertions.py` and `tests/mock_agent.py`, and all 36 groups due to background in `migration/cases.json` (12 owned, 24 inherited; index below). Paths for Python references are under Zig `tests/`; **gate** means Rust `tests/parity/test_background.py`. Mappings identify intended coverage, not passes. No builds, tests, live configuration, network or process experiments. Implemented means traced in source for the stated scope only; runtime ordering, liveness, signal/PTY behavior and platform isolation remain unverified. P1 = correctness or major missing path; P2 = narrower contract or coverage. Not acceptance.
+
+### BG16-01 · P1 · Partial — fork includes earlier results from the same Step (small fix first)
+
+Zig `test_agent_fork.py:357–403` (`test_second_outer_run_forks_full_assistant_without_any_current_real_results`) requires **all** calls on the current assistant to get synthetic results, even in Run 2. Rust `src/session.rs::steps` passes accumulated `tools` to `src/session/context.rs::fork_snapshot`, which copies completed results and skips that many placeholders. `src/provider/query.rs::run_agent` rewrites only placeholder text. Thus an earlier Run’s real output enters the child snapshot. The gate’s single-call fork cannot distinguish this. The owned history, independent log and parent cache route exist; replacing the system, omitting images and withholding host tools are intentional differences from Zig’s exact prefix, file-version inheritance and write arbitration.
+
+**Next:** remove the completed-results parameter; keep prior committed history and the full current assistant, then synthesize one result per current call in order. Add `fork_second_run_omits_current_real_results` in `src/session/context.rs`: prior Step with real tool result “keep”, current assistant with IDs x/y, Run x already returned “parent-only” (not in its source), y forks. Assert “keep” remains, assistant unchanged, suffix exactly x/y placeholders, no “parent-only”. In a two-call gate fixture check child request and log exclude the marker while parent retains it. No scheduler, process or permission change needed.
+
+### BG16-02 · P1 · Partial — launch precedes durable Session handoff
+
+Zig `src/tools/background.zig::startWithId` logs started **before** spawn; see `test_background_bash.py::test_killed_parent_marks_job_lost_and_advances_id_on_resume` and `test_agent_reuse.py::test_killed_parent_restores_a1_and_next_id`. Rust `src/background/jobs.rs::submit_inner` queues an in-memory event and calls `launch_ready`; `src/session.rs::steps` drains via `background_events` after synchronous `sandbox::run_files`. Child mapping is appended on Finished, not on creation. Killing the parent while the launching Run is blocked can therefore leave no durable start/high-water or child binding. The gate’s actual-resume test supplies records, not this launch sequence.
+
+**Implemented for recorded rows:** `src/session/log.rs::Log::resume`, `src/background/recovery.rs::Recovery::{observe,lost,repair_records}` and `Session::open` project IDs, mappings, legacy FIFO/repair, structured receipts, terminal order then lost starts, and unbilled bytes without restarting jobs. **Next:** require durable registration acknowledgment before launch and persist child binding when established. Gate a mock worker and hold the launching Run open; inspect the committed prefix, reopen a copy and assert one lost delivery, next ID advanced, no restart. Inject append failure and assert no launch.
+
+### BG16-03 · P2 · Implemented — bounded explicit jobs, wait and stop
+
+Zig `src/tools/{wait,stop}.zig`, `src/session/inbox.zig` wait-scope tests, `test_background_run.py:347,525,635,645`, `test_background_agent.py:278,400,442`. Rust `src/background.rs::TaskBook::{register,start,finish,claim,commit_selected}` and `src/background/jobs.rs::Jobs::{wait,stop,cancel_all}` separate admission, queued agent slots, terminal settlement, one-shot claims and consuming-scope receipts. Blank reasons reject; stop drains completed work, signals and joins active work, removes queued work, repeats return false for known finished IDs. Foreground agents submit and wait on the same registry. Nested Run receipts are unit-level, not proof of suspended Runs. **Next:** extend the deterministic queued-cancel test with concurrent stop/wait, a completed peer and canceled Turn; assert one terminal per ID, no queued launch, no false success or duplicate receipt.
+
+### BG16-04 · P2 · Implemented — explicit-job Step delivery and carry
+
+Zig `src/session/delivery.zig::StepDelivery`, `src/session/log/replay.zig:640–771`, `test_background_run.py:460–635,735–769`, `test_background_agent.py:245–250,505`. Rust `Session::{steps,deliver_background,settle_background}` plus `TaskBook::commit_selected` insert tagged users or fold into the last tool while retaining own Run output. Persistence precedes queue consumption; previous UTF-8 carry charges on a model Step, new folds carry forward, waits do not rebill. Pending work suppresses provisional final text, records waiting and settles locally; Step limit flushes without another request. `src/session/context.rs` pin selection excludes background/undo (unit `compaction_pins_real_user_not_background_or_undo_source`); prompt describes explicit work, not automatic adoption. **Next:** combine the gate’s insert/fold and resume fixtures with a failed receiving request and compaction; assert no failed-Step charge, exactly one later charge, no duplicate delivery and unchanged replay output.
+
+### BG16-05 · P1 · Partial — interjections are next-Turn only
+
+Zig `test_interjections.py:266–442`, `test_background_agent.py:567`, `test_background_bash.py:1387`: mid-Run text must join completions FIFO at the next boundary, as tagged users or folded text, without interrupting work. Rust `src/tui.rs::{submit,finish_turn}` queues locally, joins into a new Turn on success or restores drafts on cancel/error. That covers the final-boundary pattern, not same-Turn delivery. `TaskBook::{queue_user,commit_background_only}` have test callers only; the mixed FIFO unit cannot prove UI integration. Separate cancellable, history-free `/btw` dispatch is missing from the TUI command path. Busy slash notices, disabled reflect, exact status byte display and controlling-terminal assertions (:443–511) unverified.
+
+**Next:** route identified submissions into the Session inbox, acknowledge committed items, preserve unconsumed text on limit/cancel. Gate a Run, queue user/completion/user, release; assert order, one Turn, both delivery modes, resume tags and no user-byte charge. Separately test Esc restoration and side cancellation without canceling main work.
+
+### BG16-06 · P2 · Partial — progress and result envelopes
+
+Zig `src/tools/progress.zig:150–250`, `test_background_bash.py:906,1002,1140,1364`, `test_background_agent.py:295` and `test_background_run.py:940`. Rust `TaskBook::{blocking,finish}` orders active IDs and masks before UTF-8 clipping. `Session::background_events` and `src/tui/model.rs::Event::Background` expose lifecycle, not coalesced, invocation-scoped working snapshots during a stalled request. `src/sandbox/file_host.rs::call` returns extra `background:true`; automatic agent text is not Zig’s JSON result. Bash heading uses done/failed rather than exit code and elapsed time; wait has separate execution metadata, not Zig’s output-path contract. Foreground direct commands bypass job ID allocation. **Next:** format bounded status from structured outcomes, share foreground counters, add an invocation-aware progress drain. Test exit 7 vs timeout, masked long output, reused ID late updates and terminal delivery during a gated stream.
+
+### BG16-07 · P1 · Missing — production whole-Run transition
+
+Zig `src/session/run.zig::executeTimed` adopts eligible waiting jobs, excludes blocked wait, extends one-tool grace and falls back to foreground at capacity. `test_background_run.py:284–495,770–980` covers overlap, supersession after edits, cwd, console/late failure, changes, replay, ninth Run, timeout and cancellation. Rust `Session::steps` waits for each `run_files`; `auto_background_threshold` and eight-slot Run submissions are mock coverage only. No production Run adoption or corresponding changed-command supersession. Deliberately disabled per `src/background/README.md`; explicit jobs are not substitutes. **Next:** if scope approved, start with an owned mock suspended Run preserving scope/cwd/output, fake clock and join; assert grace, wait exclusion, ninth foreground, late failure and separate change sets before connecting Session.
+
+### BG16-08 · P1 · Partial — recorder works for explicit calls, not overlapping Runs
+
+Zig `src/sandbox/record.zig::Recorder.{fork,flush}` and :487 test completion-order flush and restore; `test_background_run.py:428,456,578` checks replay. Rust `Session::steps` shares a serial `Rc<RefCell<Recorder>>`, finishes identity-tagged rows and calls `Log::record_runs` after publish. `tests/background_recording.rs` exercises real scheduler/recorder with mock agent, pending wait, rejected stop and reused payload aliasing. Gate :471–516 checks actual stop/wait sidecar and offline replay. But `src/sandbox/record.rs::concurrent_mock_recorders_transfer_owned_rows_without_interleaving_runs` transfers independent buffers over a channel, not concurrent production flush or restore. **Next:** give each adopted Run an owned buffer and one Session writer; finish B before A, abort a third, reopen and verify contiguous groups, identity, aliases, retained earlier Steps and replay without host calls.
+
+### BG16-09 · P2 · Intentional difference — process authority
+
+Zig `test_background_bash.py:473–809,833–905,1026–1104,1248–1360`, `test_sandbox.py:287`, `src/tools/bash/registry.zig`. Rust `src/platform/local_command.rs::{prepare,execute_prepared,available}` and file-host bash dispatch restrict execution to approved isolated argv with owned cwd, cancellation and timeout. Detached execution rejects; fixture `test_detached_survives_normal_turn_and_stop_is_idempotent` is not a live service. Cross-Turn services, detached cleanup and arbitrary shell mutation/undo attribution are not demonstrated. **Blocker:** availability requires Linux and successful bwrap probe; non-Linux returns false. Gate native command and root-hook tests are Linux-gated. **Next:** keep policy explicit; test rejection before ID allocation, ninth-job refusal, cwd, timeout and sibling survival under targeted stop on supported Linux. Do not infer macOS parity.
+
+### BG16-10 · P1 · Intentional difference — child authority and lifecycle
+
+Zig `test_agent.py:155–289`, `test_background_agent.py:251–562`, `test_session.py:655,810–855`, `test_llm.py:294`: multi-Step child processes, partial results, changes, timeout, signals and descendant cleanup. Rust `IsolatedQuery::run_agent` makes one tool-free request, rejects tool calls, writes a child log or diagnostic; file host returns empty changes. Actual background wait, usage, cancellation and refusal have gate fixtures. No equivalent child process, child LLM/tool loop, per-agent timeout argument or intermediate Run progress. `test_sandbox.py:295`, `test_undo.py:113,184,208,244` and `test_hooks.py:77` require child effects: refusal, parent-only undo barriers in `tests/file_workflows.rs` and root TurnEnd once do not reproduce them. **Next:** retain the boundary; test failed/queued children beside a successful peer, exact usage and no changes/hooks. Require separate scope approval for child host effects.
+
+### BG16-11 · P1 · Partial — reuse API and invocation identity
+
+Zig `test_agent_reuse.py:231–498,635–758`, `src/tools/agent.zig:35–50` use `resume`; malformed types reject, unknown/foreign strings resolve failure data. Rust `AgentArgs` denies unknown fields, accepts `id`, and `parse_agent` rejects unknown IDs. Gate :302–333 explicitly uses **id** and expects rejection. Child log, parent validation, effort/history and stable ID across parent resume exist. `register_agent_reuse` blocks unclaimed previous results; stop/restart with old delivery outstanding is not Zig’s invocation model. **Next:** normalize and document reuse syntax before admission and dispatch; test presence conflicts including false fork, unknown versus malformed, foreground/background busy contenders, canceled reuse and child-log lock release.
+
+### BG16-12 · P2 · Partial — LLM wire and retry
+
+Zig `test_llm.py:195–350`, `src/tools/llm.zig:93–117,208`, `src/provider/{openai,responses}.zig` JSON tests. Rust `IsolatedQuery::{parse,admit,run}` separates input, bounds bytes/calls/concurrency, sends tool-free Chat JSON object or Responses strict schema and counts both completed parse attempts. Retry clones the same body; Zig adds parse correction before input and reports a bounded 512-byte UTF-8 snippet on exhaustion. Gate :205–246 checks recovery, not these details. **Next:** rebuild retry with correction, bound and mask diagnostics; assert two malformed replies reject with clipped marker, input unchanged, one logical call/two usages. Check default small-model effort vs explicit override, queued signal cancellation and pre-RunEnd usage separately.
+
+### BG16-13 · P2 · Partial — inherited provider and limits coverage
+
+Zig `test_stream_idle.py:133,225`, `test_providers.py::exercise`, `test_provider_login.py:178`, `test_codex.py:397–405`, `test_codex_websocket.py:500–514,566`, `test_limits.py:22,73,212`. Rust `IsolatedQuery::{new,run_agent,run}` snapshots resolved key/account, model, wire and transport limits, builds independent providers and uses child/fork cache routes. Gate :347–381,407–469 exercises poisoned synthetic config/store, partial retries, independent WS fork and bounded workers. Not evidence for automatic Run WS continuation/reconnect, every custom protocol, or inherited child Run limits. **Next:** parameterize poisoned-config tests across protocols and compare request roles/cache, effective limits, failed partial exclusion and usage. Test ordered WS reconnect separately when BG16-07 exists.
+
+## Due-case traceability
+
+Primary finding per case (related findings cross-cut these groups). Names below are ledger identifiers, not classifications.
+
+- BG16-01: `background.agent-fork-data-only`, `session.history-fork-snapshot`
+- BG16-02: `log.background-source-task-recovery`
+- BG16-03: `background.owned-lifecycle`, `background.wait-and-stop`
+- BG16-04: `background.delivery-fifo-and-billing`, `session.prompt-background-delivery`, `session.compact-background-source-and-fork`
+- BG16-05: `background.inbox-mixed-fifo`
+- BG16-06: `background.progress-order-and-masking`
+- BG16-07: `background.run-lifecycle-safe-scope`, `sandbox.auto-background-threshold`
+- BG16-08: `sandbox.recorder-concurrent-host-flush`
+- BG16-09: `background.approved-local-process`, `platform.local-process-background`, `sandbox.test_background_bash_is_sandboxed`
+- BG16-10: `background.agent-tool-free-child`, `background.agent-owned-background`, `session.child-progress-fork-and-cancellation`, `sandbox.test_subagent_inherits_the_sandbox`, `files.undo-agents`, `files.undo-limits_do_not_block_child_writes`, `files.undo-unwritable_snapshots_do_not_block_child_writes`, `files.undo-background_agent`, `platform.hooks-child-delivery`
+- BG16-11: `background.agent-reuse-data-only`
+- BG16-12: `background.llm-tool-free-protocols`, `openai.json-object`, `responses.tool-free-json`
+- BG16-13: `stream-idle.test_tools_llm_retries_after_partial_reply`, `stream-idle.test_child_inherits_timeout_without_rereading_config`, `providers.custom-child-inheritance`, `codex.child-and-llm`, `codex-ws.fork-background`, `auth.child-stored-key-inheritance`, `session.limits-child-inheritance`
