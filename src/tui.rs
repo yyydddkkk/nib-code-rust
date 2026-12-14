@@ -157,7 +157,18 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/image-clear", "Remove all selected images"),
 ];
 
+const MAX_SKILL_ROWS: usize = 11;
+
+fn cycle_selection(selected: &mut usize, code: KeyCode, len: usize) {
+    let step = if code == KeyCode::Up { len - 1 } else { 1 };
+    *selected = (*selected + step) % len;
+}
+
 enum Menu {
+    Skills {
+        start: usize,
+        hits: switches::Completions,
+    },
     Paths {
         start: usize,
         hits: Vec<paths::Entry>,
@@ -176,6 +187,7 @@ enum Menu {
 impl Menu {
     fn len(&self) -> usize {
         match self {
+            Self::Skills { hits, .. } => hits.len(),
             Self::Paths { hits, .. } => hits.len(),
             Self::Slash(h) => h.len(),
             Self::Models(h) => h.len(),
@@ -187,6 +199,7 @@ impl Menu {
     }
     fn label(&self, i: usize) -> String {
         match self {
+            Self::Skills { hits, .. } => hits.label(i),
             Self::Paths { hits, .. } => hits[i].label(),
             Self::Slash(h) => format!(
                 "{}  {}",
@@ -280,6 +293,16 @@ impl Ui {
                 start,
                 hits: paths::hits(&self.index.entries, query),
             });
+        } else if let Some((start, query)) =
+            switches::mention(&self.editor.text, self.editor.cursor)
+            && self.editor.is_plain(start)
+        {
+            let mut hits = match self.menu.take() {
+                Some(Menu::Skills { hits, .. }) => hits,
+                _ => switches::Completions::discover(),
+            };
+            hits.filter(query);
+            self.menu = Some(Menu::Skills { start, hits });
         } else {
             self.menu = None;
         }
@@ -692,7 +715,12 @@ impl Ui {
         }
         match (k.code, ctrl, shift) {
             (KeyCode::Char('c'), true, _) | (KeyCode::Esc, _, _) => {
-                if self.menu.take().is_some() {
+                // An unmatched $word caches discovery but has no visible menu to dismiss.
+                if self
+                    .menu
+                    .take()
+                    .is_some_and(|m| !matches!(m, Menu::Skills { ref hits, .. } if hits.len() == 0))
+                {
                     return true;
                 }
                 if self.model.active {
@@ -754,6 +782,10 @@ impl Ui {
             && !matches!(menu, Menu::Panel(_) | Menu::ModelDetails { .. })
         {
             match k.code {
+                KeyCode::Up | KeyCode::Down if matches!(menu, Menu::Skills { .. }) => {
+                    cycle_selection(&mut self.selected, k.code, menu.len());
+                    return true;
+                }
                 KeyCode::Up => {
                     self.selected = self.selected.saturating_sub(1);
                     return true;
@@ -763,6 +795,10 @@ impl Ui {
                     return true;
                 }
                 KeyCode::Enter | KeyCode::Tab if !shift => match self.menu.take().unwrap() {
+                    Menu::Skills { start, hits } => {
+                        self.editor.replace(start, &hits.insertion(self.selected));
+                        return true;
+                    }
                     Menu::Paths { start, hits } => {
                         let e = &hits[self.selected];
                         self.editor.replace(start, &e.insertion());
@@ -957,10 +993,11 @@ impl Ui {
                 let editor_rows = wrap(&self.editor.text, self.width);
                 let (cy, cx) = self.editor.position(&editor_rows);
                 let panel_h = self.menu.as_ref().map_or(0, |m| {
-                    let len = if matches!(m, Menu::Models(_) | Menu::Switches(_)) {
-                        m.len().max(1)
-                    } else {
-                        m.len()
+                    let len = match m {
+                        Menu::Skills { .. } => m.len().min(MAX_SKILL_ROWS),
+                        Menu::Switches(menu) => menu.visible_len(),
+                        Menu::Models(_) => m.len().max(1),
+                        _ => m.len(),
                     };
                     len.min(h / 2).min(h.saturating_sub(4))
                 });

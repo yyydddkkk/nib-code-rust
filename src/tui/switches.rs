@@ -80,6 +80,63 @@ fn native_skills(home: &Path) -> Result<Vec<(extensions::Skill, &'static str)>> 
     extensions::native_skills(home, user_home.as_deref(), &std::env::current_dir()?)
 }
 
+/// Inline completion is read-only. Keep one discovery snapshot while editing
+/// a mention, including when a prefix temporarily has no matches.
+pub(super) struct Completions {
+    rows: Vec<(String, String)>,
+    hits: Vec<usize>,
+}
+
+impl Completions {
+    pub(super) fn discover() -> Self {
+        let rows = extensions::switch_home()
+            .and_then(|home| native_skills(&home))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(skill, _)| {
+                let summary = skill.description.lines().next().unwrap_or_default();
+                (safe_name(&skill.name), safe_name(summary))
+            })
+            .collect();
+        Self {
+            rows,
+            hits: Vec::new(),
+        }
+    }
+
+    pub(super) fn filter(&mut self, query: &str) {
+        self.hits.clear();
+        self.hits
+            .extend(self.rows.iter().enumerate().filter_map(|(i, (name, _))| {
+                name.get(..query.len())?
+                    .eq_ignore_ascii_case(query)
+                    .then_some(i)
+            }));
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.hits.len()
+    }
+
+    pub(super) fn label(&self, index: usize) -> String {
+        let (name, summary) = &self.rows[self.hits[index]];
+        format!("{name}  {summary}")
+    }
+
+    pub(super) fn insertion(&self, index: usize) -> String {
+        format!("${} ", self.rows[self.hits[index]].0)
+    }
+}
+
+pub(super) fn mention(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    let before = text.get(..cursor)?;
+    let prefix = before
+        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'));
+    let left = prefix.strip_suffix('$')?;
+    (left.is_empty() || left.ends_with(|c: char| c.is_ascii_whitespace()))
+        .then_some((left.len(), &before[prefix.len()..]))
+}
+
 impl Kind {
     fn save(self, name: &str, enabled: bool) -> Result<Vec<String>> {
         let home = extensions::switch_home()?;
@@ -231,6 +288,15 @@ impl Switches {
         format!("{mark} {}  {}", safe_name(&row.name), row.detail)
     }
 
+    pub(super) fn visible_len(&self) -> usize {
+        let len = self.len().max(1);
+        if matches!(self.kind, Kind::Skills) {
+            len.min(super::MAX_SKILL_ROWS)
+        } else {
+            len
+        }
+    }
+
     pub(super) fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
     }
@@ -257,12 +323,7 @@ impl Switches {
     pub(super) fn key(&mut self, code: KeyCode, selected: &mut usize) -> Option<String> {
         match code {
             KeyCode::Up | KeyCode::Down if self.len() > 0 => {
-                let step = if code == KeyCode::Up {
-                    self.len() - 1
-                } else {
-                    1
-                };
-                *selected = (*selected + step) % self.len();
+                super::cycle_selection(selected, code, self.len());
                 return None;
             }
             KeyCode::Enter | KeyCode::Tab if matches!(self.kind, Kind::Skills) => {
@@ -308,5 +369,36 @@ impl Switches {
             .collect();
         *selected = (*selected).min(self.len().saturating_sub(1));
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_query_ends_at_cursor_and_requires_a_word_boundary() {
+        assert_eq!(mention("$", 1), Some((0, "")));
+        let text = "前\n$pkg:re-1_後";
+        assert_eq!(mention(text, text.len() - 3), Some((4, "pkg:re-1_")));
+        assert_eq!(mention(text, text.len() - 1), None);
+        for text in ["x$re", "前$re", "$re!", "$re ", "$ré", "$$re"] {
+            assert_eq!(mention(text, text.len()), None);
+        }
+    }
+
+    #[test]
+    fn skill_prefix_is_ascii_case_insensitive_and_can_be_revised() {
+        let mut menu = Completions {
+            rows: ["pre", "review", "ré"]
+                .map(|name| (name.into(), String::new()))
+                .into(),
+            hits: vec![],
+        };
+        menu.filter("rex");
+        assert_eq!(menu.len(), 0);
+        menu.filter("RE");
+        assert_eq!(menu.len(), 1);
+        assert_eq!(menu.insertion(0), "$review ");
     }
 }

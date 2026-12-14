@@ -358,6 +358,67 @@ class TuiTest(unittest.TestCase):
                 self.assertFalse(home.exists())
                 self.assertEqual(requests, [])
 
+    def test_inline_skill_accepts_before_send_and_expands_on_submit(self):
+        with fixture([answer("review complete")]) as (t, root, requests):
+            skill = root / ".nib/skills/review/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("---\ndescription: Review a change\n---\nREVIEW-BODY")
+            # Rust freezes expansion inventory at Session creation.
+            t.send("/new\r")
+            t.expect("new session ")
+            t.send("check this $re")
+            t.expect("Review a change")
+            t.send("\r")
+            t.expect("check this $review ")
+            self.assertEqual(requests, [])
+            t.send("now\r")
+            t.expect("review complete")
+            request, = requests
+            prompt = request["messages"][-1]["content"]
+            self.assertTrue(prompt.startswith("check this $review now"), prompt)
+            self.assertIn("REVIEW-BODY", prompt)
+            self.assertFalse((Path(t.env["NIB_HOME"]) / "config.toml").exists())
+
+    def test_inline_skill_at_cursor_preserves_utf8_draft_and_suffix(self):
+        with fixture([]) as (t, root, requests):
+            skill = root / ".nib/skills/review/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("---\ndescription: Review a change\n---\n")
+            t.send("café $RE後")
+            t.expect("café $RE後")
+            self.assertFalse(t.shown("Review a change"))
+            t.send("\x1b[D")
+            t.expect("Review a change")
+            t.send("\x1b")
+            t.wait(lambda: not t.shown("Review a change"), "dismiss completion")
+            t.expect("café $RE後")
+            t.send("\x1b[D\x1b[C\tici")
+            t.expect("café $review ici後")
+            self.assertEqual(requests, [])
+
+    def test_inline_and_slash_skill_menus_scroll_without_enabling(self):
+        with fixture([]) as (t, root, requests):
+            for i in range(14):
+                skill = root / f".nib/skills/task-{i:02}/SKILL.md"
+                skill.parent.mkdir(parents=True)
+                skill.write_text(f"---\ndescription: Task number {i:02}\n---\n")
+            for opening, accept in [("$", "\t"), ("\x15/skills\r", "\r")]:
+                t.send(opening)
+                t.expect("Task number 00")
+                self.assertFalse(t.shown("Task number 13"))
+                t.send("\x1b[A")
+                t.expect("Task number 13")
+                t.send("\x1b[B")
+                t.expect("Task number 00")
+                t.send("\x1b[B" * 13)
+                t.expect("Task number 13")
+                self.assertFalse(t.shown("Task number 00"))
+                t.send(accept)
+                t.expect("$task-13 ")
+                self.assertFalse(t.shown("Task number 13"))
+                self.assertFalse((Path(t.env["NIB_HOME"]) / "config.toml").exists())
+                self.assertEqual(requests, [])
+
     def test_native_skills_filter_insert_and_persist_only_for_new_sessions(self):
         with fixture([], vision=False) as (t, root, requests):
             home = Path(t.env["NIB_HOME"])
