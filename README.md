@@ -127,6 +127,51 @@ question to the selected provider and may incur a charge. Neither the
 question nor the answer is added to Session history. Page Up/Down scroll
 the answer; Escape closes or cancels the side request, not the main Turn.
 
+## Lightweight terminal and offline inspection
+
+On a terminal, `nib --lite` opens a line editor. Each submitted prompt runs
+one short-lived worker with the same capabilities as `ask`. This can contact
+the selected provider and incur charges. Ctrl+C during a Turn cancels it.
+Use `/status`, `/run N`, `/new` and `/quit`. Only an explicit `/run N` displays
+the saved output; it never executes the code a second time. Use `-c` or
+`--resume ID` to continue. A worker may reload settings between Turns.
+
+For inspection only, use `nib --lite --offline --resume ID` with an explicit
+`NIB_HOME`. If either input or output is redirected, Lite defaults to offline.
+Use `--live` before the Session selector to opt into live prompts over a pipe.
+
+## Native macOS workspace commands
+
+Setting `mode = "workspace"` under `[sandbox]` enables approved direct leaf
+utilities such as `pwd`, `cat` and `wc` only when the native sandbox passes
+a confinement probe. Use a dedicated project directory. Commands get
+read-only access to granted roots, with protected paths excluded. They
+cannot launch a shell, run hooks or build tools, or access the network.
+This is separate from the Session's authorized file-edit tools.
+
+## Managed offline delivery
+
+Use only trusted, locally built archives. These checks detect corruption,
+not malicious replacement of the archive and its checksums. Example for
+macOS arm64; choose fresh private directories without symlink components:
+
+```sh
+cargo build --locked --release
+python3 scripts/package_release.py target/release/nib target/local-package \
+  --os macos --arch arm64 --version 0.1.0
+mkdir target/managed-bin
+python3 scripts/install_release.py install target/local-package target/managed-bin --version 0.1.0
+target/managed-bin/nib-rust --version
+```
+
+For a subsequent build, use a new package directory and replace `install`
+with `update`. To swap back, use `python3 scripts/install_release.py rollback
+target/managed-bin --version 0.1.0` with the previous version. The installer
+requires a managed receipt and will not take over an unrelated binary.
+It does not modify PATH. Inspect any stale lock after an abrupt termination;
+the executable is atomically replaced but the receipt and backup are separate
+files. Linux and Windows archive fixtures do not certify native behavior.
+
 ## Local macOS arm64 development delivery
 
 Build a fresh local release archive and verify it offline:
@@ -166,6 +211,12 @@ never prompts unexpectedly. To disable the saved Codex CLI fallback, set
 The [migration loop](migration/README.md) tracks the full Zig-to-Rust port against a pinned reference revision. Run `python3 scripts/migrate.py status` or `python3 scripts/migrate.py next` to get the next slice. It requires explicit review before advancement.
 
 ## Development
+
+Run `python3 scripts/test_all.py --dry-run` to inspect the native test plan,
+then `python3 scripts/test_all.py` with cached dependencies. See the
+[local integration report](migration/wave26-27/README.md) and
+[cutover evidence inventory](migration/final-readiness.md). For a shorter
+development loop:
 
 ```sh
 cargo fmt --check

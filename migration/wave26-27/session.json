@@ -1,0 +1,192 @@
+{
+  "artifact": {
+    "path": "target/release/nib",
+    "bytes": 13026128,
+    "sha256": "caaaf74ffc95d2d4e3c1c46fc92e07c551b40f50b3149673c59e255b6649041f"
+  },
+  "os": "darwin",
+  "architecture": "arm64",
+  "smoke": false,
+  "session_turns": 32,
+  "resume_turns": 1,
+  "trials": [
+    {
+      "session": {
+        "wall_ms": 1002.358459,
+        "peak_rss_bytes": 15319040,
+        "usage": {
+          "prompt_cache_write_tokens": 0,
+          "prompt_tokens": 1072000,
+          "completion_tokens": 480,
+          "prompt_cache_hit_tokens": 0
+        }
+      },
+      "resume": {
+        "wall_ms": 39.201583,
+        "peak_rss_bytes": 14417920,
+        "usage": {
+          "completion_tokens": 15,
+          "prompt_cache_hit_tokens": 0,
+          "prompt_cache_write_tokens": 0,
+          "prompt_tokens": 66500
+        }
+      },
+      "session_id": "b5b22129375dd6bce14478e209ca2854",
+      "requests": 66,
+      "reads": 33,
+      "log_bytes_before": 162284,
+      "log_bytes_after": 167256,
+      "usage": {
+        "prompt_cache_write_tokens": 0,
+        "prompt_tokens": 1138500,
+        "completion_tokens": 495,
+        "prompt_cache_hit_tokens": 0
+      }
+    },
+    {
+      "session": {
+        "wall_ms": 970.395708,
+        "peak_rss_bytes": 15286272,
+        "usage": {
+          "prompt_cache_write_tokens": 0,
+          "prompt_tokens": 1072000,
+          "completion_tokens": 480,
+          "prompt_cache_hit_tokens": 0
+        }
+      },
+      "resume": {
+        "wall_ms": 39.339,
+        "peak_rss_bytes": 14417920,
+        "usage": {
+          "completion_tokens": 15,
+          "prompt_cache_hit_tokens": 0,
+          "prompt_cache_write_tokens": 0,
+          "prompt_tokens": 66500
+        }
+      },
+      "session_id": "0facdf199d014a09f1db0e055a09e9b4",
+      "requests": 66,
+      "reads": 33,
+      "log_bytes_before": 162271,
+      "log_bytes_after": 167243,
+      "usage": {
+        "prompt_cache_write_tokens": 0,
+        "prompt_tokens": 1138500,
+        "completion_tokens": 495,
+        "prompt_cache_hit_tokens": 0
+      }
+    },
+    {
+      "session": {
+        "wall_ms": 962.099959,
+        "peak_rss_bytes": 15269888,
+        "usage": {
+          "prompt_cache_write_tokens": 0,
+          "prompt_tokens": 1072000,
+          "completion_tokens": 480,
+          "prompt_cache_hit_tokens": 0
+        }
+      },
+      "resume": {
+        "wall_ms": 37.128166,
+        "peak_rss_bytes": 14450688,
+        "usage": {
+          "completion_tokens": 15,
+          "prompt_cache_hit_tokens": 0,
+          "prompt_cache_write_tokens": 0,
+          "prompt_tokens": 66500
+        }
+      },
+      "session_id": "3fed5b915bf277f769eafc574c4bbcc6",
+      "requests": 66,
+      "reads": 33,
+      "log_bytes_before": 162271,
+      "log_bytes_after": 167243,
+      "usage": {
+        "prompt_cache_write_tokens": 0,
+        "prompt_tokens": 1138500,
+        "completion_tokens": 495,
+        "prompt_cache_hit_tokens": 0
+      }
+    },
+    {
+      "session": {
+        "wall_ms": 910.164208,
+        "peak_rss_bytes": 15253504,
+        "usage": {
+          "prompt_cache_write_tokens": 0,
+          "prompt_tokens": 1072000,
+          "completion_tokens": 480,
+          "prompt_cache_hit_tokens": 0
+        }
+      },
+      "resume": {
+        "wall_ms": 37.35475,
+        "peak_rss_bytes": 14368768,
+        "usage": {
+          "completion_tokens": 15,
+          "prompt_cache_hit_tokens": 0,
+          "prompt_cache_write_tokens": 0,
+          "prompt_tokens": 66500
+        }
+      },
+      "session_id": "bb0bc5d6c5bb02c892722fd91816f052",
+      "requests": 66,
+      "reads": 33,
+      "log_bytes_before": 162271,
+      "log_bytes_after": 167243,
+      "usage": {
+        "prompt_cache_write_tokens": 0,
+        "prompt_tokens": 1138500,
+        "completion_tokens": 495,
+        "prompt_cache_hit_tokens": 0
+      }
+    },
+    {
+      "session": {
+        "wall_ms": 954.303583,
+        "peak_rss_bytes": 15220736,
+        "usage": {
+          "prompt_cache_write_tokens": 0,
+          "prompt_tokens": 1072000,
+          "completion_tokens": 480,
+          "prompt_cache_hit_tokens": 0
+        }
+      },
+      "resume": {
+        "wall_ms": 37.687458,
+        "peak_rss_bytes": 14401536,
+        "usage": {
+          "completion_tokens": 15,
+          "prompt_cache_hit_tokens": 0,
+          "prompt_cache_write_tokens": 0,
+          "prompt_tokens": 66500
+        }
+      },
+      "session_id": "83ac3b8e4a39977be8bfae534720efc5",
+      "requests": 66,
+      "reads": 33,
+      "log_bytes_before": 162271,
+      "log_bytes_after": 167243,
+      "usage": {
+        "prompt_cache_write_tokens": 0,
+        "prompt_tokens": 1138500,
+        "completion_tokens": 495,
+        "prompt_cache_hit_tokens": 0
+      }
+    }
+  ],
+  "medians": {
+    "session": {
+      "wall_ms": 962.099959,
+      "peak_rss_bytes": 15269888
+    },
+    "resume": {
+      "wall_ms": 37.687458,
+      "peak_rss_bytes": 14417920
+    }
+  },
+  "workload": "Rust stdin then ask --json --resume; loopback HTTP; synthetic usage",
+  "wall": "spawn through reap including fixture round trips; no warmup; wait4 polls 1 ms",
+  "rss": "per CLI wait4 ru_maxrss in bytes, not tree/PSS"
+}

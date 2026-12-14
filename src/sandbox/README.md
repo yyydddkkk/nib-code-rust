@@ -32,7 +32,7 @@ The migration ledger, not this handoff, records acceptance.
   caller's explicit workspace scope and expose read/write/edit/glob/grep
   plus the independent sleep timer. With Session image storage, view
   returns metadata and transfers up to four owned image references per
-  Run (5 MiB each). A non-vision provider gets a refusal without a file read. Explicit workspace mode on Linux
+  Run (5 MiB each). A non-vision provider gets a refusal without a file read. Explicit workspace mode on Linux and macOS
   may also expose approved direct local developer commands through the
   isolated process adapter. Isolated mock tests and opt-in benchmarks
   supply their own capabilities. No unrestricted shell, ambient network,
@@ -145,7 +145,9 @@ files/platform-process owners.
   roots, private temp, trusted executables and no ambient network or secrets.
   Nonzero exit/timeout and bounded merged output are actual process data;
   process completion summaries use creation indices, not source text.
-  Unsupported native platforms fail closed pending their own review.
+  On macOS the probed sandbox-exec backend permits only read-only leaf
+  utilities, not hooks, Git, compilers or interpreters. There is no fallback
+  to unrestricted commands. Unsupported native platforms fail closed.
   Maintainer-approved safety differences are recorded in the platform review.
 - **Background:** Session owns an actual bounded local job registry with
   cancel/join, stable identities, transactional FIFO and wait receipts.
