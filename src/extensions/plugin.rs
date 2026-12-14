@@ -1,7 +1,9 @@
+mod install;
 use super::{
     JSON_LIMIT, Server, Skill, TEXT_LIMIT, entries, read_text, skills, valid_package_name,
 };
 use anyhow::{Context, Result, bail, ensure};
+pub(super) use install::cli;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -28,6 +30,20 @@ fn json(path: &Path) -> Result<Value> {
         .map_err(|_| anyhow::anyhow!("InvalidPluginJson"))
 }
 
+// Check each prefix before looking below it, including dangling links.
+pub(super) fn no_links(path: &Path) -> Result<()> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        match prefix.symlink_metadata() {
+            Ok(meta) => ensure!(!meta.is_symlink(), "InvalidPluginPath"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 fn child(root: &Path, relative: &Path) -> Result<PathBuf> {
     ensure!(!relative.is_absolute(), "InvalidPluginPath");
     // Reject lexical escape even when the eventual target resolves back inside.
@@ -40,7 +56,9 @@ fn child(root: &Path, relative: &Path) -> Result<PathBuf> {
             _ => bail!("InvalidPluginPath"),
         }
     }
-    let path = fs::canonicalize(root.join(relative))?;
+    let path = root.join(relative);
+    no_links(&path)?;
+    let path = fs::canonicalize(path)?;
     ensure!(path != root && path.starts_with(root), "InvalidPluginPath");
     Ok(path)
 }
@@ -289,7 +307,25 @@ impl Loader {
 }
 
 impl Package {
+    fn description(&self, indent: &str) -> String {
+        let commands = self.skills.iter().filter(|s| s.command).count();
+        let skills = self.skills.len() - commands;
+        let servers = self.servers.len();
+        let plural = |n| if n == 1 { "" } else { "s" };
+        let mut out = format!(
+            "{skills} skill{} · {commands} command{} · {servers} MCP server{}\n",
+            plural(skills),
+            plural(commands),
+            plural(servers)
+        );
+        for item in &self.unsupported {
+            out.push_str(&format!("{indent}Unsupported: {}\n", display(item)));
+        }
+        out
+    }
+
     pub fn load(directory: &Path) -> Result<Self> {
+        no_links(directory)?;
         let root = fs::canonicalize(directory)?;
         let manifest = json(&child(&root, Path::new(".claude-plugin/plugin.json"))?)?;
         let fields = manifest.as_object().context("InvalidPluginManifest")?;
@@ -370,11 +406,13 @@ impl Package {
 }
 
 /// Explicit, read-only inventory, including unavailable and disabled packages.
-pub(super) fn catalog(home: &Path) -> Result<String> {
+pub(super) fn catalog(home: &Path, diagnostic: bool) -> Result<String> {
     use std::fmt::Write;
     let settings = super::load_settings(home)?;
     let mut names: BTreeSet<_> = installed_names(home)?.into_iter().collect();
-    names.extend(settings.plugins.iter().cloned());
+    if diagnostic {
+        names.extend(settings.plugins.iter().cloned());
+    }
     if names.is_empty() {
         return Ok("No plugins installed.\n".into());
     }
@@ -387,20 +425,7 @@ pub(super) fn catalog(home: &Path) -> Result<String> {
         };
         match registered(home, &name) {
             Ok(package) => {
-                let commands = package.skills.iter().filter(|s| s.command).count();
-                let skills = package.skills.len() - commands;
-                let servers = package.servers.len();
-                let plural = |n| if n == 1 { "" } else { "s" };
-                let _ = writeln!(
-                    out,
-                    "{name} · {state} · {skills} skill{} · {commands} command{} · {servers} MCP server{}",
-                    plural(skills),
-                    plural(commands),
-                    plural(servers)
-                );
-                for item in package.unsupported {
-                    let _ = writeln!(out, "  Unsupported: {}", display(&item));
-                }
+                let _ = write!(out, "{name} · {state} · {}", package.description("  "));
             }
             Err(e) => {
                 let _ = writeln!(
@@ -411,7 +436,11 @@ pub(super) fn catalog(home: &Path) -> Result<String> {
             }
         }
     }
-    out.push_str("Applies to new sessions. MCP declarations only.\n");
+    out.push_str(if diagnostic {
+        "Applies to new sessions. MCP declarations only.\n"
+    } else {
+        "Applies to new sessions.\n"
+    });
     Ok(out)
 }
 
@@ -430,6 +459,15 @@ fn display(text: &str) -> String {
 
 pub(super) fn installed_names(home: &Path) -> Result<Vec<String>> {
     let directory = home.join("plugins/installed");
+    // Session callers may supply an aliased user home (e.g. macOS /var).
+    // Treat that base as given, but never follow a redirected catalog below it.
+    for path in [home.join("plugins"), directory.clone()] {
+        match path.symlink_metadata() {
+            Ok(meta) => ensure!(meta.is_dir(), "InvalidPluginPath"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        }
+    }
     let list = match entries(&directory) {
         Ok(list) => list,
         Err(e)
@@ -452,9 +490,10 @@ pub(super) fn installed_names(home: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-pub(super) fn registered(home: &Path, name: &str) -> Result<Package> {
+fn installed_root(home: &Path, name: &str) -> Result<PathBuf> {
     ensure!(valid_package_name(name), "InvalidPluginName");
     let record = home.join("plugins/installed").join(name);
+    no_links(&record)?;
     ensure!(record.symlink_metadata()?.is_file(), "InvalidPluginPath");
     let text = read_text(&record, 4096)?;
     let root = Path::new(text.trim_end_matches(['\r', '\n']));
@@ -464,15 +503,21 @@ pub(super) fn registered(home: &Path, name: &str) -> Result<Package> {
         .and_then(|s| s.to_str())
         .context("InvalidPluginPath")?;
     ensure!(
-        root.parent() == Some(store.as_path())
+        root.as_os_str() == store.join(id).as_os_str()
             && id.len() == 32
             && id
                 .bytes()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
         "InvalidPluginPath"
     );
-    ensure!(fs::canonicalize(root)? == root, "InvalidPluginPath");
-    let package = Package::load(root)?;
+    Ok(root.to_owned())
+}
+
+pub(super) fn registered(home: &Path, name: &str) -> Result<Package> {
+    let root = installed_root(home, name)?;
+    no_links(&root)?;
+    ensure!(fs::canonicalize(&root)? == root, "InvalidPluginPath");
+    let package = Package::load(&root)?;
     ensure!(package.name == name, "InvalidPluginName");
     Ok(package)
 }

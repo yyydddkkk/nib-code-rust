@@ -218,6 +218,7 @@ impl Snapshot {
             // Never follow a replacement link into a different package or file.
             if let Some(root) = &skill.plugin_root
                 && (!skill.location.starts_with(root)
+                    || plugin::no_links(&skill.location).is_err()
                     || fs::canonicalize(&skill.location).ok().as_ref() != Some(&skill.location))
             {
                 continue;
@@ -284,6 +285,7 @@ fn escape(text: &str) -> String {
 /// Explicit diagnostic entry point, separate from Session/model startup.
 pub fn cli(args: &[String]) -> Result<()> {
     match args {
+        [cmd, rest @ ..] if cmd == "plugin" => plugin::cli(rest)?,
         [cmd, home, user_home, project] if cmd == "snapshot" => {
             let absolute = |p: &str| -> Result<PathBuf> { Ok(fs::canonicalize(p)?) };
             let snapshot =
@@ -295,7 +297,7 @@ pub fn cli(args: &[String]) -> Result<()> {
             serde_json::to_string(&Package::load(Path::new(path))?)?
         ),
         [cmd, home] if cmd == "catalog" => {
-            print!("{}", plugin::catalog(&fs::canonicalize(home)?)?);
+            print!("{}", plugin::catalog(&fs::canonicalize(home)?, true)?);
         }
         [cmd, path] if cmd == "validate" => {
             // A standalone frozen snapshot may outlive every source file.

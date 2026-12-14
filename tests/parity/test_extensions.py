@@ -53,6 +53,105 @@ class Extensions(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         return result.stderr
 
+    def plugin(self, *args, ok=True):
+        result = subprocess.run([str(BIN), "plugin", *map(str, args)], cwd=self.project,
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        if not ok:
+            self.assertEqual(result.stdout, "")
+        return result.stdout if ok else result.stderr
+
+    def test_local_install_switches_duplicate_and_uninstall(self):
+        source = self.project / "local fixture"
+        self.write(source / ".claude-plugin/plugin.json",
+                   '{"name":"example","defaultEnabled":true,"hooks":{}}')
+        self.write(source / "commands/check.md", "Check $ARGUMENTS")
+        self.write(source / ".git/config", "skip")
+        self.write(source / ".mcp.json", json.dumps({
+            "local": {"command": "fixture-not-executed", "args": ["${CLAUDE_PLUGIN_ROOT}/entry"]}}))
+        config = self.data / "config.toml"
+        original = ('[mcp]\r\nother = false\r\n[mcp.other]\r\ncommand = "fixture"\r\n'
+                    '[plugins] # switches\r\nexample = true # retain\r\nmissing = true\r\n')
+        config.write_bytes(original.encode())
+        self.assertEqual(self.plugin(), "No plugins installed.\n")
+        result = self.plugin("install", ".", "--path", source.name)
+        self.assertEqual(result, "example installed · disabled\n0 skills · 1 command · 1 MCP server\n"
+                         "Unsupported: hooks\n")
+        self.assertEqual(config.read_bytes(), original.replace("example = true", "example = false").encode())
+        record = self.data / "plugins/installed/example"
+        root = Path(record.read_text().strip())
+        self.assertRegex(root.name, "^[a-f0-9]{32}$")
+        self.assertEqual(root.parent, self.data / "plugins/store")
+        self.assertFalse((root / ".git").exists())
+        self.assertIn("example · off", self.plugin("list"))
+        self.assertNotIn("missing", self.plugin("list"))
+        self.plugin("on", "example")
+        self.assertIn("PluginAlreadyInstalled", self.plugin("install", source, ok=False))
+        self.assertEqual(config.read_bytes(), original.encode())
+        self.assertEqual(list(root.parent.iterdir()), [root])
+        self.plugin("off", "missing")
+        self.assertEqual(self.snapshot()["servers"][0]["args"], [str(root / "entry")])
+        self.assertFalse((self.data / "mcp").exists())
+        (root / ".claude-plugin/plugin.json").write_text("broken")
+        self.assertIn("unavailable", self.plugin())
+        self.plugin("off", "example")
+        self.plugin("on", "example", ok=False)
+        self.assertIn("existing sessions keep their snapshot", self.plugin("uninstall", "example"))
+        self.assertFalse(record.exists())
+        self.assertTrue(root.is_dir())
+        self.assertEqual(self.plugin(), "No plugins installed.\n")
+
+    @unittest.skipUnless(os.name == "posix", "requires Unix special files")
+    def test_install_rejects_links_special_files_and_oversize_without_publication(self):
+        source = self.project / "source"
+        manifest = self.write(source / ".claude-plugin/plugin.json", '{"name":"example"}')
+        link = self.project / "linked"
+        link.symlink_to(source, target_is_directory=True)
+        for args in [(link,), (".", "--path", "linked"), (source, "--path", "../source"),
+                     (source, "--path", source), (self.root,), (source.as_uri(),),
+                     ("https://example.invalid/repo",), ("git@example.invalid:fixture",)]:
+            with self.subTest(args=args):
+                self.assertIn("InvalidPluginPath", self.plugin("install", *args, ok=False))
+        special = source / "extra"
+        special.symlink_to(manifest)
+        self.assertIn("PluginSpecialFile", self.plugin("install", source, ok=False))
+        special.unlink()
+        os.mkfifo(special)
+        self.assertIn("PluginSpecialFile", self.plugin("install", source, ok=False))
+        special.unlink()
+        with special.open("wb") as f:
+            f.truncate(64 * 1024 * 1024 + 1)
+        self.assertIn("PluginTooLarge", self.plugin("install", source, ok=False))
+        special.unlink()
+        manifest.write_text("{")
+        self.assertIn("InvalidPluginJson", self.plugin("install", source, ok=False))
+        self.assertEqual(list((self.data / "plugins/store").iterdir()), [])
+        self.assertFalse((self.data / "config.toml").exists())
+        self.assertEqual(self.plugin(), "No plugins installed.\n")
+
+    def test_catalog_refuses_redirected_storage_and_records(self):
+        source = self.project / "source"
+        self.write(source / ".claude-plugin/plugin.json", '{"name":"example"}')
+        plugins = self.data / "plugins"
+        plugins.symlink_to(self.home, target_is_directory=True)
+        self.assertIn("InvalidPluginPath", self.plugin("install", source, ok=False))
+        self.assertEqual(list(self.home.iterdir()), [])
+        plugins.unlink()
+        config = self.data / "config.toml"
+        external = self.write(self.home / "target", "# keep\n")
+        config.symlink_to(external)
+        self.plugin("install", source, ok=False)
+        self.assertEqual(external.read_text(), "# keep\n")
+        config.unlink()
+        record = self.write(plugins / "installed/example", str(self.home))
+        self.plugin("uninstall", "example", ok=False)
+        self.assertTrue(record.exists())
+        record.unlink()
+        record.symlink_to(external)
+        self.plugin("uninstall", "example", ok=False)
+        self.assertTrue(record.is_symlink())
+        self.assertFalse(config.exists())
+
     def test_catalog_diagnostics_without_enabling_or_execution(self):
         self.assertEqual(self.diagnostic("catalog", self.data), "No plugins installed.\n")
         package = self.package({"name": "example", "hooks": {}, "unsafe\n\x1b": True})
@@ -365,6 +464,26 @@ class SessionExtensions(unittest.TestCase):
         resumed, _, _ = self.ask("again", "--resume", session)
         self.assertEqual(resumed[1]["content"], content)
         self.assertEqual(resumed[-1]["content"], "again")
+
+    def test_cli_uninstall_reinstall_preserves_frozen_command_root(self):
+        source = self.project / "source"
+        self.write(source / ".claude-plugin/plugin.json", '{"name":"example"}')
+        command = self.write(source / "commands/check.md", "OLD $ARGUMENTS at ${CLAUDE_PLUGIN_ROOT}")
+        plugin = Extensions.plugin
+        plugin(self, "install", source)
+        plugin(self, "on", "example")
+        _, records, session = self.ask("plain")
+        root = Path(records[0]["plugin_skills"][0]["plugin_root"])
+        plugin(self, "uninstall", "example")
+        command.write_text("NEW $ARGUMENTS")
+        plugin(self, "install", source)
+        self.assertIn("example · off", plugin(self))
+        self.assertNotEqual(Path((self.data / "plugins/installed/example").read_text().strip()), root)
+        plugin(self, "on", "example")
+        resumed, history, _ = self.ask("/example:check again", "--resume", session)
+        self.assertEqual(history[0], records[0])
+        self.assertIn(f"OLD again at {root}", resumed[-1]["content"])
+        self.assertIn("NEW again", self.ask("/example:check again")[0][-1]["content"])
 
     def test_package_selection_and_snapshot_after_reinstall(self):
         package = self.package()

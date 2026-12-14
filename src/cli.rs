@@ -17,6 +17,8 @@ Usage:
   nib login [service] [--device]        Sign in or store a key; no service lists them
   nib logout <service>                  Remove nib's stored credential
   nib config show                       Show resolved configuration
+  nib plugin [list|install <dir> [--path <subdir>]|uninstall <name>|on <name>|off <name>]
+                                       Manage local plugins (installed disabled)
   nib extensions                       Inspect local extension metadata
   nib files <root> read|tail|diff|replace ...  Explicit offline text workflow
   nib replay                           Inspect recorded Runs offline
@@ -127,6 +129,12 @@ pub fn json_requested(args: &[OsString]) -> bool {
 }
 
 pub fn parse(args: Vec<OsString>) -> Result<Command, Error> {
+    if args.first().is_some_and(|arg| arg == "plugin")
+        && args.get(1).is_some_and(|arg| arg == "--help")
+        && args.len() == 2
+    {
+        return Ok(Command::Extensions(vec!["plugin".into(), "--help".into()]));
+    }
     // Metadata is usable even with broken configuration or non-UTF-8 input.
     if args
         .iter()
@@ -156,6 +164,10 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, Error> {
                 record,
             });
         }
+        Some("plugin") => return Ok(Command::Extensions(args)),
+        Some("extensions") if args.get(1).is_some_and(|a| a == "plugin") => {
+            return Err(Error::invalid());
+        }
         Some("extensions") => return Ok(Command::Extensions(args[1..].to_vec())),
         Some("files") => return Ok(Command::Files(args[1..].to_vec())),
         Some("replay") => return Ok(Command::Replay(args[1..].to_vec())),
@@ -167,7 +179,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, Error> {
             return Ok(Command::ForkSession(args[2].clone()));
         }
         Some("session") => return Err(Error::invalid()),
-        Some("update" | "plugin" | "--lite") => {
+        Some("update" | "--lite") => {
             return Err(Error::new("Command unavailable in this implementation"));
         }
         _ => {}

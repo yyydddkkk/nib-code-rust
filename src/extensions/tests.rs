@@ -194,6 +194,18 @@ fn frozen_package_catalog_inherited_even_after_registration_removed() {
     put(&home.join("config.toml"), "[plugins]\nexample = false\n");
     let child = old.clone();
     assert_eq!(old, child);
+    assert!(child.expand("/example:check again").contains("Check again"));
+    #[cfg(unix)]
+    {
+        // A replaced directory must not redirect a frozen command, even to
+        // another directory inside the original package.
+        let commands = root.join("commands");
+        let replacement = root.join("replacement");
+        fs::rename(&commands, &replacement).unwrap();
+        std::os::unix::fs::symlink(&replacement, &commands).unwrap();
+        assert_eq!(child.expand("/example:check again"), "/example:check again");
+        assert!(Package::load(&root).is_err());
+    }
     // Validate a frozen catalog without the store, config or registration.
     fs::remove_dir_all(&root).unwrap();
     let value = serde_json::to_value(&old).unwrap();
