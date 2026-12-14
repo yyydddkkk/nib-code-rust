@@ -161,6 +161,22 @@ fn read_file(file: File) -> Result<Vec<u8>> {
 pub fn import(dir: &Path, source: &Path) -> Result<Image> {
     use nix::libc;
     use std::os::unix::fs::OpenOptionsExt;
+    // Accept a local file URI from an explicit selection, never a remote
+    // authority. Ordinary paths retain literal spaces, '%' and backslashes.
+    let decoded;
+    let source = if let Some(text) = source.to_str().filter(|s| s.starts_with("file://")) {
+        let url = url::Url::parse(text)?;
+        ensure!(
+            url.host().is_none() && url.query().is_none() && url.fragment().is_none(),
+            "expected a local file URL"
+        );
+        decoded = url
+            .to_file_path()
+            .map_err(|_| anyhow::anyhow!("invalid local file URL"))?;
+        &decoded
+    } else {
+        source
+    };
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)

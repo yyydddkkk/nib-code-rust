@@ -10,6 +10,7 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     io,
     pin::Pin,
@@ -135,14 +136,39 @@ impl AsyncWrite for Observed {
     }
 }
 
+// Keep multipart user history comparable without retaining the data URLs
+// on an idle socket. Fingerprint the entire ordered item, including text
+// and placeholders; the actual input remains available for a full retry.
+#[derive(Clone, Debug, PartialEq)]
+enum PrefixItem {
+    Plain(Value),
+    Multipart([u8; 32]),
+}
+
+impl PrefixItem {
+    fn fingerprint(item: &Value) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, item).expect("JSON value to SHA-256");
+        hash.finalize().into()
+    }
+
+    fn new(item: &Value) -> Self {
+        if item["role"] == "user" && item["content"].is_array() {
+            Self::Multipart(Self::fingerprint(item))
+        } else {
+            Self::Plain(item.clone())
+        }
+    }
+}
+
 struct Previous {
     id: String,
     properties: Value,
-    prefix: Vec<Value>,
+    prefix: Vec<PrefixItem>,
 }
 
 impl Previous {
-    fn matches(&self, properties: &Value, input: &[Value]) -> bool {
+    fn matches(&self, properties: &Value, input: &[PrefixItem]) -> bool {
         self.properties == *properties && input.starts_with(&self.prefix)
     }
 }
@@ -150,29 +176,54 @@ impl Previous {
 #[cfg(test)]
 #[test]
 fn previous_response_requires_equivalent_properties_and_ordered_prefix() {
+    let prefix: Vec<_> = [
+        json!({"role":"user","content":"hello"}),
+        json!({"type":"reasoning","encrypted_content":"opaque"}),
+        json!({"role":"assistant","content":"done"}),
+    ]
+    .iter()
+    .map(PrefixItem::new)
+    .collect();
     let prev = Previous {
         id: "r".into(),
         properties: json!({"model":"m","reasoning":{"effort":"high","summary":"auto"}}),
-        prefix: vec![
-            json!({"role":"user","content":"hello"}),
-            json!({"type":"reasoning","encrypted_content":"opaque"}),
-            json!({"role":"assistant","content":"done"}),
-        ],
+        prefix: prefix.clone(),
     };
     let reordered: Value =
         serde_json::from_str(r#"{"reasoning":{"summary":"auto","effort":"high"},"model":"m"}"#)
             .unwrap();
-    let mut input = prev.prefix.clone();
-    input.push(json!({"role":"user","content":"next"}));
+    let mut input = prefix.clone();
+    input.push(PrefixItem::Plain(json!({"role":"user","content":"next"})));
     assert!(prev.matches(&reordered, &input));
     assert_eq!(
         &input[prev.prefix.len()..],
-        &[json!({"role":"user","content":"next"})]
+        &[PrefixItem::Plain(json!({"role":"user","content":"next"}))]
     );
     input.swap(0, 1);
     assert!(!prev.matches(&reordered, &input));
-    assert!(!prev.matches(&json!({"model":"other"}), &prev.prefix));
-    assert!(!prev.matches(&reordered, &prev.prefix[..2]));
+    assert!(!prev.matches(&json!({"model":"other"}), &prefix));
+    assert!(!prev.matches(&reordered, &prefix[..2]));
+}
+
+#[cfg(test)]
+#[test]
+fn multipart_prefix_requires_same_text_pixels_and_order() {
+    let mut item = json!({"role":"user","content":[
+        {"type":"input_text","text":"look"},
+        {"type":"input_image","image_url":"data:image/png;base64,AAAA"},
+        {"type":"input_image","image_url":"data:image/png;base64,BBBB"}
+    ]});
+    let saved = PrefixItem::new(&item);
+    assert!(matches!(saved, PrefixItem::Multipart(_)));
+    assert_eq!(saved, PrefixItem::new(&item));
+    item["content"][0]["text"] = json!("changed");
+    assert_ne!(saved, PrefixItem::new(&item));
+    item["content"][0]["text"] = json!("look");
+    item["content"].as_array_mut().unwrap().swap(1, 2);
+    assert_ne!(saved, PrefixItem::new(&item));
+    item["content"].as_array_mut().unwrap().swap(1, 2);
+    item["content"][1] = json!({"type":"input_text","text":"[image unavailable]"});
+    assert_ne!(saved, PrefixItem::new(&item));
 }
 
 pub(super) struct SessionSocket {
@@ -285,16 +336,16 @@ impl SessionSocket {
     ) -> AttemptResult<(Self, Reply)> {
         self.stream.get_mut().clock = Some(clock.header_clock());
         clock.header_clock().activate();
-        let input = body
-            .as_object_mut()
-            .and_then(|o| o.remove("input"))
-            .and_then(|v| v.as_array().cloned())
-            .ok_or_else(|| Failure::terminal("invalid WebSocket request"))?;
+        let Some(Value::Array(mut input)) = body.as_object_mut().and_then(|o| o.remove("input"))
+        else {
+            return Err(Failure::terminal("invalid WebSocket request"));
+        };
         let properties = body;
+        let mut prefix: Vec<_> = input.iter().map(PrefixItem::new).collect();
         let mut incremental = self
             .previous
             .as_ref()
-            .filter(|previous| previous.matches(&properties, &input));
+            .filter(|previous| previous.matches(&properties, &prefix));
         for attempt in 0..2 {
             let mut payload = properties.clone();
             payload["type"] = json!("response.create");
@@ -302,7 +353,7 @@ impl SessionSocket {
                 payload["previous_response_id"] = json!(prev.id);
                 payload["input"] = json!(&input[prev.prefix.len()..]);
             } else {
-                payload["input"] = json!(&input);
+                payload["input"] = Value::Array(std::mem::take(&mut input));
             }
             let (full_reason, mismatch) = if incremental.is_some() {
                 (None, None)
@@ -326,9 +377,9 @@ impl SessionSocket {
                         Some(
                             prev.prefix
                                 .iter()
-                                .zip(&input)
+                                .zip(&prefix)
                                 .position(|(old, new)| old != new)
-                                .unwrap_or(input.len().min(prev.prefix.len())),
+                                .unwrap_or(prefix.len().min(prev.prefix.len())),
                         ),
                     )
                 }
@@ -344,8 +395,10 @@ impl SessionSocket {
             if let Some(turn) = &self.turn_state {
                 payload["client_metadata"] = json!({"x-codex-turn-state":turn});
             }
+            let frame = Frame::Text(payload.to_string().into());
+            drop(payload);
             clock
-                .wait(self.stream.send(Frame::Text(payload.to_string().into())))
+                .wait(self.stream.send(frame))
                 .await?
                 .map_err(|e| ws_failure(e, self.used))?;
             let mut decoder = Decoder::new(Protocol::Responses);
@@ -464,8 +517,7 @@ impl SessionSocket {
                             .map(normalize)
                             .collect::<anyhow::Result<Vec<_>>>()
                     {
-                        let mut prefix = input;
-                        prefix.extend(output);
+                        prefix.extend(output.into_iter().map(PrefixItem::Plain));
                         self.previous = Some(Previous {
                             id: id.clone(),
                             properties,

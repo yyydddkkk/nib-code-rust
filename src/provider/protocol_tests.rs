@@ -858,6 +858,35 @@ fn decoder_bounds_individual_and_cumulative_payloads() {
 }
 
 #[test]
+fn codex_empty_response_id_keeps_portable_output_without_socket_handle() {
+    let p = provider("codex", "gpt-6.2-sol", Protocol::Responses);
+    let cancel = AtomicBool::new(false);
+    let clock = timing::Clock::new(Limits::default(), &cancel, Instant::now());
+    let mut decoder = Decoder::new(Protocol::Responses);
+    let done = json!({"type":"response.completed","response":{"id":"","output":[
+        {"type":"message","role":"assistant","phase":"final_answer",
+         "content":[{"type":"output_text","text":"described"}]}
+    ]}});
+    let reply = decoder
+        .push(done.to_string().as_bytes(), &p, &clock, &mut |_| {})
+        .unwrap()
+        .unwrap();
+    let Message::Assistant {
+        continuation: Some(c),
+        ..
+    } = &reply.message
+    else {
+        panic!("missing continuation")
+    };
+    assert!(c.response_id.is_none());
+    assert!(c.includes_output);
+    assert_eq!(
+        p.body(&[reply.message]).unwrap()["input"],
+        json!([{"role":"assistant","phase":"final_answer","content":"described"}])
+    );
+}
+
+#[test]
 fn responses_unreplayable_output_preserves_portable_history() {
     let p = provider("codex", "gpt-6.2-sol", Protocol::Responses);
     let cancel = AtomicBool::new(false);

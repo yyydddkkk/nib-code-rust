@@ -12,7 +12,7 @@ import unittest
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from test_provider_protocols import responses, messages
+from test_provider_protocols import ACCOUNT, KEY, Mock, responses, messages
 
 BIN = Path(os.environ.get("NIB_TEST_BIN", Path(__file__).resolve().parents[2] / "target/debug/nib")).resolve()
 
@@ -152,6 +152,119 @@ class UserImages(unittest.TestCase):
                 self.ask("--resume", log.stem, "missing")
                 self.assertIn("unavailable: file is gone", self.parts()[1]["text"])
                 self.source.write_bytes(self.data)
+
+    def test_explicit_local_file_uri(self):
+        source = self.workspace / "shot #1 100%.png"
+        source.write_bytes(self.data)
+        self.ask(source.as_uri())
+        self.assertEqual(self.parts(), source.as_uri())
+        log = self.log(self.ask("--image", source.as_uri(), "describe"))
+        self.assert_pixels(self.parts())
+        self.assertIn(source.name, log.read_text())
+        before = len(self.requests)
+        for uri in ("file://remote.invalid" + source.as_uri()[7:], source.as_uri() + "?query"):
+            self.ask("--image", uri, "describe", ok=False)
+        self.assertEqual(len(self.requests), before)
+
+    def codex(self, mode):
+        mock = Mock("codex", mode, custom=True)
+        self.addCleanup(mock.close)
+        self.protocol = "responses"
+        self.env.update(NIB_PROVIDER="codex", NIB_CODEX_TRANSPORT="websocket",
+                        NIB_CODEX_RUN_TOOL="custom", NIB_MODEL="gpt-6.2-sol",
+                        NIB_BASE_URL=f"http://127.0.0.1:{mock.server_port}")
+        auth = Path(self.env["CODEX_HOME"]) / "auth.json"
+        auth.parent.mkdir(exist_ok=True)
+        auth.write_text(json.dumps({"tokens": {"access_token": KEY, "account_id": ACCOUNT}}))
+        return mock
+
+    def test_codex_websocket_image_history(self):
+        mock = self.codex("normal")
+        events = self.ask("--image", self.source, "describe")
+        log = self.log(events)
+        self.assertNotIn(self.encoded, log.read_text())
+        self.assertNotIn(self.encoded, json.dumps(events))
+        first, delta = mock.frames
+        self.assertNotIn("previous_response_id", first)
+        self.assert_pixels(first["input"][-1]["content"])
+        self.assertEqual(delta["previous_response_id"], "r1")
+        self.assertEqual([v["type"] for v in delta["input"]], ["custom_tool_call_output"])
+        self.assertNotIn(self.encoded, json.dumps(delta))
+
+        self.source.unlink()
+        self.ask("--resume", log.stem, "again")
+        full = mock.frames[-1]
+        self.assertNotIn("previous_response_id", full)
+        self.assertEqual(full["input"][:len(first["input"])], first["input"])
+        tail = full["input"][len(first["input"]):]
+        self.assertEqual(tail[0]["encrypted_content"], "opaque-response")
+        self.assertEqual(tail[1]["phase"], "commentary")
+        self.assertEqual(tail[2]["type"], "custom_tool_call")
+        self.assertEqual(tail[3:4], delta["input"])
+        self.assertEqual(tail[4]["encrypted_content"], "opaque-response")
+        self.assertEqual(tail[5:], [
+            {"role": "assistant", "phase": "final_answer", "content": "mock answer"},
+            {"role": "user", "content": "again"}])
+        self.clear_images(log.stem)
+        self.ask("--resume", log.stem, "missing")
+        missing = mock.frames[-1]
+        self.assertNotIn(self.encoded, json.dumps(missing))
+        user = next(v for v in missing["input"] if v.get("role") == "user")
+        self.assertIn("unavailable: file is gone", user["content"][1]["text"])
+        self.assertEqual(len(mock.handshakes), 3)
+        self.assertEqual(mock.posts, [])
+        self.assertFalse(mock.errors)
+
+    def test_codex_mixed_image_history_budget(self):
+        mock = self.codex("normal")
+        # Synthetic headers, deliberately unrelated filenames: type is from bytes.
+        samples = [
+            ("gif", b"GIF89a\x01\x00\x02\x00"),
+            ("jpeg", bytes.fromhex("ffd8 ffc2 000b 08 0001 0002 01011100")),
+            ("webp", b"RIFF" + bytes(4) + b"WEBPVP8X" + bytes(14)),
+            ("png", self.data),
+        ]
+        args = []
+        expected = []
+        for n, (kind, data) in enumerate(samples):
+            path = self.workspace / f"fixture-{n}.bin"
+            path.write_bytes(data)
+            args.extend(["--image", path])
+            url = f"data:image/{kind};base64," + base64.b64encode(data).decode()
+            expected.append({"type": "input_image", "image_url": url})
+        log = self.log(self.ask(*args, "describe"))
+        self.assertEqual(mock.frames[0]["input"][-1]["content"][1:], expected)
+        self.assertEqual(mock.frames[1]["previous_response_id"], "r1")
+        self.ask("--resume", log.stem, "--image", self.source, "describe")
+        users = [v["content"] for v in mock.frames[-1]["input"] if v.get("role") == "user"]
+        self.assertIn("omitted", users[0][1]["text"])
+        self.assertEqual(users[0][2:], expected[1:])
+        self.assert_pixels(users[1])
+        self.assertEqual(mock.posts, [])
+        self.assertFalse(mock.errors)
+
+    def test_codex_image_full_replay(self):
+        for mode in ("previous-missing", "unsupported", "fallback-after-step"):
+            with self.subTest(mode=mode):
+                mock = self.codex(mode)
+                log = self.log(self.ask("--image", self.source, "describe"))
+                first, second, *rest = mock.frames
+                self.assert_pixels(first["input"][-1]["content"])
+                if mode != "unsupported":
+                    self.assertEqual(second["previous_response_id"], "r1")
+                    self.assertNotIn(self.encoded, json.dumps(second))
+                if mode == "fallback-after-step":
+                    [(path, _, replay)] = mock.posts
+                    self.assertEqual(path, "/codex/responses")
+                else:
+                    self.assertEqual(mock.posts, [])
+                    replay = second if mode == "unsupported" else rest[0]
+                self.assertNotIn("previous_response_id", replay)
+                self.assertEqual(replay["input"][:len(first["input"])], first["input"])
+                self.assertEqual(json.dumps(replay).count(self.encoded), 1)
+                self.assertEqual(replay["input"][-1]["type"], "custom_tool_call_output")
+                self.assertNotIn(self.encoded, log.read_text())
+                self.assertFalse(mock.errors)
 
     def test_fork_resume_cannot_read_parent_image_reference(self):
         parent, rows, ref = self.attach()

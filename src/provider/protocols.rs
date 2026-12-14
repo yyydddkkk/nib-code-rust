@@ -244,7 +244,9 @@ impl Responses {
                 if !self.pending.is_empty() {
                     return Err(incomplete());
                 }
-                let response_id = optional_string(response, "id")?.map(str::to_owned);
+                let response_id = optional_string(response, "id")?
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
                 if !response["output"].is_null()
                     && !response["output"]
                         .as_array()
