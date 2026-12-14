@@ -93,6 +93,25 @@ Do not change the acceptance ledger or remove exclusions to make a gate pass.
   timing failure; after `42d45c0` waited for idle before model/effort changes,
   the full TUI suite passed. No acceptance, publishing or cutover.
 
+## Waves 21–22: protocol work and opt-in fetch
+
+- EX-11 (`b13377d`): modern MCP discovery, legacy initialization and
+  JSON/line/SSE reply handling now drive the catalog over a caller-supplied
+  exchange. Scripted tests verify ID matching, cached schemas, pagination,
+  invalidation and error handling. No live Session MCP binding or child launch.
+- EX-12 (`918c050`, `93440c7`): only an explicit process-level
+  `NIB_FETCH_ORIGIN` enables Session fetch. Tests cover actual GETs to a
+  loopback fixture, same-origin redirects, rejection before cross-origin
+  dispatch, raw and rendered content, cancellation, timeouts, size bounds,
+  absence on resume without the grant and replay without network access.
+  Identity encoding only; no public HTTPS or proxy parity is claimed.
+- EX-13 (`55fd560`): offline request and response contracts for Codex,
+  OpenAI, Anthropic and DeepSeek, not live provider search.
+- Integrated macOS validation: cumulative check passed (304 Rust tests,
+  329 Python tests; 2 ignored and 26 skipped). Additional suites passed:
+  extensions 26, replay_images 36, user_images 17, tui 38, cli_release 40,
+  bench_record 6, ci 9. Background remains unaccepted.
+
 ## Remaining work, in dependency order
 
 1. **Session boundaries** (BG16-05/07/08/11/12, PRES-17). Align reuse
