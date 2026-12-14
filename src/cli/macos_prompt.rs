@@ -9,7 +9,7 @@ use nix::{
     unistd::read,
 };
 use std::{
-    io::{self, Stdin},
+    io::{self, Stdin, Write},
     os::fd::AsFd,
     sync::atomic::{AtomicI32, Ordering},
 };
@@ -23,24 +23,31 @@ extern "C" fn interrupt(signal: i32) {
 
 pub(super) struct InputMode<'a> {
     stdin: &'a Stdin,
-    saved: Termios,
+    saved: Option<Termios>,
     actions: Vec<(Signal, SigAction)>,
 }
 
 impl<'a> InputMode<'a> {
     pub(super) fn enable(stdin: &'a Stdin) -> io::Result<Option<Self>> {
         let saved = tcgetattr(stdin)?;
-        if !saved.local_flags.contains(LocalFlags::ICANON)
-            || saved.input_flags.contains(InputFlags::IUTF8)
-        {
+        if !saved.local_flags.contains(LocalFlags::ICANON) {
             return Ok(None);
+        }
+        // Keep identical canonical EOF behavior without taking ownership of
+        // terminal settings or signal dispositions we don't need to change.
+        if saved.input_flags.contains(InputFlags::IUTF8) {
+            return Ok(Some(Self {
+                stdin,
+                saved: None,
+                actions: Vec::new(),
+            }));
         }
         let mut enabled = saved.clone();
         enabled.input_flags.insert(InputFlags::IUTF8);
         INTERRUPTED.store(0, Ordering::Relaxed);
         let mut mode = Self {
             stdin,
-            saved,
+            saved: Some(saved),
             actions: Vec::new(),
         };
         let action = SigAction::new(
@@ -59,7 +66,10 @@ impl<'a> InputMode<'a> {
             let previous = unsafe { sigaction(signal, &action)? };
             mode.actions.push((signal, previous));
         }
-        tcsetattr(stdin, SetArg::TCSANOW, &enabled)?;
+        if let Err(error) = tcsetattr(stdin, SetArg::TCSANOW, &enabled) {
+            mode.finish()?;
+            return Err(error.into());
+        }
         Ok(Some(mode))
     }
 
@@ -72,7 +82,8 @@ impl<'a> InputMode<'a> {
             }
             // A bounded wait closes the race if the signal arrives immediately
             // before poll rather than interrupting the call itself.
-            match poll(&mut fds, 100_u16) {
+            let timeout = self.saved.as_ref().map(|_| 100_u16);
+            match poll(&mut fds, timeout) {
                 Ok(0) | Err(Errno::EINTR) => continue,
                 Err(error) => return Err(error.into()),
                 Ok(_) => {}
@@ -83,12 +94,32 @@ impl<'a> InputMode<'a> {
             match read(self.stdin, &mut buffer) {
                 Err(Errno::EINTR) => continue,
                 Err(error) => return Err(error.into()),
+                Ok(0) => {
+                    // Canonical EOF (Ctrl+D) isn't echoed as a line break.
+                    writeln!(io::stderr())?;
+                    return Ok(Vec::new());
+                }
                 Ok(n) => return Ok(buffer[..n].to_vec()),
             }
         }
     }
 
-    pub(super) fn finish(self) -> io::Result<()> {
+    fn restore(&mut self) -> io::Result<()> {
+        if let Some(saved) = &self.saved {
+            // A second termination signal must not strand IUTF8 on the tty.
+            loop {
+                match tcsetattr(self.stdin, SetArg::TCSANOW, saved) {
+                    Err(Errno::EINTR) => continue,
+                    result => break result?,
+                }
+            }
+            self.saved = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> io::Result<()> {
+        let restored = self.restore();
         drop(self);
         if let Ok(signal) = Signal::try_from(INTERRUPTED.swap(0, Ordering::Relaxed)) {
             // The prior disposition is installed again; preserve normal Unix
@@ -96,13 +127,13 @@ impl<'a> InputMode<'a> {
             raise(signal)?;
             return Err(io::ErrorKind::Interrupted.into());
         }
-        Ok(())
+        restored
     }
 }
 
 impl Drop for InputMode<'_> {
     fn drop(&mut self) {
-        let _ = tcsetattr(self.stdin, SetArg::TCSANOW, &self.saved);
+        let _ = self.restore();
         for (signal, previous) in self.actions.drain(..) {
             // SAFETY: restore the original action for this exact signal, saved
             // by enable(), before returning to the rest of the CLI.
