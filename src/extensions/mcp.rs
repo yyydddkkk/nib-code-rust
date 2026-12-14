@@ -1,6 +1,7 @@
 //! Offline MCP catalog and protocol client. Only the caller can supply I/O.
 mod client;
 mod framing;
+pub mod http;
 #[cfg(test)]
 mod protocol_tests;
 use super::Server;
