@@ -147,6 +147,19 @@ impl Jobs {
         Ok(state.book.blocking())
     }
 
+    /// Admit bounded input behind already completed workers without launching work.
+    pub fn queue_user(&self, text: String) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.drain_finished()?;
+        state.book.queue_user(text)
+    }
+
+    /// Recover still-queued input on cancellation, even if the journal failed.
+    pub fn take_users(&self) -> Vec<String> {
+        self.state.lock().unwrap().book.take_users()
+    }
+
+    /// Reports background results only, not queued user input.
     pub fn pending(&self) -> Result<bool> {
         let mut state = self.state.lock().unwrap();
         state.poll()?;
@@ -273,6 +286,19 @@ impl Jobs {
         Ok(result)
     }
 
+    /// Flush results without consuming input reserved for the next Turn.
+    /// As with commit, the persistence callback must not reenter Jobs.
+    pub fn commit_background_only(
+        &self,
+        persist: impl FnOnce(&Batch) -> Result<()>,
+    ) -> Result<Batch> {
+        let mut state = self.state.lock().unwrap();
+        state.poll()?;
+        state.book.commit_background_only(persist)
+    }
+
+    /// Persistence runs under the inbox lock. Acknowledge input only from
+    /// the returned batch, after the lock is released.
     pub fn commit(
         &self,
         via: Via,

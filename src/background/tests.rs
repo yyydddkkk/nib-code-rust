@@ -279,6 +279,156 @@ fn replay_wait_bytes_are_not_billed_and_fork_inherited_bytes_are_not_new() {
     assert_eq!(r.ids.run, 3);
 }
 
+fn finish_job(jobs: &Jobs, body: &'static str) -> String {
+    let id = jobs
+        .submit(Kind::Run, move |_| JobOutcome {
+            status: Status::Done,
+            body: body.into(),
+            execution: None,
+        })
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while jobs.blocking().unwrap().contains(&id) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker did not finish"
+        );
+        std::thread::yield_now();
+    }
+    id
+}
+
+#[test]
+fn jobs_acknowledge_mixed_fifo_only_after_persistence() {
+    for via in [Via::Insert, Via::Fold] {
+        let jobs = Jobs::new(book());
+        jobs.queue_user("first".into()).unwrap();
+        finish_job(&jobs, "done");
+        jobs.queue_user("last".into()).unwrap();
+        let step = via == Via::Fold;
+        let mut attempted = Value::Null;
+        let failed = jobs.commit(via, &[], step, 3, |batch| {
+            assert_eq!(batch.committed_users, 0);
+            attempted = serde_json::to_value(batch)?;
+            anyhow::bail!("synthetic append failure")
+        });
+        assert!(failed.is_err());
+        let batch = jobs
+            .commit(via, &[], step, 3, |batch| {
+                assert_eq!(batch.committed_users, 0);
+                assert_eq!(serde_json::to_value(batch)?, attempted);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(batch.committed_users, 2);
+        assert_eq!(serde_json::to_value(&batch).unwrap(), attempted);
+        assert!(attempted.get("committed_users").is_none());
+        let result = "[background run r1 finished]\ndone";
+        assert_eq!(
+            attempted["deliveries"],
+            json!([{
+                "event":{"id":"r1","kind":"run","state":"finished","ok":true,"result":result},
+                "via":via,"output_bytes":result.len()
+            }])
+        );
+        if step {
+            assert_eq!(batch.output_bytes, Some(3));
+            assert_eq!(
+                batch.fold_text,
+                format!("\n\n[user message]\nfirst\n\n{result}\n\n[user message]\nlast")
+            );
+        } else {
+            assert_eq!(
+                batch
+                    .messages
+                    .iter()
+                    .map(|m| (m.content.as_str(), m.interjection))
+                    .collect::<Vec<_>>(),
+                [("first", true), (result, false), ("last", true)]
+            );
+        }
+        assert!(jobs.take_users().is_empty());
+        let next = jobs.commit(Via::Fold, &[], true, 7, |_| Ok(())).unwrap();
+        assert_eq!(next.committed_users, 0);
+        assert!(next.fold_text.is_empty() && next.deliveries.is_empty());
+        assert_eq!(next.output_bytes, Some(7 + result.len() as u64));
+    }
+}
+
+#[test]
+fn jobs_background_flush_and_scoped_wait_leave_input_unacknowledged() {
+    let jobs = Jobs::new(book());
+    jobs.queue_user("one".into()).unwrap();
+    let claimed = finish_job(&jobs, "claimed");
+    jobs.wait(
+        Some(vec![claimed]),
+        42,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    finish_job(&jobs, "flush");
+    jobs.queue_user("two".into()).unwrap();
+    let flushed = jobs.commit_background_only(|_| Ok(())).unwrap();
+    assert_eq!(ids(&flushed), ["r2"]);
+    assert_eq!(flushed.messages.len(), 1);
+    assert_eq!(flushed.committed_users, 0);
+    assert!(!jobs.pending().unwrap());
+    let waited = jobs.commit(Via::Wait, &[42], true, 5, |_| Ok(())).unwrap();
+    assert_eq!(ids(&waited), ["r1"]);
+    assert_eq!(waited.committed_users, 0);
+    assert_eq!(
+        waited.output_bytes,
+        Some(5 + flushed.deliveries[0].output_bytes)
+    );
+    let folded = jobs.commit(Via::Fold, &[], true, 1, |_| Ok(())).unwrap();
+    assert_eq!(
+        folded.fold_text,
+        "\n\n[user message]\none\n\n[user message]\ntwo"
+    );
+    assert_eq!(folded.committed_users, 2);
+    assert_eq!(folded.output_bytes, Some(1));
+}
+
+#[test]
+fn jobs_refusal_and_cancel_restore_only_unconsumed_input() {
+    let jobs = Jobs::new(
+        TaskBook::new(
+            Limits {
+                tasks: 4,
+                ..Limits::default()
+            },
+            TaskIds::default(),
+        )
+        .unwrap(),
+    );
+    assert!(jobs.queue_user("  ".into()).is_err());
+    assert!(jobs.queue_user("x".repeat(1024 * 1024 + 1)).is_err());
+    jobs.queue_user("consumed".into()).unwrap();
+    assert_eq!(
+        jobs.commit(Via::Insert, &[], false, 0, |_| Ok(()))
+            .unwrap()
+            .committed_users,
+        1
+    );
+    finish_job(&jobs, "first");
+    jobs.queue_user("draft 1".into()).unwrap();
+    finish_job(&jobs, "second");
+    jobs.queue_user("draft 2".into()).unwrap();
+    assert!(jobs.queue_user("overflow".into()).is_err());
+    assert!(
+        jobs.commit(Via::Fold, &[], true, 2, |_| anyhow::bail!("failed Step"))
+            .is_err()
+    );
+    jobs.cancel_all();
+    assert_eq!(jobs.take_users(), ["draft 1", "draft 2"]);
+    assert!(jobs.take_users().is_empty());
+    let results = jobs.commit(Via::Insert, &[], false, 0, |_| Ok(())).unwrap();
+    assert_eq!(ids(&results), ["r1", "r2"]);
+    assert_eq!(results.messages.len(), 2);
+    assert_eq!(results.committed_users, 0);
+    assert!(!jobs.pending().unwrap());
+}
+
 #[test]
 fn mixed_fifo_user_interjections_and_completions_commit_transactionally() {
     let mut book = TaskBook::new(Limits::default(), TaskIds::default()).unwrap();

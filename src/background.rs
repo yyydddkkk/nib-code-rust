@@ -536,6 +536,18 @@ impl TaskBook {
         self.inbox.push_back(InboxItem::User(text));
         Ok(())
     }
+    /// Withdraw only uncommitted input in FIFO order, leaving results and claims intact.
+    pub fn take_users(&mut self) -> Vec<String> {
+        let mut users = Vec::new();
+        self.inbox.retain_mut(|item| match item {
+            InboxItem::User(text) => {
+                users.push(std::mem::take(text));
+                false
+            }
+            InboxItem::Completion(_) => true,
+        });
+        users
+    }
     /// Claim the oldest queued result by ID once. Receipts follow the consuming
     /// Run's scope, including when the owner Run is itself subsequently claimed.
     pub fn claim(&mut self, id: &str, scope: u64) -> Option<Completion> {
@@ -604,7 +616,9 @@ impl TaskBook {
             "insertion requires an independent commit"
         );
         let mut selected_scopes = scopes.to_vec();
+        let mut selected_users = 0;
         let mut batch = Batch {
+            committed_users: 0,
             deliveries: vec![],
             messages: vec![],
             fold_text: String::new(),
@@ -623,6 +637,7 @@ impl TaskBook {
             for item in &self.inbox {
                 let InboxItem::Completion(c) = item else {
                     if include_users && let InboxItem::User(text) = item {
+                        selected_users += 1;
                         match via {
                             Via::Insert => batch.messages.push(Message {
                                 role: "user",
@@ -677,12 +692,17 @@ impl TaskBook {
         self.waited
             .retain(|(scope, _)| !selected_scopes.contains(scope));
         self.pending_bytes = pending;
+        batch.committed_users = selected_users;
         Ok(batch)
     }
 }
 
 #[derive(Debug, Serialize)]
 pub struct Batch {
+    /// FIFO user inputs consumed by this commit. Zero during persistence;
+    /// only the successful return value acknowledges input to the caller.
+    #[serde(skip)]
+    pub committed_users: usize,
     pub deliveries: Vec<Delivery>,
     pub messages: Vec<Message>,
     /// Suffix appended to the last tool message, excluding own output.
