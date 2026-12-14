@@ -2,6 +2,8 @@
 mod hooks;
 mod isolated;
 pub(crate) mod local_command;
+#[cfg(target_os = "macos")]
+mod macos;
 pub use local_command::available as local_process_available;
 mod policy;
 mod process;

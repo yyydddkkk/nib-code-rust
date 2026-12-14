@@ -3,6 +3,34 @@ use anyhow::{Result, ensure};
 use std::path::{Path, PathBuf};
 
 pub fn workspace_root_allowed(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if [
+        "/System",
+        "/Library",
+        "/Applications",
+        "/private/etc",
+        "/private/var/db",
+        "/private/var/log",
+        "/private/var/root",
+        "/private/var/lib",
+        "/cores",
+    ]
+    .iter()
+    .any(|system| path.starts_with(system))
+        || [
+            "/Users",
+            "/Volumes",
+            "/private",
+            "/private/tmp",
+            "/private/var",
+            "/private/var/tmp",
+            "/private/var/folders",
+        ]
+        .iter()
+        .any(|broad| path == Path::new(broad))
+    {
+        return false;
+    }
     path.parent().is_some()
         && ![
             "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc", "/sys", "/dev", "/boot",

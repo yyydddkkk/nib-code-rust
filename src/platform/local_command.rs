@@ -111,7 +111,15 @@ pub fn prepare(
 ) -> Result<Prepared> {
     ensure!(!args.detached, "Detached execution is not available");
     let mut argv = developer_argv(&args.command)?;
+    #[cfg(target_os = "macos")]
+    let rust_toolchain = {
+        let _ = (user_home, configured_toolchain);
+        argv[0] = super::macos::executable(&argv[0])?.to_owned();
+        None
+    };
+    #[cfg(not(target_os = "macos"))]
     let mut rust_toolchain = None;
+    #[cfg(not(target_os = "macos"))]
     if matches!(
         Path::new(&argv[0]).file_name().and_then(|n| n.to_str()),
         Some("cargo" | "rustc")
@@ -203,7 +211,11 @@ pub fn available() -> bool {
                 .is_ok_and(|status| status.success())
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::available()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         false
     }

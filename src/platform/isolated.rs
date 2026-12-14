@@ -13,7 +13,7 @@ pub(super) struct Output {
     pub elapsed_ms: u64,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(super) struct Program<'a> {
     pub argv: &'a [String],
     pub rust_toolchain: Option<&'a Path>,
@@ -52,14 +52,7 @@ pub(super) fn run_argv(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<Output> {
-    use std::{
-        fs::{self, File},
-        io::Read,
-        process::{Child, Command, Stdio},
-        sync::atomic::Ordering,
-        thread,
-        time::Instant,
-    };
+    use std::{fs, process::Command};
     // The hook is explicit user configuration, but its process sees only
     // authorized project roots, trusted system executables and private temp.
     let root = paths.root();
@@ -173,9 +166,23 @@ pub(super) fn run_argv(
     cmd.args(["--remount-ro", "/tmp", "--remount-ro", "/"]);
     let cwd = paths.directory(root, cwd)?;
     cmd.arg("--chdir").arg(cwd).arg("--").args(program.argv);
-    let (read, write) = nix::unistd::pipe()?;
-    let read = File::from(read);
-    let write = File::from(write);
+    capture(cmd, timeout, cancel)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn capture(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Output> {
+    use std::{
+        io::Read,
+        process::{Child, Stdio},
+        sync::atomic::Ordering,
+        thread,
+        time::Instant,
+    };
+    let (read, write) = std::io::pipe()?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(write.try_clone()?))
         .stderr(Stdio::from(write));
@@ -247,7 +254,10 @@ pub(super) fn run_argv(
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(super) use super::macos::run_argv;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn run_argv(
     _: &WorkspacePaths,
     _: Option<&Path>,
