@@ -6,6 +6,7 @@ use std::{
     collections::HashSet,
     fmt::Write as _,
     io::{self, Write},
+    sync::Arc,
 };
 
 const RESULT_BYTES: usize = 1024 * 1024;
@@ -17,6 +18,9 @@ pub struct Recorder {
     step: usize,
     run: usize,
     seq: usize,
+    // A fork shares only this immutable snapshot. Sync capture can also
+    // alias earlier rows in the same pending batch, never a sibling's rows.
+    committed: Arc<HashSet<[u8; 32]>>,
     seen: HashSet<[u8; 32]>,
     buffer: Vec<u8>,
     limit: usize,
@@ -31,6 +35,7 @@ impl Recorder {
             step: 0,
             run: 0,
             seq: 0,
+            committed: Default::default(),
             seen: Default::default(),
             buffer: Vec::new(),
             limit: BUFFER_BYTES,
@@ -38,11 +43,20 @@ impl Recorder {
         }
     }
 
-    /// Keep only result identities after the caller has committed this Step.
-    /// A large last Run must not keep its capture buffer alive between Turns.
-    pub fn into_next_step(self) -> Self {
+    /// Independent, idle Run capture. Neither begin nor finish publishes rows.
+    pub fn fork(&self) -> Self {
         Self {
-            seen: self.seen,
+            committed: Arc::clone(&self.committed),
+            limit: self.limit,
+            ..Self::new(self.enabled)
+        }
+    }
+
+    /// Sync callers only: the entire batch must already be committed.
+    pub fn into_next_step(mut self) -> Self {
+        Arc::make_mut(&mut self.committed).extend(self.seen);
+        Self {
+            committed: self.committed,
             ..Self::new(self.enabled)
         }
     }
@@ -50,7 +64,7 @@ impl Recorder {
     /// Seed an idle recorder with verified, committed literal results.
     pub fn restore_hashes(&mut self, hashes: impl IntoIterator<Item = [u8; 32]>) {
         debug_assert!(!self.active);
-        self.seen.extend(hashes);
+        Arc::make_mut(&mut self.committed).extend(hashes);
     }
 
     pub fn begin(&mut self, step: usize, run: usize) {
@@ -77,6 +91,7 @@ impl Recorder {
 
     // Each benchmark batch models a fresh Session without timing setup.
     pub fn reset_seen(&mut self, cold: bool) {
+        self.committed = Default::default();
         self.seen.clear();
         if cold {
             self.seen.shrink_to_fit();
@@ -169,14 +184,15 @@ impl Recorder {
         }
         let prefix = &bytes[..bytes.floor_char_boundary(bytes.len().min(RESULT_BYTES))];
         let truncated = prefix.len() != bytes.len();
+        let alias = ok && (self.committed.contains(&hash) || self.seen.contains(&hash));
         let result = ok.then(|| {
-            if self.seen.contains(&hash) {
+            if alias {
                 Data::Alias { same_as: &hex }
             } else {
                 Data::Text(prefix)
             }
         });
-        if ok && !self.seen.contains(&hash) {
+        if ok && !alias {
             self.seen.try_reserve(1)?;
         }
         self.line(Row {
@@ -192,7 +208,7 @@ impl Recorder {
             sha256: &hex,
             truncated,
         })?;
-        if ok {
+        if ok && !alias {
             self.seen.insert(hash);
         }
         self.seq += 1;
@@ -307,6 +323,27 @@ mod tests {
     }
 
     #[test]
+    fn forks_ignore_even_finished_unpublished_rows() {
+        let mut parent = Recorder::new(true);
+        parent.restore_hashes([digest(&SHA256, b"published").as_ref().try_into().unwrap()]);
+        parent.begin(1, 0);
+        parent.capture(0, "echo", "{}", true, "pending");
+        let active = parent.fork();
+        parent.finish(1, &super::super::End::Ok, 0, 32768);
+        for mut child in [active, parent.fork()] {
+            assert!(child.rows().is_empty());
+            assert_eq!(child.count(), 0);
+            child.begin(1, 1);
+            child.capture(0, "echo", "{}", true, "pending");
+            child.capture(1, "echo", "{}", true, "published");
+            let mut rows = serde_json::Deserializer::from_slice(child.rows()).into_iter::<Value>();
+            assert_eq!(rows.next().unwrap().unwrap()["result"], "pending");
+            assert!(rows.next().unwrap().unwrap()["result"]["same_as"].is_string());
+        }
+        assert!(!Recorder::new(false).fork().enabled());
+    }
+
+    #[test]
     fn disabled_and_failed_capture_never_publish_partial_rows() {
         let mut disabled = Recorder::new(false);
         disabled.begin(1, 0);
@@ -364,11 +401,12 @@ mod concurrent_fixture {
     #[test]
     fn concurrent_mock_recorders_transfer_owned_rows_without_interleaving_runs() {
         let (send, recv) = std::sync::mpsc::channel();
+        let root = Recorder::new(true);
         let workers = (0..2)
             .map(|run| {
                 let send = send.clone();
+                let mut recorder = root.fork();
                 std::thread::spawn(move || {
-                    let mut recorder = Recorder::new(true);
                     recorder.begin(1, run);
                     let result = json!({"fixture":run}).to_string();
                     recorder.capture(0, "echo", "{}", true, &result);

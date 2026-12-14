@@ -1,7 +1,7 @@
 //! Background task identity, owned local workers and transactional delivery.
 mod jobs;
 mod query;
-pub use jobs::{JobOutcome, Jobs};
+pub use jobs::{JobOutcome, Jobs, RunTicket};
 pub use query::{AgentOutcome, QueryCapability, QueryLimits, QueryOutcome, QueryUsage};
 mod recovery;
 pub use recovery::Recovery;

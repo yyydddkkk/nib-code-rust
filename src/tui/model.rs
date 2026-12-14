@@ -31,10 +31,16 @@ pub struct SessionSelection {
 }
 
 pub enum Event {
+    SideFactory(super::side::Factory),
     InputReady(crate::session::TurnInput),
     Interjections(usize),
     Step(usize),
     Waiting,
+    CompletedRun {
+        id: String,
+        ok: bool,
+        output: String,
+    },
     Background {
         id: String,
         kind: Kind,
@@ -83,6 +89,21 @@ impl Event {
                 output: output.into(),
             },
             SessionEvent::Usage(u) => Self::Usage(u.clone()),
+            SessionEvent::Background(task)
+                if task.kind == Kind::Run && task.state != EventState::Started =>
+            {
+                Self::CompletedRun {
+                    id: task.id.clone(),
+                    ok: task.ok == Some(true),
+                    output: task
+                        .completion
+                        .as_ref()
+                        .and_then(|c| c["output"].as_str())
+                        .or(task.result.as_deref())
+                        .unwrap_or("Run ended without a result")
+                        .to_owned(),
+                }
+            }
             SessionEvent::Background(task) => Self::Background {
                 id: task.id.clone(),
                 kind: task.kind,
@@ -364,6 +385,7 @@ struct Working {
     id: String,
     kind: Kind,
     observed: Instant,
+    origin: Option<usize>,
 }
 
 pub struct Model {
@@ -560,14 +582,57 @@ impl Model {
                 self.phase = WAITING.into();
                 self.push(Block::Notice("Waiting.".into()));
             }
+            Event::CompletedRun { id, ok, output } => {
+                let Some(index) = self
+                    .working
+                    .iter()
+                    .position(|task| task.id == id && task.kind == Kind::Run)
+                else {
+                    return;
+                };
+                let task = self.working.remove(index);
+                if let Some(i) = task.origin {
+                    // A very short continuation may already have completed
+                    // when the foreground handoff preview is delivered.
+                    if self.run == Some(i) {
+                        self.run = None;
+                    }
+                    if let Block::Run {
+                        label,
+                        output: out,
+                        ok: success,
+                        open,
+                        ..
+                    } = &mut self.entries[i].block
+                    {
+                        let status = if ok { "completed" } else { "failed" };
+                        *label = Some(format!("  Run · {id} {status}"));
+                        *out = Some(output);
+                        *success = ok;
+                        *open |= !ok;
+                    }
+                    self.changed(i);
+                }
+                self.progress = Instant::now();
+            }
             Event::Background { id, kind, state } => {
                 let index = self.working.iter().position(|task| task.id == id);
                 match (state, index) {
-                    (EventState::Started, None) => self.working.push(Working {
-                        id,
-                        kind,
-                        observed: Instant::now(),
-                    }),
+                    (EventState::Started, None) => {
+                        let origin = if kind == Kind::Run { self.run } else { None };
+                        if let Some(i) = origin {
+                            if let Block::Run { label, .. } = &mut self.entries[i].block {
+                                *label = Some(format!("  Run · {id} running"));
+                            }
+                            self.changed(i);
+                        }
+                        self.working.push(Working {
+                            id,
+                            kind,
+                            observed: Instant::now(),
+                            origin,
+                        });
+                    }
                     (EventState::Finished | EventState::Lost, Some(i)) => {
                         self.working.remove(i);
                     }
@@ -636,7 +701,8 @@ impl Model {
                 self.progress("Waiting for model");
             }
             Event::Usage(u) => self.usage = u,
-            Event::InputReady(_)
+            Event::SideFactory(_)
+            | Event::InputReady(_)
             | Event::Interjections(_)
             | Event::Prediction { .. }
             | Event::ModelSelected(_)
@@ -1073,6 +1139,7 @@ mod tests {
         let restored = restored_output(&serde_json::json!({"content":content,"run_ok":false}));
         let Some(Event::RunEnd { ok, output }) = Event::from_session(SessionEvent::RunEnd {
             result: &result,
+            background_id: None,
             output: &content,
             tool_summary: &serde_json::Value::Null,
             changes: &[],
@@ -1080,6 +1147,44 @@ mod tests {
             panic!("missing Run preview")
         };
         assert_eq!(restored, (ok, output));
+    }
+
+    #[test]
+    fn live_completion_updates_only_its_original_run_in_either_order() {
+        for early in [false, true] {
+            let mut model = Model::new("mock".into());
+            model.consume(Event::RunStart("first".into()));
+            model.consume(Event::Background {
+                id: "r1".into(),
+                kind: Kind::Run,
+                state: EventState::Started,
+            });
+            let completion = || Event::CompletedRun {
+                id: "r1".into(),
+                ok: true,
+                output: "late".into(),
+            };
+            if early {
+                model.consume(completion());
+            }
+            model.consume(Event::RunEnd {
+                ok: true,
+                output: "pending".into(),
+            });
+            model.consume(Event::RunStart("second".into()));
+            if !early {
+                model.consume(completion());
+            }
+            model.consume(Event::RunEnd {
+                ok: true,
+                output: "own".into(),
+            });
+            assert!(
+                matches!(&model.entries[0].block, Block::Run {output:Some(s), label:Some(l),..} if s=="late" && l.ends_with("r1 completed"))
+            );
+            assert!(matches!(&model.entries[1].block, Block::Run {output:Some(s),..} if s=="own"));
+            assert!(model.working.is_empty());
+        }
     }
 
     #[test]

@@ -442,6 +442,11 @@ fn prepare_provider(
             tune: env.get("NIB_TUNE").cloned().unwrap_or_default(),
             patches_off: env.get("NIB_PATCHES_OFF").cloned().unwrap_or_default(),
             record_tools: cfg.record_tools,
+            background_after_ms: match env.get("NIB_BACKGROUND_RUNS").map(String::as_str) {
+                Some("on") => Some(cfg.limits.run_background_after_ms),
+                None | Some("off") => None,
+                _ => bail!("NIB_BACKGROUND_RUNS must be on or off"),
+            },
             network: session::Network {
                 mcp_http: env.get("NIB_MCP_HTTP").cloned(),
                 search: match env.get("NIB_WEB_SEARCH").map(String::as_str) {
@@ -522,6 +527,13 @@ fn interactive_tui(
     )?;
     let worker_cancel = cancel.clone();
     let worker_root = root.clone();
+    // Publish an owned snapshot before the first Submit can block the Session.
+    let publish_side = |session: &Session<ChatCompletions>, events: &mpsc::Sender<tui::Event>| {
+        let _ = events.send(tui::Event::SideFactory(Arc::new(
+            session.provider().side_factory(),
+        )));
+    };
+    publish_side(&session, &events);
     let worker = std::thread::spawn(move || {
         for command in work {
             match command {
@@ -562,6 +574,7 @@ fn interactive_tui(
                         input.close();
                         answer
                     };
+                    publish_side(&session, &events);
                     if events
                         .send(tui::Event::End(result.map_err(|e| format!("{e:#}"))))
                         .is_err()
@@ -594,6 +607,7 @@ fn interactive_tui(
                         }
                         _ => unreachable!(),
                     };
+                    publish_side(&session, &events);
                     if events
                         .send(tui::Event::ModelSelected(
                             result.map_err(|e| format!("{e:#}")),
@@ -622,6 +636,7 @@ fn interactive_tui(
                     let result =
                         resume_session(&mut session, &runtime_env, effort_override.as_deref(), &id)
                             .map_err(|error| format!("{error:#}"));
+                    publish_side(&session, &events);
                     if events.send(tui::Event::SessionSelected(result)).is_err() {
                         break;
                     }
@@ -638,6 +653,7 @@ fn interactive_tui(
                             })
                         })
                         .map_err(|error| format!("{error:#}"));
+                    publish_side(&session, &events);
                     if events.send(tui::Event::SessionSelected(result)).is_err() {
                         break;
                     }
@@ -926,10 +942,13 @@ fn json_event(event: SessionEvent<'_>, effort: &str) {
             output,
             tool_summary,
             changes,
+            background_id,
         } => {
-            emit(
-                json!({"run_end": {"ok": result.ok, "output": output, "changes": changes, "tool_summary": tool_summary}}),
-            );
+            let mut end = json!({"ok": result.ok, "output": output, "changes": changes, "tool_summary": tool_summary});
+            if let Some(id) = background_id {
+                end["background_id"] = json!(id);
+            }
+            emit(json!({"run_end":end}));
         }
         SessionEvent::Background(event) => emit(json!({"background":event})),
         SessionEvent::Usage(usage) => emit(json!({"usage": usage})),

@@ -80,6 +80,7 @@ impl Fixture {
             None,
             Some(self.recorder.clone()),
             RunAccess {
+                handoff: None,
                 view: None,
                 fetch: None,
                 mcp: None,

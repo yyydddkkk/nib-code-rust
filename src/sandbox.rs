@@ -1,7 +1,7 @@
 pub mod benchmark;
 mod diagnostics;
 mod file_host;
-pub use file_host::{FileRun, RunAccess, ViewAccess, completion_summary, run_files};
+pub use file_host::{FileRun, RunAccess, RunHandoff, ViewAccess, completion_summary, run_files};
 mod output;
 pub mod record;
 pub(crate) mod redaction;
@@ -534,6 +534,7 @@ impl RunRecord {
 // Workers own their inputs/results and must observe cancellation. Production
 // host capabilities are not installed until their isolation boundary exists.
 trait Capabilities: Send + Sync {
+    fn waiting(&self, _pending: usize) {}
     fn names(&self) -> &[&str];
     fn stop_flag(&self) -> Option<Arc<AtomicBool>> {
         None

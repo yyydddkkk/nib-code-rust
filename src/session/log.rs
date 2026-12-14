@@ -9,7 +9,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -240,6 +240,128 @@ impl Journal {
     }
 }
 
+type RunKey = (u64, u64);
+type RecordingIds = HashMap<RunKey, String>;
+
+fn run_ids(record: &Value, step: usize) -> Vec<(RunKey, String)> {
+    record["run_results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(run, result)| {
+            let id = result["rust_recording_id"]
+                .as_str()
+                .filter(|id| valid_id(id))?;
+            Some(((step as u64, run as u64), id.to_owned()))
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct CallBatch {
+    groups: Vec<std::ops::Range<usize>>,
+    keys: HashSet<RunKey>,
+    hashes: Vec<[u8; 32]>,
+}
+
+impl CallBatch {
+    // A footer seals exactly one contiguous group. Never let a later footer
+    // rescue an abandoned prefix, or publish hashes before the write syncs.
+    fn scan(
+        bytes: &[u8],
+        ids: &RecordingIds,
+        ordinal: usize,
+        append: Option<usize>,
+    ) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let mut batch = Self::default();
+        let mut offset = 0;
+        let mut start = 0;
+        let mut pending = None;
+        let mut seq = 0;
+        let mut hashes = Vec::new();
+        while let Some(len) = memchr::memchr(b'\n', &bytes[offset..]) {
+            let pos = offset;
+            offset += len + 1;
+            let line = &bytes[pos..offset];
+            if line.iter().all(u8::is_ascii_whitespace) {
+                ensure!(append.is_none(), "empty recording row");
+                continue;
+            }
+            let row: Value = serde_json::from_slice(line)?;
+            let step = row["step"].as_u64().context("missing recorded Step")?;
+            ensure!(step > 0, "invalid recorded Step");
+            if step > ordinal as u64 {
+                ensure!(append.is_none(), "uncommitted Step");
+                pending = None;
+                continue;
+            }
+            let key = (step, row["run"].as_u64().context("missing recorded Run")?);
+            if let Some(parent) = append {
+                ensure!(
+                    step == parent as u64 && ids.contains_key(&key),
+                    "unexpected recorded Run"
+                );
+            }
+            if pending != Some(key) {
+                ensure!(append.is_none() || pending.is_none(), "unfinished Run");
+                pending = Some(key);
+                start = pos;
+                seq = 0;
+                hashes.clear();
+            }
+            if let Some(meta) = row.get("meta") {
+                pending = None;
+                let identity = meta
+                    .get("rust_recording_id")
+                    .or_else(|| meta["rust_pure"].get("id"));
+                match (ids.get(&key), identity) {
+                    (Some(expected), Some(actual)) if actual == expected => {
+                        ensure!(batch.keys.insert(key), "duplicate Run footer");
+                        if meta["incomplete"] == false
+                            && matches!(meta["end"].as_str(), Some("ok" | "error"))
+                        {
+                            batch.hashes.append(&mut hashes);
+                        }
+                    }
+                    // Preserve legacy rows without using them as alias targets.
+                    (None, None) if append.is_none() => {}
+                    _ => {
+                        ensure!(append.is_none(), "unmatched Run footer");
+                        continue;
+                    }
+                }
+                batch.groups.push(start..offset);
+            } else {
+                if ids.contains_key(&key) {
+                    ensure!(
+                        row["seq"].as_u64() == Some(seq),
+                        "invalid recorded sequence"
+                    );
+                    if row["ok"] == true
+                        && row["truncated"] == false
+                        && let Some(text) = row["result"].as_str()
+                    {
+                        let hash = Sha256::digest(text.as_bytes());
+                        if row["sha256"] == format!("{hash:x}") {
+                            hashes.push(hash.into());
+                        }
+                    }
+                }
+                seq += 1;
+            }
+        }
+        if append.is_some() {
+            ensure!(
+                offset == bytes.len() && pending.is_none(),
+                "torn Run recording"
+            );
+        }
+        Ok(batch)
+    }
+}
+
 pub struct Log {
     pub(super) journal: Journal,
     pub id: String,
@@ -250,9 +372,9 @@ pub struct Log {
     pub context_tokens: u64,
     calls: Option<File>,
     recording_failed: bool,
-    committed_recorder: Option<sandbox::record::Recorder>,
-    // Rebuilt only from appended, native Run results, never copied snapshots.
-    recording_ids: HashMap<(u64, u64), String>,
+    committed_recorder: sandbox::record::Recorder,
+    // Unflushed native Run identities. Never accept a copied snapshot as a parent.
+    recording_ids: RecordingIds,
     last_fallback: Option<(u64, String)>,
     pub(super) background_recovery: nib::background::Recovery,
 }
@@ -786,7 +908,7 @@ impl Log {
             context_tokens: context::estimate(messages),
             calls: None,
             recording_failed: false,
-            committed_recorder: None,
+            committed_recorder: sandbox::record::Recorder::new(true),
             recording_ids: HashMap::new(),
             last_fallback: None,
             background_recovery,
@@ -987,17 +1109,8 @@ impl Log {
                     .filter(|m| matches!(m, Message::Assistant { .. }))
                     .count();
                 ordinal += steps;
-                if steps == 1
-                    && let Some(results) = record["run_results"].as_array()
-                {
-                    for (run, result) in results.iter().enumerate() {
-                        if let Some(id) = result["rust_recording_id"]
-                            .as_str()
-                            .filter(|id| valid_id(id))
-                        {
-                            recording_ids.insert((ordinal as u64, run as u64), id.to_owned());
-                        }
-                    }
+                if steps == 1 {
+                    recording_ids.extend(run_ids(&record, ordinal));
                 }
             }
             context_tokens = record["context_tokens"]
@@ -1037,7 +1150,7 @@ impl Log {
             context_tokens,
             calls: None,
             recording_failed: false,
-            committed_recorder: None,
+            committed_recorder: sandbox::record::Recorder::new(true),
             recording_ids,
             last_fallback: None,
             background_recovery,
@@ -1179,8 +1292,8 @@ impl Log {
         }
         // Open an existing recording only on the first opt-in Run. A new
         // Session still creates no sidecar until its first Step commits.
-        if self.calls.is_none() && !self.recording_ids.is_empty() {
-            match self.restore_calls(self.ordinal + 1) {
+        if self.calls.is_none() && self.calls_path().exists() {
+            match self.restore_calls() {
                 Ok(file) => self.calls = Some(file),
                 Err(_) => {
                     self.disable_recording();
@@ -1205,34 +1318,37 @@ impl Log {
         }
     }
 
-    // Move, rather than share, the alias index. Abandoning a Step drops its
-    // speculative hashes; the next Step can safely restart with literal results.
-    pub fn take_recorder(&mut self) -> sandbox::record::Recorder {
-        self.committed_recorder
-            .take()
-            .unwrap_or_else(|| sandbox::record::Recorder::new(true))
+    pub fn take_recorder(&self) -> sandbox::record::Recorder {
+        self.committed_recorder.fork()
     }
 
-    // Called after the main Step has committed. Recording failure is nonfatal.
+    // Compatibility for the synchronous Step collector. Its speculative
+    // index is not evidence that every captured row reached the sidecar.
     pub fn record_runs(
         &mut self,
         step: usize,
         rows: &[u8],
         recorder: Option<sandbox::record::Recorder>,
     ) {
-        if rows.is_empty() || self.recording_failed {
+        drop(recorder);
+        self.flush_runs(step, rows);
+    }
+
+    /// The Session writer calls this once per completed buffer, after the
+    /// parent Step commits. Completion order is independent of Step order.
+    pub fn flush_runs(&mut self, step: usize, rows: &[u8]) {
+        if rows.is_empty() || self.recording_failed || step == 0 || step > self.ordinal {
             return;
         }
         if self.append_calls(step, rows).is_err() {
             self.disable_recording();
-        } else {
-            self.committed_recorder = recorder.map(sandbox::record::Recorder::into_next_step);
         }
     }
 
     fn append_calls(&mut self, step: usize, rows: &[u8]) -> Result<()> {
+        ensure!(rows.len() <= RECORD_LIMIT, "recording exceeds replay limit");
         if self.calls.is_none() {
-            self.calls = Some(self.restore_calls(step)?);
+            self.calls = Some(self.restore_calls()?);
         }
         let file = self.calls.as_mut().unwrap();
         let offset = file.seek(SeekFrom::End(0))?;
@@ -1240,16 +1356,32 @@ impl Log {
             offset.saturating_add(rows.len() as u64) <= RECORD_LIMIT as u64,
             "recording exceeds replay limit"
         );
+        let batch = CallBatch::scan(rows, &self.recording_ids, self.ordinal, Some(step))?;
         if let Err(error) = file.write_all(rows).and_then(|_| file.sync_data()) {
-            let _ = file.set_len(offset);
+            if file.set_len(offset).is_ok() {
+                let _ = file.sync_data();
+            }
             return Err(error.into());
         }
+        self.publish_calls(batch);
         Ok(())
     }
 
-    fn restore_calls(&mut self, step: usize) -> Result<File> {
-        let ids = std::mem::take(&mut self.recording_ids);
-        let path = self.directory.join(format!("{}.calls.jsonl", self.id));
+    fn publish_calls(&mut self, batch: CallBatch) {
+        for key in batch.keys {
+            self.recording_ids.remove(&key);
+        }
+        if !batch.hashes.is_empty() {
+            self.committed_recorder.restore_hashes(batch.hashes);
+        }
+    }
+
+    fn calls_path(&self) -> PathBuf {
+        self.directory.join(format!("{}.calls.jsonl", self.id))
+    }
+
+    fn restore_calls(&mut self) -> Result<File> {
+        let path = self.calls_path();
         let mut options = OpenOptions::new();
         options.read(true).write(true);
         #[cfg(unix)]
@@ -1283,56 +1415,17 @@ impl Log {
             bytes.len() <= RECORD_LIMIT,
             "recording exceeds replay limit"
         );
-        // Stage only verified literal results until their matching footer.
-        let mut pending = HashMap::<_, Vec<[u8; 32]>>::new();
-        let mut restored = sandbox::record::Recorder::new(true);
-        // Completion order need not be Step order. Compact complete lines in
-        // the bounded read buffer; leave the original intact during validation.
-        let mut offset = 0;
+        // Compact only whole groups, in physical completion order. The
+        // caller may be flushing a much older Step than the main high-water.
+        let batch = CallBatch::scan(&bytes, &self.recording_ids, self.ordinal, None)?;
         let mut retained = 0;
         let mut moved = false;
-        while let Some(len) = memchr::memchr(b'\n', &bytes[offset..]) {
-            let start = offset;
-            offset += len + 1;
-            let line = &bytes[start..offset];
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            let row: Value = serde_json::from_slice(line)?;
-            let n = row["step"].as_u64().context("missing recorded Step")?;
-            ensure!(n > 0, "invalid recorded Step");
-            if n >= step as u64 {
-                continue;
-            }
-            if start != retained {
-                bytes.copy_within(start..offset, retained);
+        for range in &batch.groups {
+            if range.start != retained {
+                bytes.copy_within(range.clone(), retained);
                 moved = true;
             }
-            retained += offset - start;
-            let Some(run) = row["run"].as_u64() else {
-                continue;
-            };
-            let key = (n, run);
-            let Some(expected) = ids.get(&key) else {
-                continue;
-            };
-            if let Some(meta) = row.get("meta") {
-                if let Some(hashes) = pending.remove(&key)
-                    && meta["rust_recording_id"].as_str() == Some(expected.as_str())
-                    && meta["incomplete"] == false
-                {
-                    restored.restore_hashes(hashes);
-                }
-            } else if row["ok"] == true
-                && row["truncated"] == false
-                && let Some(text) = row["result"].as_str()
-            {
-                use sha2::{Digest, Sha256};
-                let hash = Sha256::digest(text.as_bytes());
-                if row["sha256"] == format!("{hash:x}") {
-                    pending.entry(key).or_default().push(hash.into());
-                }
-            }
+            retained += range.len();
         }
         if moved {
             // Never overwrite a later committed group with a partial write.
@@ -1358,7 +1451,7 @@ impl Log {
             file.set_len(retained as u64)?;
             file.sync_data()?;
         }
-        self.committed_recorder = Some(restored);
+        self.publish_calls(batch);
         Ok(file)
     }
 
@@ -1409,7 +1502,9 @@ impl Log {
 
     pub fn append(&mut self, record: Value) -> Result<()> {
         let tokens = record["context_tokens"].as_u64();
+        let ids = run_ids(&record, self.ordinal + 1);
         self.journal.0.lock().unwrap().append(record)?;
+        self.recording_ids.extend(ids);
         if let Some(tokens) = tokens {
             self.context_tokens = tokens;
         }
@@ -1452,5 +1547,204 @@ impl Writer {
             return Err(error).context("append Session record");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+    use sandbox::record::Recorder;
+    use std::{cell::RefCell, rc::Rc, sync::atomic::AtomicBool};
+
+    fn create(dir: &Path) -> Log {
+        Log::create(
+            dir,
+            json!({"model":"fixture"}),
+            &[Message::System {
+                content: "fixture".into(),
+            }],
+        )
+        .unwrap()
+    }
+
+    fn commit(log: &mut Log, identity: &str, name: &str) {
+        let code = format!(r#"(await tools.read({{path:"{name}"}})).text"#);
+        let call = format!("call-{}", log.ordinal);
+        log.append(json!({
+            "from": 1 + 2 * log.ordinal,
+            "messages": [
+                {"role":"assistant","tool_calls":[{"type":"function","id":call,
+                    "function":{"name":"run","arguments":json!({"code":code}).to_string()}}]},
+                {"role":"tool","tool_call_id":call,"content":name}
+            ],
+            "run_results":[{"tool_call_id":call,"rust_recording_id":identity}]
+        }))
+        .unwrap();
+        log.ordinal += 1;
+    }
+
+    fn read(recorder: Recorder, step: usize, identity: &str, name: &str) -> Recorder {
+        let (mut recorder, run) = capture(recorder, step, name);
+        recorder.finish_run(&run, 42, 32768, identity);
+        recorder
+    }
+
+    fn capture(mut recorder: Recorder, step: usize, name: &str) -> (Recorder, sandbox::RunRecord) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(name), name).unwrap();
+        let workspace =
+            nib::tools::files::Workspace::new(&root, &tmp.path().join("state"), &[]).unwrap();
+        recorder.begin(step, 0);
+        let recorder = Rc::new(RefCell::new(recorder));
+        let run = sandbox::run_files(
+            &format!(r#"(await tools.read({{path:"{name}"}})).text"#),
+            Arc::new(AtomicBool::new(false)),
+            &workspace,
+            Path::new("."),
+            None,
+            Some(recorder.clone()),
+            sandbox::RunAccess {
+                handoff: None,
+                view: None,
+                fetch: None,
+                mcp: None,
+                search: None,
+                output_directory: None,
+                local_process_home: None,
+                local_rust_toolchain: None,
+                jobs: None,
+                scope: 1,
+                query: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(run.record.end(), &sandbox::End::Ok);
+        (Rc::into_inner(recorder).unwrap().into_inner(), run.record)
+    }
+
+    fn first(rows: &[u8]) -> Value {
+        serde_json::Deserializer::from_slice(rows)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn late_completion_restores_at_main_high_water_and_merges_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sessions");
+        let mut log = create(&dir);
+        let path = log.calls_path();
+        let a = log.recording_id().unwrap();
+        let b = log.recording_id().unwrap();
+        let root = log.take_recorder();
+        let early = root.fork();
+        let late = root.fork();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ready, started) = std::sync::mpsc::channel();
+        let first_id = a.clone();
+        let worker = std::thread::spawn(move || {
+            let (mut recorder, run) = capture(late, 1, "a");
+            ready.send(()).unwrap();
+            rx.recv().unwrap();
+            recorder.finish_run(&run, 42, 32768, &first_id);
+            recorder
+        });
+        started.recv().unwrap();
+        let second = read(early, 2, &b, "b");
+        log.flush_runs(2, second.rows());
+        assert!(!path.exists());
+        commit(&mut log, &a, "a");
+        commit(&mut log, &b, "b");
+        log.flush_runs(2, second.rows());
+        assert_eq!(fs::read(&path).unwrap(), second.rows());
+        assert!(File::open(&path).unwrap().try_lock().is_err());
+        let sid = log.id.clone();
+        drop(log);
+
+        tx.send(()).unwrap();
+        let first_run = worker.join().unwrap();
+        let canceled = read(root.fork(), 3, &id().unwrap(), "canceled");
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(canceled.rows()).unwrap();
+        file.write_all(b"{\"step\":1").unwrap();
+        drop(file);
+        let (mut log, _) = Log::resume(&dir, &sid).unwrap();
+        // No recording_id() between resume and flush: this append must
+        // itself lock and restore Step 2, even though Step 1 arrived last.
+        log.flush_runs(1, first_run.rows());
+        let expected = [second.rows(), first_run.rows()].concat();
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        for reopen in [false, true] {
+            if reopen {
+                drop(log);
+                (log, _) = Log::resume(&dir, &sid).unwrap();
+                assert!(log.recording_id().is_some());
+            }
+            for (name, original) in [("a", &first_run), ("b", &second)] {
+                let alias = read(log.take_recorder(), 3, &a, name);
+                assert_eq!(
+                    first(alias.rows())["result"]["same_as"],
+                    first(original.rows())["sha256"]
+                );
+            }
+            let retry = read(log.take_recorder(), 3, &a, "canceled");
+            assert!(first(retry.rows())["result"].is_string());
+        }
+        assert_eq!(fs::read(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn canceled_and_torn_groups_cannot_seed_a_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut log = create(tmp.path());
+        let a = log.recording_id().unwrap();
+        let b = log.recording_id().unwrap();
+        commit(&mut log, &a, "a");
+        commit(&mut log, &b, "b");
+        let mut canceled = log.take_recorder();
+        canceled.begin(1, 0);
+        canceled.capture(0, "read", "{}", true, "aborted");
+        canceled.finish(1, &sandbox::End::Cancelled, 42, 32768);
+        let mut rows = std::str::from_utf8(canceled.rows()).unwrap().lines();
+        let literal = rows.next().unwrap();
+        let mut footer: Value = serde_json::from_str(rows.next().unwrap()).unwrap();
+        footer["meta"]["rust_recording_id"] = json!(a);
+        let group = format!("{literal}\n{footer}\n");
+        log.flush_runs(1, group.as_bytes());
+        let torn = read(log.take_recorder(), 2, &b, "b");
+        let sid = log.id.clone();
+        let path = log.calls_path();
+        drop(log);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&torn.rows()[..torn.rows().len() - 1])
+            .unwrap();
+        drop(file);
+        let (mut log, _) = Log::resume(tmp.path(), &sid).unwrap();
+        let id = log.recording_id().unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), group);
+        let mut retry = log.take_recorder();
+        retry.begin(3, 0);
+        retry.capture(0, "read", "{}", true, "aborted");
+        assert_eq!(first(retry.rows())["result"], "aborted");
+        assert!(first(read(log.take_recorder(), 3, &id, "b").rows())["result"].is_string());
+    }
+
+    #[test]
+    fn rejected_batch_never_commits_a_valid_prefix_or_its_hashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut log = create(tmp.path());
+        let id = log.recording_id().unwrap();
+        let run = read(log.take_recorder(), 1, &id, "pending");
+        commit(&mut log, &id, "pending");
+        let torn = [run.rows(), b"{\"step\":"].concat();
+        log.flush_runs(1, &torn);
+        assert!(log.recording_failed);
+        assert!(fs::read(log.calls_path()).unwrap().is_empty());
+        let retry = read(log.take_recorder(), 2, &id, "pending");
+        assert!(first(retry.rows())["result"].is_string());
     }
 }

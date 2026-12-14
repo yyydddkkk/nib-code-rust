@@ -731,7 +731,7 @@ class TuiTest(unittest.TestCase):
         finally:
             release.set()
 
-    def test_background_wait_handoff_keeps_queued_preview(self):
+    def test_background_wait_handoff_accepts_interjection_before_child_completion(self):
         first, second = threading.Event(), threading.Event()
 
         def concurrent(h):
@@ -745,7 +745,7 @@ class TuiTest(unittest.TestCase):
 
         start = run('await tools.agent({prompt:"alpha-child",background:true});'
                     'await tools.agent({prompt:"beta-child",background:true})', "pair")
-        replies = [start, concurrent, concurrent, concurrent, answer("pair complete"),
+        replies = [start, concurrent, concurrent, concurrent, answer("early-answer"),
                    answer("followup complete")]
         try:
             with fixture(replies) as (t, _, requests):
@@ -756,20 +756,28 @@ class TuiTest(unittest.TestCase):
                 t.expect("agent a1 · working")
                 t.expect("agent a2 · working")
                 t.send("followup\rdraft remains")
-                t.expect("followup · queued")
+                # A new Step starts while both children are still parked.
+                t.wait(lambda: len(requests) == 5, "wait interrupted by queued input")
+                self.assertEqual(requests[4]["messages"][-1], {"role":"user", "content":"followup"})
+                t.wait(lambda: not t.shown("· queued"), "interjection acknowledged")
                 first.set()
                 t.expect("Waiting for a2 ·")
                 t.expect("1 background task")
                 self.assertFalse(t.shown("agent a1 · working"))
                 self.assertTrue(t.shown("agent a2 · working"))
-                self.assertTrue(t.shown("followup · queued"))
+                self.assertFalse(t.shown("followup · queued"))
                 self.assertIn("draft remains", t.rows()[-2])
-                self.assertEqual(len(requests), 4)
+                self.assertEqual(len(requests), 5)
                 second.set()
                 t.expect("followup complete")
-                t.expect("pair complete")
                 self.assertEqual(len(requests), 6)
-                self.assertEqual(requests[-1]["messages"][-1]["content"], "followup")
+                self.assertNotIn(b"early-answer", t.read())
+                self.assertEqual(sum(m.get("content") == "followup" for m in requests[-1]["messages"]), 1)
+                log, = [p for p in (Path(t.env["NIB_HOME"]) / "sessions").glob("*.jsonl")
+                        if "parent_session_id" not in json.loads(p.read_text().splitlines()[0])]
+                rows = list(map(json.loads, log.read_text().splitlines()))
+                self.assertEqual([r["turn_step"] for r in rows if "turn_step" in r], [1,2,3,4])
+                self.assertEqual([m["content"] for r in rows for m in r["messages"] if m.get("interjection")], ["followup"])
                 self.assertNotIn(b"provisional-handoff", t.read())
                 self.assertFalse(t.shown("· working"))
                 self.assertFalse(t.shown("· queued"))
@@ -789,7 +797,7 @@ class TuiTest(unittest.TestCase):
         def concurrent(h):
             # Parent and child may arrive in either order.
             if h.body.get("tools"):
-                if provisional.wait(15):
+                if provisional.wait(15) and not cancel:
                     h.respond(answer("unverified-answer"))
             elif child.wait(15) and not cancel:
                 h.respond(answer("child-result"))
@@ -805,10 +813,6 @@ class TuiTest(unittest.TestCase):
                 t.expect("1 background task")
                 t.send("later message\rstill editing")
                 t.expect("later message · queued")
-                provisional.set()
-                t.expect("Waiting for a1 ·")
-                t.expect("Waiting.")
-                t.expect("1 queued")
                 self.assertIn("still editing", t.rows()[-2])
                 self.assertEqual(len(requests), 3)
                 if cancel:
@@ -818,13 +822,18 @@ class TuiTest(unittest.TestCase):
                                      ["later message", "", "still editing"])
                     self.assertEqual(len(requests), 3)
                 else:
+                    provisional.set()
+                    t.wait(lambda: len(requests) == 4, "interjection reaches waiting Turn")
+                    t.expect("Waiting for a1 ·")
+                    t.expect("Waiting.")
+                    self.assertEqual(requests[3]["messages"][-1]["content"], "later message")
                     child.set()
                     t.expect("queued-result")
-                    t.expect("verified-result")
+                    self.assertNotIn(b"verified-result", t.read())
                     self.assertIn("still editing", t.rows()[-2])
                     self.assertEqual(len(requests), 5)
-                    self.assertNotIn("later message", json.dumps(requests[3]))
-                    self.assertEqual(requests[4]["messages"][-1]["content"], "later message")
+                    self.assertEqual(sum(m.get("content") == "later message" for m in requests[4]["messages"]), 1)
+                    self.assertIn("child-result", json.dumps(requests[4]["messages"]))
                 self.assertNotIn(b"unverified-answer", t.read())
                 for stale in ("· working", "· queued", "Waiting for a1", "1 background task"):
                     self.assertFalse(t.shown(stale))

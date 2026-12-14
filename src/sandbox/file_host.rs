@@ -19,7 +19,30 @@ use std::{
     },
 };
 
+/// The scheduler can offer a waiting read-only Run to its owner once.
+/// A refusal keeps the original authority and execution in the foreground.
+pub struct RunHandoff {
+    started: std::time::Instant,
+    limit_ms: u64,
+    offered: AtomicBool,
+    adopted: AtomicBool,
+    offer: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl RunHandoff {
+    pub fn new(limit_ms: u64, offer: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            limit_ms,
+            offered: false.into(),
+            adopted: false.into(),
+            offer: Box::new(offer),
+        }
+    }
+}
+
 struct FileHost {
+    handoff: Option<RunHandoff>,
     run: RunFiles,
     view: Option<ViewAccess>,
     fetch: Option<crate::tools::web::FetchOrigin>,
@@ -165,7 +188,28 @@ impl Capabilities for FileHost {
     fn names(&self) -> &[&str] {
         &self.names
     }
+    fn waiting(&self, pending: usize) {
+        if let Some(gate) = &self.handoff
+            && !gate.offered.load(Ordering::Relaxed)
+            && gate.started.elapsed().as_millis()
+                >= crate::background::auto_background_threshold(gate.limit_ms, pending) as u128
+        {
+            gate.offered.store(true, Ordering::Relaxed);
+            gate.adopted.store((gate.offer)(), Ordering::Release);
+        }
+    }
+
     fn admit(&self, name: &str, args: &str) -> Result<(), String> {
+        // Admission and the waiting callback both run on the JS owner.
+        // No nested Jobs, mutation, credentialed or network work crosses adoption.
+        if let Some(gate) = &self.handoff
+            && !matches!(name, "read" | "glob" | "grep" | "sleep")
+        {
+            if gate.adopted.load(Ordering::Acquire) {
+                return Err("background Run allows only read, glob, grep and sleep".into());
+            }
+            gate.offered.store(true, Ordering::Relaxed);
+        }
         match name {
             "llm" => self
                 .query
@@ -500,6 +544,7 @@ pub struct ViewAccess {
 }
 
 pub struct RunAccess {
+    pub handoff: Option<RunHandoff>,
     pub view: Option<ViewAccess>,
     pub fetch: Option<crate::tools::web::FetchOrigin>,
     pub mcp: Option<Arc<crate::extensions::mcp::SessionMcp>>,
@@ -544,6 +589,7 @@ pub fn run_files(
     );
     let capabilities = Arc::new(FileHost {
         run: scope,
+        handoff: access.handoff,
         view: access.view,
         fetch: access.fetch,
         mcp: access.mcp,

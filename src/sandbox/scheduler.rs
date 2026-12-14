@@ -307,6 +307,9 @@ impl<'js> Scheduler<'js> {
             if self.active.is_empty() && next.is_none() {
                 return Ok(());
             }
+            self.capabilities.waiting(
+                self.active.len() + self.queue.borrow().len() + self.timers.borrow().len(),
+            );
             let wait = next.map_or(Duration::from_millis(5), |(_, deadline)| {
                 deadline
                     .saturating_duration_since(Instant::now())

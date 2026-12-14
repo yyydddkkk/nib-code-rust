@@ -1,4 +1,5 @@
 mod context;
+mod deferred;
 pub mod log;
 
 use crate::{
@@ -82,6 +83,7 @@ fn initial_history(
         &settings.patches_off,
         context::HostTools {
             process: process_enabled(settings),
+            auto_runs: settings.background_after_ms.is_some(),
             fetch: settings.fetch.as_ref(),
             network: &settings.network,
         },
@@ -171,6 +173,7 @@ pub struct Settings {
     pub tune: String,
     pub patches_off: String,
     pub record_tools: bool,
+    pub background_after_ms: Option<u64>,
     pub network: Network,
     pub fetch: Option<nib::tools::web::FetchOrigin>,
     pub run_output_bytes: usize,
@@ -190,6 +193,8 @@ pub struct Session<P> {
     log: Option<log::Log>,
     max_steps: Option<usize>,
     record_tools: bool,
+    background_after_ms: Option<u64>,
+    deferred: deferred::Recordings,
     network: Network,
     fetch: Option<nib::tools::web::FetchOrigin>,
     run_output_bytes: usize,
@@ -245,6 +250,7 @@ pub enum SessionEvent<'a> {
     RunStart(&'a str),
     RunEnd {
         result: &'a sandbox::RunResult,
+        background_id: Option<&'a str>,
         output: &'a str,
         tool_summary: &'a Value,
         changes: &'a [Change],
@@ -371,7 +377,9 @@ impl<P: Provider> Session<P> {
             }],
             log: None,
             max_steps: None,
+            deferred: Default::default(),
             record_tools: false,
+            background_after_ms: None,
             fetch: None,
             network: Network::default(),
             run_output_bytes: sandbox::OUTPUT_BYTES,
@@ -452,6 +460,8 @@ impl<P: Provider> Session<P> {
             log: Some(log),
             max_steps: settings.max_steps,
             record_tools: settings.record_tools,
+            background_after_ms: settings.background_after_ms,
+            deferred: Default::default(),
             fetch: settings.fetch,
             network: settings.network,
             run_output_bytes: settings.run_output_bytes,
@@ -490,6 +500,10 @@ impl<P: Provider> Session<P> {
             .as_ref()
             .and_then(|log| log.header["model"].as_str())
             .unwrap_or("unknown")
+    }
+
+    pub fn provider(&self) -> &P {
+        &self.provider
     }
 
     pub fn provider_id(&self) -> &str {
@@ -598,6 +612,7 @@ impl<P: Provider> Session<P> {
         self.context_tokens = tokens;
         self.max_steps = settings.max_steps;
         self.record_tools = settings.record_tools;
+        self.background_after_ms = settings.background_after_ms;
         self.fetch = settings.fetch;
         self.network = settings.network;
         self.run_output_bytes = settings.run_output_bytes;
@@ -636,6 +651,7 @@ impl<P: Provider> Session<P> {
                     &self.patch_spec,
                     context::HostTools {
                         process: self.process_enabled,
+                        auto_runs: self.background_after_ms.is_some(),
                         fetch: self.fetch.as_ref(),
                         network: &self.network,
                     },
@@ -716,6 +732,9 @@ impl<P: Provider> Session<P> {
 
     fn background_events(&mut self, on_event: &mut impl FnMut(SessionEvent<'_>)) -> Result<()> {
         let (events, stops) = self.jobs.drain_events()?;
+        if let Some(log) = &mut self.log {
+            self.deferred.flush(log, false);
+        }
         for event in events {
             if event.kind == background::Kind::Agent {
                 if event.state == background::EventState::Started {
@@ -796,15 +815,23 @@ impl<P: Provider> Session<P> {
 
     fn settle_background(
         &mut self,
+        allow_interjections: bool,
         cancel: &AtomicBool,
         on_event: &mut impl FnMut(SessionEvent<'_>),
     ) -> Result<()> {
         while !self.jobs.blocking()?.is_empty() {
             ensure!(!cancel.load(Ordering::Acquire), "Canceled");
             self.background_events(on_event)?;
+            // No tool output remains to fold into after the provisional
+            // final answer. Insert queued input in FIFO order and continue
+            // this Turn while the owned jobs remain active.
+            if allow_interjections && self.jobs.has_user_input() {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        self.deliver_inbox(false, on_event)
+        ensure!(!cancel.load(Ordering::Acquire), "Canceled");
+        self.deliver_inbox(allow_interjections, on_event)
     }
 
     fn run_hooks(
@@ -982,6 +1009,13 @@ impl<P: Provider> Session<P> {
             Arc::new(Mutex::new(UndoTurn::new(&directory)))
         });
         let result = self.steps(cancel, stats, &mut committed, &mut on_event, undo.as_ref());
+        if result.is_err() {
+            // Join any transferred evaluator before reclaiming its Turn undo owner.
+            self.jobs.cancel_all();
+        }
+        if let Some(log) = &mut self.log {
+            self.deferred.flush(log, true);
+        }
         if let Some(undo) = undo {
             let turn = Arc::try_unwrap(undo)
                 .ok()
@@ -995,7 +1029,6 @@ impl<P: Provider> Session<P> {
             }
         }
         if result.is_err() {
-            self.jobs.cancel_all();
             self.jobs.discard_aborted_waits();
             if !stats.changed_paths.is_empty() {
                 let paths = stats
@@ -1479,78 +1512,118 @@ impl<P: Provider> Session<P> {
                 if let Some(recorder) = &run_recorder {
                     recorder.borrow_mut().begin(step, index);
                 }
-                let (mut result, owned, changes, images) =
-                    if let (Ok(run), Some(workspace)) = (&resolved, &self.workspace) {
-                        let output_directory = self
-                            .log
-                            .as_ref()
-                            .map(log::Log::output_directory)
-                            .transpose()?;
-                        let files = sandbox::run_files(
+                let mut background_id = None;
+                let (mut result, owned, changes, images) = if let (Ok(run), Some(workspace)) =
+                    (&resolved, &self.workspace)
+                {
+                    let output_directory = self
+                        .log
+                        .as_ref()
+                        .map(log::Log::output_directory)
+                        .transpose()?;
+                    let access = sandbox::RunAccess {
+                        handoff: None,
+                        output_directory,
+                        fetch: self.fetch.clone(),
+                        mcp: self.extensions.mcp.clone(),
+                        search: if self.network.search {
+                            self.provider.search_capability()
+                        } else {
+                            None
+                        },
+                        view: self.log.as_ref().map(|log| sandbox::ViewAccess {
+                            directory: log.image_directory(),
+                            vision: self.provider.supports_images(),
+                        }),
+                        local_process_home: self.user_home.clone().filter(|_| self.process_enabled),
+                        local_rust_toolchain: self.local_rust_toolchain.clone(),
+                        jobs: Some(self.jobs.clone()),
+                        scope: self.next_scope,
+                        query: self.provider.isolated_query(
+                            self.query_limits,
+                            self.query_small_model.as_deref(),
+                            self.log.as_ref().map(|log| crate::provider::QueryParent {
+                                session_id: log.id.clone(),
+                                journal: log.journal.clone(),
+                                directory: log.directory.clone(),
+                                cwd: log.header["cwd"]
+                                    .as_str()
+                                    .map(PathBuf::from)
+                                    .unwrap_or_default(),
+                                agent_sessions: self.agent_sessions.clone(),
+                                snapshot: context::fork_snapshot(&self.messages, &reply.message),
+                            }),
+                        ),
+                    };
+                    let cwd = std::path::Path::new(run.cwd.as_deref().unwrap_or("."));
+                    let outcome = if let Some(delay) = self.background_after_ms {
+                        deferred::Execution {
+                            code: run.code.clone(),
+                            cwd: cwd.to_owned(),
+                            workspace: workspace.clone(),
+                            undo: undo.cloned(),
+                            access,
+                            step,
+                            index,
+                            budget: self.run_output_bytes,
+                            identity: recording_id.clone().zip(start_ms),
+                            recordings: self.deferred.clone(),
+                        }
+                        .execute(delay, cancel, run_recorder.as_ref())?
+                    } else {
+                        deferred::Outcome::Foreground(Box::new(sandbox::run_files(
                             &run.code,
                             cancel.clone(),
                             workspace,
-                            std::path::Path::new(run.cwd.as_deref().unwrap_or(".")),
+                            cwd,
                             undo.cloned(),
                             run_recorder.clone(),
-                            sandbox::RunAccess {
-                                output_directory,
-                                fetch: self.fetch.clone(),
-                                mcp: self.extensions.mcp.clone(),
-                                search: if self.network.search {
-                                    self.provider.search_capability()
-                                } else {
-                                    None
-                                },
-                                view: self.log.as_ref().map(|log| sandbox::ViewAccess {
-                                    directory: log.image_directory(),
-                                    vision: self.provider.supports_images(),
-                                }),
-                                local_process_home: self
-                                    .user_home
-                                    .clone()
-                                    .filter(|_| self.process_enabled),
-                                local_rust_toolchain: self.local_rust_toolchain.clone(),
-                                jobs: Some(self.jobs.clone()),
-                                scope: self.next_scope,
-                                query: self.provider.isolated_query(
-                                    self.query_limits,
-                                    self.query_small_model.as_deref(),
-                                    self.log.as_ref().map(|log| crate::provider::QueryParent {
-                                        session_id: log.id.clone(),
-                                        journal: log.journal.clone(),
-                                        directory: log.directory.clone(),
-                                        cwd: log.header["cwd"]
-                                            .as_str()
-                                            .map(PathBuf::from)
-                                            .unwrap_or_default(),
-                                        agent_sessions: self.agent_sessions.clone(),
-                                        snapshot: context::fork_snapshot(
-                                            &self.messages,
-                                            &reply.message,
-                                        ),
-                                    }),
-                                ),
-                            },
-                        )?;
-                        let preview = files
-                            .record
-                            .session_preview(self.run_output_bytes, None)
-                            .expect("unreferenced preview");
-                        query_usage.add(&files.query_usage);
-                        query_calls += files.query_calls;
-                        (preview, Some(files.record), files.changes, files.images)
-                    } else {
-                        let (result, owned) = execute(
-                            resolved
-                                .as_ref()
-                                .map(|run| run.code.as_str())
-                                .map_err(String::as_str),
-                            cancel.clone(),
-                            self.run_output_bytes,
-                        );
-                        (result, owned, Vec::new(), Vec::new())
+                            access,
+                        )?))
                     };
+                    match outcome {
+                        deferred::Outcome::Foreground(files) => {
+                            let preview = files
+                                .record
+                                .session_preview(self.run_output_bytes, None)
+                                .expect("unreferenced preview");
+                            query_usage.add(&files.query_usage);
+                            query_calls += files.query_calls;
+                            (preview, Some(files.record), files.changes, files.images)
+                        }
+                        deferred::Outcome::Background(id) => {
+                            let ms = elapsed(run_start);
+                            let logs = format!(
+                                "Run still executing after {ms} ms; continuing in background as {id}. Captured output is preserved. Use tools.wait([\"{id}\"]) for the result."
+                            );
+                            background_id = Some(id);
+                            (
+                                sandbox::RunResult {
+                                    ok: true,
+                                    logs,
+                                    value: None,
+                                    error: None,
+                                    truncated: false,
+                                    full_output: None,
+                                    stopped: None,
+                                },
+                                None,
+                                vec![],
+                                vec![],
+                            )
+                        }
+                    }
+                } else {
+                    let (result, owned) = execute(
+                        resolved
+                            .as_ref()
+                            .map(|run| run.code.as_str())
+                            .map_err(String::as_str),
+                        cancel.clone(),
+                        self.run_output_bytes,
+                    );
+                    (result, owned, Vec::new(), Vec::new())
+                };
                 self.background_events(on_event)?;
                 let hook_payload = if self.hooks.after_edit_pending(changes.len(), false) {
                     let paths = changes
@@ -1663,11 +1736,18 @@ impl<P: Provider> Session<P> {
                 }
                 on_event(SessionEvent::RunEnd {
                     result: &result,
+                    background_id: background_id.as_deref(),
                     output: &content,
                     tool_summary: &summary,
                     changes: &changes,
                 });
                 let mut record = json!({"tool_call_id":call.id,"ok":result.ok,"run_ms":ms,"tool_bytes":run_tool_bytes,"output_bytes":bytes,"calls_omitted":omitted,"tool_summary":summary});
+                if let Some(id) = &background_id {
+                    record["background_id"] = json!(id);
+                    if let Some(identity) = &recording_id {
+                        record["rust_recording_id"] = json!(identity);
+                    }
+                }
                 if !changes.is_empty() {
                     record["changed_files"] = json!(changes.len());
                 }
@@ -1843,6 +1923,7 @@ impl<P: Provider> Session<P> {
                     .and_then(Rc::into_inner)
                     .map(RefCell::into_inner);
                 log.record_runs(step, &recorded, recorder);
+                self.deferred.flush(log, false);
             }
             stats.steps += 1;
             stats.timing.model_ms += model_ms;
@@ -1857,14 +1938,14 @@ impl<P: Provider> Session<P> {
             on_event(SessionEvent::Usage(&stats.usage));
             if waiting {
                 on_event(SessionEvent::Notice("Waiting."));
-                self.settle_background(cancel, on_event)?;
+                self.settle_background(self.max_steps != Some(n), cancel, on_event)?;
                 *committed = self.messages.len();
             }
             if let Some(answer) = answer {
                 return Ok(answer);
             }
         }
-        self.settle_background(cancel, on_event)?;
+        self.settle_background(false, cancel, on_event)?;
         *committed = self.messages.len();
         bail!(
             "Turn stopped after {} steps (Step limit)",
@@ -2138,6 +2219,7 @@ mod tests {
             tune: String::new(),
             patches_off: String::new(),
             record_tools: false,
+            background_after_ms: None,
             fetch: None,
             network: Network::default(),
             run_output_bytes: sandbox::OUTPUT_BYTES,
@@ -2200,6 +2282,7 @@ mod tests {
             tune: String::new(),
             patches_off: String::new(),
             record_tools: false,
+            background_after_ms: None,
             fetch: None,
             network: Network::default(),
             run_output_bytes: sandbox::OUTPUT_BYTES,
@@ -2262,6 +2345,7 @@ mod tests {
             tune: String::new(),
             patches_off: String::new(),
             record_tools: true,
+            background_after_ms: None,
             fetch: None,
             network: Network::default(),
             run_output_bytes: sandbox::OUTPUT_BYTES,

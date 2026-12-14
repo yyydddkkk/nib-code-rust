@@ -5,6 +5,7 @@ mod protocol_tests;
 mod protocols;
 mod query;
 mod search;
+mod side;
 #[cfg(test)]
 mod tests;
 mod timing;
@@ -399,6 +400,15 @@ impl ChatCompletions {
         Self::resolved(base_url, model, key, WireConfig::default())
     }
 
+    fn endpoint_path(wire: &WireConfig) -> &'static str {
+        match wire.protocol {
+            Protocol::ChatCompletions => "/chat/completions",
+            Protocol::Responses if wire.provider == "codex" => "/codex/responses",
+            Protocol::Responses => "/responses",
+            Protocol::AnthropicMessages => "/v1/messages",
+        }
+    }
+
     pub fn resolved(
         base_url: &str,
         model: String,
@@ -433,12 +443,7 @@ impl ChatCompletions {
             wire.provider != "codex" || wire.protocol == Protocol::Responses,
             "Codex requires Responses protocol"
         );
-        let path = match wire.protocol {
-            Protocol::ChatCompletions => "/chat/completions",
-            Protocol::Responses if wire.provider == "codex" => "/codex/responses",
-            Protocol::Responses => "/responses",
-            Protocol::AnthropicMessages => "/v1/messages",
-        };
+        let path = Self::endpoint_path(&wire);
         Ok(Self {
             endpoint: format!("{}{path}", base_url.trim_end_matches('/')),
             wire,

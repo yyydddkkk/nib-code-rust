@@ -18,6 +18,40 @@ pub struct JobOutcome {
 }
 type Job = Box<dyn FnOnce(&AtomicBool) -> JobOutcome + Send + 'static>;
 
+/// A paused Run transfers its existing thread, rather than replaying its source.
+/// Even an unwinding evaluator must wake waiters and release its slot.
+pub struct RunTicket {
+    id: String,
+    send: Option<mpsc::Sender<(String, JobOutcome)>>,
+}
+
+impl RunTicket {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn finish(mut self, result: JobOutcome) {
+        if let Some(send) = self.send.take() {
+            let _ = send.send((self.id.clone(), result));
+        }
+    }
+}
+
+impl Drop for RunTicket {
+    fn drop(&mut self) {
+        if let Some(send) = self.send.take() {
+            let _ = send.send((
+                self.id.clone(),
+                JobOutcome {
+                    status: Status::Failed,
+                    body: "Run worker ended without a result".into(),
+                    execution: None,
+                },
+            ));
+        }
+    }
+}
+
 struct Worker {
     cancel: Arc<AtomicBool>,
     join: JoinHandle<()>,
@@ -124,6 +158,50 @@ impl Jobs {
         Ok(id)
     }
 
+    /// The evaluator is parked at a scheduler boundary. It cannot reenter
+    /// Jobs after transfer, so stop and teardown may join under the lock.
+    pub fn adopt_run(
+        &self,
+        join: &mut Option<JoinHandle<()>>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Option<RunTicket>> {
+        let mut state = self.state.lock().unwrap();
+        state.poll()?;
+        ensure!(join.is_some(), "missing Run worker");
+        let prior_ids = state.book.ids();
+        let Ok(event) = state.book.register(Kind::Run, false) else {
+            return Ok(None); // saturation leaves this Run in the foreground
+        };
+        let id = event.id.clone();
+        if let Err(error) = state.book.start(&id).and_then(|_| state.publish(event)) {
+            state.book.tasks.remove(&id);
+            state.book.ids = prior_ids;
+            state.book.next_creation -= 1;
+            return Err(error);
+        }
+        state.workers.insert(
+            id.clone(),
+            Worker {
+                cancel,
+                join: join.take().unwrap(),
+            },
+        );
+        Ok(Some(RunTicket {
+            id,
+            send: Some(state.send.clone()),
+        }))
+    }
+
+    pub fn has_user_input(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .book
+            .inbox
+            .iter()
+            .any(|item| matches!(item, InboxItem::User(_)))
+    }
+
     pub fn poll(&self) -> Result<()> {
         self.state.lock().unwrap().poll()
     }
@@ -193,7 +271,11 @@ impl Jobs {
             if let Some(execution) = canceled_execution
                 && let Some(InboxItem::Completion(completion)) = state.book.inbox.back_mut()
             {
-                completion.event.execution = Some(execution);
+                if completion.event.kind == Kind::Run {
+                    completion.event.completion = Some(execution);
+                } else {
+                    completion.event.execution = Some(execution);
+                }
             }
             let event = state.book.queued().last().unwrap().event.clone();
             state.publish(event)?;
@@ -357,7 +439,11 @@ impl State {
         else {
             unreachable!()
         };
-        completion.event.execution = result.execution;
+        if completion.event.kind == Kind::Run {
+            completion.event.completion = result.execution;
+        } else {
+            completion.event.execution = result.execution;
+        }
         let event = completion.event.clone();
         self.publish(event)
     }

@@ -7,6 +7,7 @@ mod markdown;
 mod model;
 mod paths;
 mod selection;
+mod side;
 mod switches;
 
 use crate::session::log::SessionChoice;
@@ -154,6 +155,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/plugins", "List or enable plugins for new sessions"),
     ("/effort", "Choose reasoning effort"),
     ("/image", "Select an image path for next message"),
+    ("/btw", "Ask an isolated side question"),
     ("/image-clear", "Remove all selected images"),
 ];
 
@@ -218,6 +220,7 @@ impl Menu {
 }
 
 struct Ui {
+    side: side::Side,
     model: Model,
     editor: Editor,
     index: paths::Index,
@@ -246,6 +249,7 @@ impl Ui {
     fn new(root: PathBuf, denied: Vec<PathBuf>, label: String) -> Self {
         let project = root.file_name().and_then(|p| p.to_str()).unwrap_or(".");
         Self {
+            side: Default::default(),
             model: Model::new(format!("{project} · {label}")),
             editor: Editor::default(),
             index: paths::Index::default(),
@@ -526,6 +530,17 @@ impl Ui {
             return true; // keep the draft; never send it with an uncertain identity
         }
         let text = self.editor.text.trim();
+        if let Some(question) = side::argument(text) {
+            if !self.images.is_empty() || self.editor.has_pastes() {
+                self.panel(vec!["Side requests accept plain text only".into()]);
+                return true;
+            }
+            if let Err(error) = self.side.start(question) {
+                self.panel(vec![error.to_string()]);
+            }
+            self.editor.clear();
+            return true;
+        }
         if let Some(menu) = switches::command(text) {
             self.editor.clear();
             self.selected = 0;
@@ -711,6 +726,9 @@ impl Ui {
     }
     fn key(&mut self, k: KeyEvent, tx: &impl Fn(Command)) -> bool {
         if k.kind == KeyEventKind::Release {
+            return true;
+        }
+        if self.side.key(k.code) {
             return true;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -923,9 +941,18 @@ impl Ui {
             }
             Input::Paste(s) => {
                 self.menu = None;
-                self.editor
-                    .paste(&s.replace("\r\n", "\n").replace('\r', "\n"));
+                let text = s.replace("\r\n", "\n").replace('\r', "\n");
+                // Keep side prompts literal: clearing them must not record an
+                // editor history entry just to expand a collapsed paste.
+                if side::argument(&self.editor.text).is_some()
+                    || (self.editor.cursor == 0 && side::argument(&text).is_some())
+                {
+                    self.editor.insert(&text);
+                } else {
+                    self.editor.paste(&text);
+                }
             }
+            Input::Mouse(m) if self.side.wheel(m.row, m.kind) => {}
             Input::Mouse(m) => match m.kind {
                 MouseEventKind::ScrollUp => self.scroll(-3),
                 MouseEventKind::ScrollDown => self.scroll(3),
@@ -999,6 +1026,7 @@ impl Ui {
                 if w < 8 || h < 4 {
                     return;
                 }
+                let h = self.side.draw(f, a);
                 self.width = w - 6;
                 let editor_rows = wrap(&self.editor.text, self.width);
                 let (cy, cx) = self.editor.position(&editor_rows);
@@ -1227,6 +1255,7 @@ pub fn run(
         // Bound each drain so a burst cannot starve input.
         for _ in 0..256 {
             match rx.try_recv() {
+                Ok(Event::SideFactory(factory)) => ui.side.factory = Some(factory),
                 Ok(Event::Prediction { turn, suggestion }) => {
                     ui.prediction(turn, suggestion);
                     dirty = true;
@@ -1275,6 +1304,7 @@ pub fn run(
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
         }
+        dirty |= ui.side.poll();
         if ui.index.poll() && matches!(ui.menu, Some(Menu::Paths { .. })) {
             ui.update_menu();
             dirty = true;
