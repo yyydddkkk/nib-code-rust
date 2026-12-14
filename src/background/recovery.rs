@@ -4,13 +4,20 @@ use serde_json::json;
 
 const MAX_PENDING: usize = 4096;
 
+struct Pending {
+    event: Event,
+    delivered: bool,
+    finish_order: Option<usize>,
+}
+
 #[derive(Default)]
 pub struct Recovery {
     pub ids: TaskIds,
     pub pending_bytes: u64,
     pub agent_sessions: Vec<Value>,
     history_len: u64,
-    pending: Vec<(Event, bool)>,
+    pending: Vec<Pending>,
+    next_finish: usize,
     pub needs_repair: bool,
 }
 
@@ -78,17 +85,25 @@ impl Recovery {
                     self.pending.len() < MAX_PENDING,
                     "too many unfinished background tasks"
                 );
-                self.pending.push((event, false));
+                self.pending.push(Pending {
+                    event,
+                    delivered: false,
+                    finish_order: None,
+                });
             } else {
                 if event.state == EventState::Finished
                     && event.result.is_some()
-                    && let Some((pending, delivered)) =
-                        self.pending.iter_mut().find(|(pending, _)| {
-                            pending.id == event.id && pending.state == EventState::Started
-                        })
-                    && !*delivered
+                    && let Some(pending) = self.pending.iter_mut().find(|pending| {
+                        pending.event.id == event.id && pending.event.state == EventState::Started
+                    })
+                    && !pending.delivered
                 {
-                    *pending = event;
+                    pending.event = event;
+                    pending.finish_order = Some(self.next_finish);
+                    self.next_finish = self
+                        .next_finish
+                        .checked_add(1)
+                        .context("finish order overflow")?;
                 } else {
                     self.settle(&event.id);
                 }
@@ -124,14 +139,14 @@ impl Recovery {
                     continue;
                 }
                 if let Some(id) = message["background_id"].as_str()
-                    && let Some((event, delivered)) = self
+                    && let Some(pending) = self
                         .pending
                         .iter_mut()
-                        .find(|(event, delivered)| !*delivered && event.id == id)
+                        .find(|pending| !pending.delivered && pending.event.id == id)
                 {
-                    *delivered = true;
-                    event.ok = message["background_ok"].as_bool();
-                    event.state = if event.ok.is_some() {
+                    pending.delivered = true;
+                    pending.event.ok = message["background_ok"].as_bool();
+                    pending.event.state = if pending.event.ok.is_some() {
                         EventState::Finished
                     } else {
                         EventState::Lost
@@ -186,15 +201,29 @@ impl Recovery {
         Ok(())
     }
     fn settle(&mut self, id: &str) {
-        if let Some(i) = self.pending.iter().position(|(event, _)| event.id == id) {
+        if let Some(i) = self
+            .pending
+            .iter()
+            .position(|pending| pending.event.id == id)
+        {
             self.pending.remove(i);
         }
     }
     pub fn lost(&self) -> Vec<Completion> {
-        self.pending
+        let mut pending: Vec<_> = self
+            .pending
             .iter()
-            .filter(|(_, delivered)| !delivered)
-            .map(|(event, _)| {
+            .filter(|pending| !pending.delivered)
+            .collect();
+        // Durable completions were already enqueued before the process ended.
+        // Keep their recorded terminal order; synthetic lost results follow in
+        // creation order. The underlying pending list remains in creation order
+        // so legacy receipts still settle the oldest generation of a reused ID.
+        pending.sort_by_key(|pending| pending.finish_order.unwrap_or(usize::MAX));
+        pending
+            .into_iter()
+            .map(|pending| {
+                let event = &pending.event;
                 if event.state == EventState::Finished
                     && let Some(result) = &event.result
                 {
@@ -223,8 +252,8 @@ impl Recovery {
     pub fn repairs(&self) -> Vec<Event> {
         self.pending
             .iter()
-            .filter(|(_, delivered)| *delivered)
-            .map(|(event, _)| event.clone())
+            .filter(|pending| pending.delivered)
+            .map(|pending| pending.event.clone())
             .collect()
     }
     /// Log-shaped repair records. The integrator owns durable append and
@@ -234,5 +263,49 @@ impl Recovery {
             .iter()
             .map(|event| json!({"background":event}))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovered_completions_follow_terminal_order_then_unfinished_creation_order() {
+        let records = [
+            json!({"background":{"id":"a1","kind":"agent","state":"started"}}),
+            json!({"background":{"id":"r1","kind":"run","state":"started"}}),
+            json!({"background":{"id":"b1","kind":"bash","state":"started"}}),
+            json!({"background":{"id":"b1","kind":"bash","state":"finished","ok":true,"result":"first"}}),
+            json!({"background":{"id":"a2","kind":"agent","state":"started"}}),
+            json!({"background":{"id":"a1","kind":"agent","state":"finished","ok":false,"result":"second"}}),
+        ];
+        let text = records
+            .iter()
+            .map(|record| format!("{record}\n"))
+            .collect::<String>();
+        let mut recovery = Recovery::from_jsonl(&text).unwrap();
+        let mut book = TaskBook::resume(Limits::default(), &recovery).unwrap();
+        let batch = book.commit(Via::Insert, &[], false, 0, |_| Ok(())).unwrap();
+        assert_eq!(
+            batch
+                .deliveries
+                .iter()
+                .map(|d| (d.event.id.as_str(), d.event.state, d.event.ok))
+                .collect::<Vec<_>>(),
+            [
+                ("b1", EventState::Finished, Some(true)),
+                ("a1", EventState::Finished, Some(false)),
+                ("r1", EventState::Lost, None),
+                ("a2", EventState::Lost, None),
+            ]
+        );
+        assert!(batch.messages[0].content.ends_with("first"));
+        assert!(batch.messages[1].content.ends_with("second"));
+        recovery
+            .observe(&json!({"messages":batch.messages,"deliveries":batch.deliveries}))
+            .unwrap();
+        assert!(recovery.lost().is_empty());
+        assert_eq!(recovery.pending_bytes, book.pending_bytes());
     }
 }

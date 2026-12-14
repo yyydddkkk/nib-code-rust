@@ -70,3 +70,56 @@ slice remains pending in the migration ledger: the production automatic
 whole-Run transition/recording assertions in particular are not equivalent
 and the safety-restricted child host assertions are not reproduced. Do not
 interpret a successful local gate as full reference parity.
+
+## Parallel follow-up (macOS)
+
+Three independent worktrees at `edbdbfc` were used for focused implementation
+and regression checks, followed by serial integration into the main checkout:
+
+- `src/background/jobs.rs`: preserve the complete diagnostic when waiting for
+  a recovered lost task whose text has no result separator. The receipt still
+  identifies the lost task and does not rebill its output. Three focused tests
+  passed in the worktree.
+- `src/background/recovery.rs`: restore durable terminal results in completion
+  order before synthetic lost results, which stay in creation order. Keep the
+  underlying generation order for legacy and reused-ID receipts. Fourteen
+  background library tests passed in the worktree.
+- `src/sandbox/file_host.rs` and `tests/parity/test_background.py`: return
+  the cancellation notice only for an actual stop, not a repeated stop; retain
+  the existing durable `task_stop` shape. The real mock-child cancellation
+  black-box test passed in the worktree.
+
+The integration owner also corrected the deprecated atomic method for the local
+Rust toolchain and canonicalized three test path expectations and the prompt
+footprint fixture root for macOS's `/var` alias. These changes do not advance
+the acceptance ledger or change the previously recorded background scope
+restrictions.
+
+The final integrated macOS arm64 run of `python3 scripts/migrate.py check`
+exited successfully: format and strict Clippy, 235 Rust tests passed (two
+ignored), debug and example builds, and 342 Python cases (316 passed, 26
+platform-specific skips). The background gate ran 33 cases (26 passed, seven
+skipped). The runner reported `Local checks passed for background; not yet
+accepted.` This is local evidence, not a repeat of the earlier native Linux
+gate or a claim of complete parity.
+
+## Prepared parallel work after the review boundary
+
+Read-only investigations identified independent packages for later slices.
+Use fresh worktrees from the reviewed main commit, not the old preparation
+branches. Keep the shared Session/provider integration and acceptance serial.
+
+| Slice | Isolated package | Main integration dependency |
+| --- | --- | --- |
+| extensions | Config parser/editor compatibility for `[mcp]` switches and nested definitions; preserve strict validation, comments and CRLF. | Config resolution and explicit settings UI. |
+| extensions | Explicit local plugin install/uninstall, bounded regular files and immutable frozen catalog references. | CLI dispatch and shared config switches. |
+| replay-images | Offline replay timer validation, microtask ordering, result escaping and recorded failure fixtures in `src/replay/` and its parity gate. | Session-wide committed-record deduplication and recovery. |
+| replay-images | Explicit user-selected image compatibility and Codex WebSocket history tests. | Provider/Session wire placement and image record handoff. |
+| tui | Escape cancellation restores queued input before the draft, with exact separators and no automatic resend; editor and PTY tests. | Session event wiring. |
+| tui | Background status and own-Run output display from durable records; history/model projection tests. | Shared live event adapter. |
+
+This table records the original preparation scope. Waves 10–15 integrated
+these packages, including cross-Step aliases within an open Session, not
+restoration of the digest index on reopen. Integration is not acceptance.
+External MCP or plugin execution, implicit image acquisition and unrestricted
+host replay are not included in these packages.

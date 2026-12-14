@@ -210,7 +210,10 @@ impl Jobs {
                 while i < remaining.len() {
                     let id = &remaining[i];
                     if let Some(c) = state.book.claim(id, scope) {
-                        let output = c.text.split_once('\n').map_or("", |(_, text)| text);
+                        let output = c
+                            .text
+                            .split_once('\n')
+                            .map_or(c.text.as_str(), |(_, text)| text);
                         let mut result = json!({"id":id,"kind":c.event.kind.name(),"ok":c.event.ok,"output":output});
                         if c.event.kind == Kind::Bash
                             && let Some(execution) = &c.event.execution
@@ -357,6 +360,31 @@ mod tests {
             execution: None,
         }
     }
+    #[test]
+    fn wait_preserves_lost_task_text_without_a_result_separator() {
+        let mut recovery = Recovery::default();
+        recovery
+            .observe(&serde_json::json!({
+                "background": {"id": "a1", "kind": "agent", "state": "started"}
+            }))
+            .unwrap();
+        let jobs = Jobs::new(TaskBook::resume(Limits::default(), &recovery).unwrap());
+        let waited = jobs
+            .wait(Some(vec!["a1".into()]), 1, &AtomicBool::new(false))
+            .unwrap();
+        let result = &waited["results"][0];
+        assert_eq!(result["id"], "a1");
+        assert!(result["ok"].is_null());
+        assert_eq!(
+            result["output"],
+            "[background agent a1 lost: process ended]"
+        );
+        let batch = jobs.commit(Via::Wait, &[1], true, 5, |_| Ok(())).unwrap();
+        assert_eq!(batch.deliveries.len(), 1);
+        assert_eq!(batch.deliveries[0].event.state, EventState::Lost);
+        assert_eq!(batch.output_bytes, Some(5));
+    }
+
     #[test]
     fn owned_mock_workers_queue_cancel_join_and_deliver_exactly_once() {
         let jobs = book();
