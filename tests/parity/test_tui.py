@@ -1069,6 +1069,7 @@ class TuiTest(unittest.TestCase):
             t.send("Original service prompt\r")
             t.expect("Original service answer")
             t.wait(lambda: len(old.read_bytes().splitlines()) == 2, "original committed")
+            t.wait(lambda: not t.shown("· turn "), "idle before provider selection")
             before = old.read_bytes()
             t.send("/model second/gpt-local\r")
             t.expect("Enter select")
@@ -1263,6 +1264,8 @@ class TuiTest(unittest.TestCase):
             config_before = (home / "config.toml").read_bytes()
             t.send("First prompt\r")
             t.expect("First answer")
+            # Text may be visible before the Step commits and End unlocks selection.
+            t.wait(lambda: not t.shown("· turn "), "idle before effort selection")
             before = log.read_bytes()
             t.send("/effort invalid\r")
             t.expect("Invalid effort")
