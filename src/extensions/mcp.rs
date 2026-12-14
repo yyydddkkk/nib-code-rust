@@ -21,6 +21,7 @@ use std::{
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 const MAX_PAGES: usize = 256;
 const MAX_VISIBLE: usize = 40;
+const MAX_VISIBLE_NAME: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -81,6 +82,11 @@ pub fn call_result(reply: &Value) -> Result<&Value, Error> {
     let result = checked(reply)?;
     if result["resultType"] == "input_required" {
         return Err(Error::UnsupportedServerInput);
+    }
+    if result.get("isError").is_some_and(|v| !v.is_boolean())
+        || result.get("content").is_some_and(|v| !v.is_array())
+    {
+        return Err(Error::InvalidResponse);
     }
     Ok(result)
 }
@@ -215,6 +221,7 @@ impl Listing {
     ) -> Result<Self, Error> {
         let mut list = Self::default();
         let mut count = 0;
+        let mut visible = 0;
         let mut cursors = HashSet::new();
         let mut cursor = None;
         for _ in 0..MAX_PAGES {
@@ -246,14 +253,16 @@ impl Listing {
                     continue;
                 }
                 let name = tool["name"].as_str().unwrap();
-                if list.tools.len() < MAX_VISIBLE {
+                // Never advertise a truncated name that could select another tool.
+                if visible < MAX_VISIBLE && name.len() <= MAX_VISIBLE_NAME {
+                    visible += 1;
                     let desc = tool["description"].as_str().unwrap_or_default();
                     let sig = signature(schema, order.input_schema.properties);
                     writeln!(
                         list.index,
                         "{}.{}({sig}) — {}",
                         server.id,
-                        compact(name, name.len()),
+                        compact(name, MAX_VISIBLE_NAME),
                         description(desc)
                     )
                     .unwrap();
@@ -265,8 +274,8 @@ impl Listing {
             }
             cursor = result["nextCursor"].as_str().map(str::to_owned);
             let Some(next) = &cursor else {
-                if list.tools.len() > MAX_VISIBLE {
-                    writeln!(list.index, "{}: {} tools omitted; use tools.mcp_schema(\"server.tool\") for full schemas.", server.id, list.tools.len()-MAX_VISIBLE).unwrap();
+                if list.tools.len() > visible {
+                    writeln!(list.index, "{}: {} tools omitted; use tools.mcp_schema(\"server.tool\") for full schemas.", server.id, list.tools.len()-visible).unwrap();
                 }
                 return Ok(list);
             };
@@ -654,6 +663,22 @@ mod tests {
             kind(&json!({"type":"null","enum":[1,2,3,4,5,6,7,8,9]})),
             "null"
         );
+    }
+
+    #[test]
+    fn long_names_are_lookup_only_not_truncated_aliases() {
+        let servers = [docs()];
+        let mut catalog = Catalog::new(&servers);
+        let name = "x".repeat(MAX_VISIBLE_NAME + 1);
+        let page = json!({"result":{"tools":[
+            {"name":name,"inputSchema":{}}, {"name":"visible","inputSchema":{}}
+        ]}})
+        .to_string();
+        catalog.refresh("docs", |_| Ok(&page)).unwrap();
+        let prompt = catalog.prompt("");
+        assert!(prompt.contains("docs.visible()"));
+        assert!(!prompt.contains("docs.x"));
+        assert!(catalog.schema(&format!("docs.{name}")).is_ok());
     }
 
     #[test]

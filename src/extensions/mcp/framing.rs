@@ -30,13 +30,24 @@ pub(super) fn decode(
         }
         if let Some(method) = v.get("method") {
             let method = method.as_str().ok_or(Error::InvalidJsonRpc)?;
-            if !v["id"].is_null() {
+            if v.get("result").is_some() || v.get("error").is_some() {
+                return Err(Error::InvalidJsonRpc);
+            }
+            if v.get("id").is_some() {
                 return Err(Error::UnsupportedServerRequest);
             }
             if method == "notifications/tools/list_changed" {
                 *dirty = true;
             }
-        } else if v["id"].as_i64() == Some(id) || (v["id"].is_null() && v["error"].is_object()) {
+            return Ok(());
+        }
+        let response_id = v.get("id").ok_or(Error::InvalidJsonRpc)?;
+        match (v.get("result"), v.get("error")) {
+            (Some(_), None) if !response_id.is_null() => {}
+            (None, Some(error)) if error["code"].as_i64().is_some() => {}
+            _ => return Err(Error::InvalidJsonRpc),
+        }
+        if response_id.as_i64() == Some(id) || response_id.is_null() {
             if reply.is_some() {
                 return Err(Error::InvalidJsonRpc);
             }

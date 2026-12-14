@@ -4,6 +4,8 @@ import base64
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
 import threading
 import unittest
@@ -21,6 +23,13 @@ class SessionMcp(unittest.TestCase):
         self.env.update(NIB_PROVIDER="chat_completions", CODEX_HOME=str(self.tmp / "codex"))
         self.posts = []
         self.redirect = False
+        self.legacy = False
+        self.sse = None  # default: only calls stream, with a change notification
+        self.paginate = False
+        self.cycle = False
+        self.stall = None
+        self.stalled = threading.Event()
+        self.disconnected = threading.Event()
         self.extra_content = []
         test = self
 
@@ -37,7 +46,24 @@ class SessionMcp(unittest.TestCase):
                     self.end_headers()
                     return
                 method = rpc["method"]
-                if method == "server/discover":
+                if method == test.stall:
+                    test.stalled.set()
+                    self.connection.settimeout(10)
+                    if not self.connection.recv(1):
+                        test.disconnected.set()
+                    return
+                status = 200
+                error = None
+                if method == "server/discover" and test.legacy:
+                    status = 400
+                    error = {"code": -32602, "message": "Initialize first"}
+                elif method == "initialize" and test.legacy:
+                    result = {"protocolVersion": "2025-11-25"}
+                elif method == "notifications/initialized" and test.legacy:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                elif method == "server/discover":
                     result = {"supportedVersions": ["2026-07-28"]}
                 elif method == "tools/list":
                     version = sum(r["method"] == method for _, _, r in test.posts)
@@ -46,20 +72,44 @@ class SessionMcp(unittest.TestCase):
                               "required": ["q"]}
                     result = {"tools": [{"name": "find", "description": "Search fixture.",
                                          "inputSchema": schema}]}
+                    if test.paginate:
+                        if rpc["params"].get("cursor") == "page2":
+                            result = {"tools": [{"name": "second", "inputSchema": {}}]}
+                            if test.cycle:
+                                result["nextCursor"] = "page2"
+                        else:
+                            result["tools"][0]["description"] += " Unneeded detail."
+                            result["nextCursor"] = "page2"
                 elif method == "tools/call":
+                    query = rpc["params"]["arguments"].get("q")
                     result = {"content": [{"type": "text", "text": "fixture answer"}, *test.extra_content],
                               "structuredContent": {"count": 42}}
+                    if query == "fail":
+                        result["isError"] = True
+                    elif query == "rpc":
+                        error = {"code": -32000, "message": "mock RPC failure"}
+                    elif query == "invalid":
+                        result["isError"] = "false"
                 else:
                     self.send_error(400)
                     return
-                body = json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "result": result})
+                reply = {"jsonrpc": "2.0", "id": rpc["id"]}
+                reply.update({"error": error} if error else {"result": result})
+                if method == "tools/call" and query == "both":
+                    reply["error"] = {"code": -32000, "message": "ambiguous"}
+                body = json.dumps(reply)
                 media = "application/json"
-                if method == "tools/call":
+                if test.sse is None and method == "tools/call":
                     media = "text/event-stream"
                     notice = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
                     body = f"data: {json.dumps(notice)}\n\ndata: {body}\n\n"
+                elif test.sse and status == 200:
+                    media = "text/event-stream; charset=utf-8"
+                    body = f": keep alive\r\n\r\nevent: message\r\ndata: {body}\r\n\r\n"
                 data = body.encode()
-                self.send_response(200)
+                self.send_response(status)
+                if method == "initialize":
+                    self.send_header("Mcp-Session-Id", "mock-session")
                 self.send_header("Content-Type", media)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -159,6 +209,133 @@ class SessionMcp(unittest.TestCase):
         self.assertEqual(json.loads(replay.stdout)["matched"], 1)
         self.assertEqual(self.posts, [])
         self.assertFalse(stored.exists())
+
+    def test_http_json_sse_and_legacy(self):
+        self.env["NIB_MCP_HTTP"] = self.url
+        self.paginate = True
+        for legacy in (False, True):
+            for sse in (False, True):
+                with self.subTest(legacy=legacy, sse=sse):
+                    self.legacy, self.sse = legacy, sse
+                    self.posts.clear()
+                    self.requests.clear()
+                    _, values = self.run_js("""
+                        const call = q => tools.mcp("docs.find", {q});
+                        [await tools.mcp_schema("docs.second"), await call("hello"),
+                         await call("fail"), await call("rpc"), await call("again")]
+                    """)
+                    system = self.requests[0][2]["messages"][0]["content"]
+                    self.assertIn("docs.find(q: string) — Search fixture.", system)
+                    self.assertIn("docs.second()", system)
+                    self.assertNotIn("Unneeded detail", system)
+                    success = {"ok": True, "content": "fixture answer",
+                               "structured": {"count": 42}, "error": None}
+                    self.assertEqual(values, [{}, success,
+                        dict(success, ok=False, error="fixture answer"),
+                        {"ok": False, "content": "", "error": "mock RPC failure"}, success])
+                    start = ["server/discover"]
+                    if legacy:
+                        start += ["initialize", "notifications/initialized"]
+                    self.assertEqual([r["method"] for _, _, r in self.posts],
+                                     start + ["tools/list"] * 2 + start + ["tools/call"] * 4)
+                    self.assertEqual(self.posts[len(start)+1][2]["params"]["cursor"], "page2")
+                    for path, headers, rpc in self.posts:
+                        self.assertEqual(path, "/mcp?fixture=1")
+                        self.assertNotIn("Authorization", headers)
+                        self.assertNotIn("Cookie", headers)
+                        method = rpc["method"]
+                        if legacy and method != "server/discover":
+                            self.assertNotIn("_meta", rpc["params"])
+                            self.assertNotIn("Mcp-Method", headers)
+                            self.assertNotIn("Mcp-Param-Query", headers)
+                            self.assertEqual(headers["Mcp-Protocol-Version"], "2025-11-25")
+                            if method == "initialize":
+                                self.assertEqual(rpc["params"]["capabilities"], {})
+                                self.assertNotIn("Mcp-Session-Id", headers)
+                            else:
+                                self.assertEqual(headers["Mcp-Session-Id"], "mock-session")
+                            if method == "notifications/initialized":
+                                self.assertNotIn("id", rpc)
+                        else:
+                            self.assertNotIn("Mcp-Session-Id", headers)
+                            self.assertEqual(headers["Mcp-Method"], method)
+                            meta = rpc["params"]["_meta"]
+                            self.assertEqual(meta["io.modelcontextprotocol/protocolVersion"],
+                                             "2026-07-28")
+                            if method == "tools/call":
+                                self.assertEqual(headers["Mcp-Name"], "find")
+                                self.assertEqual(headers["Mcp-Param-Query"],
+                                                 rpc["params"]["arguments"]["q"])
+
+    def test_malformed_replies_are_not_tool_success(self):
+        self.env["NIB_MCP_HTTP"] = self.url
+        for self.sse in (False, True):
+            with self.subTest(sse=self.sse):
+                self.requests.clear()
+                _, values = self.run_js("""
+                    const call = q => tools.mcp("docs.find", {q});
+                    [await call("both"), await call("invalid"), await call("ok")]
+                """)
+                self.assertEqual(values[:2], [
+                    {"ok": False, "content": "", "error": "InvalidJsonRpc"},
+                    {"ok": False, "content": "", "error": "InvalidResponse"}])
+                self.assertTrue(values[2]["ok"])
+
+    def test_list_changed_refreshes_all_pages_and_cached_miss_retries_once(self):
+        self.env["NIB_MCP_HTTP"] = self.url
+        self.paginate = True
+        _, values = self.run_js("""
+            const find = async () => (await tools.mcp_schema("docs.find")).title;
+            const before = await find();
+            await tools.mcp("docs.find", {q:"change"});
+            [before, await find(), await tools.mcp_schema("docs.second"),
+             await tools.mcp_schema("docs.missing"), await find()]
+        """)
+        self.assertEqual(values, ["version 1", "version 3", {},
+                          {"ok": False, "content": "", "error": "UnknownTool"}, "version 5"])
+        self.assertEqual([r["params"].get("cursor") for _, _, r in self.posts
+                          if r["method"] == "tools/list"], [None, "page2"] * 3)
+
+    def test_repeated_cursor_never_publishes_partial_catalog(self):
+        self.env["NIB_MCP_HTTP"] = self.url
+        self.paginate = self.cycle = True
+        _, failure = self.run_js('await tools.mcp("docs.find", {q:"never"})')
+        self.assertEqual(failure["error"], "RepeatedCursor")
+        system = self.requests[0][2]["messages"][0]["content"]
+        self.assertIn("docs: failed: RepeatedCursor", system)
+        self.assertNotIn("docs.find(", system)
+        self.assertEqual([r["method"] for _, _, r in self.posts],
+                         ["server/discover", "tools/list", "tools/list"] * 2)
+
+    def test_prompt_timeout_drops_stalled_listing(self):
+        self.env["NIB_MCP_HTTP"] = self.url
+        self.stall = "tools/list"
+        self.replies.append(test_loop.answer("done"))
+        result = self.invoke("ask", "--json", "Search fixture")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.disconnected.wait(1))
+        self.assertIn("docs: failed: Timeout", self.requests[0][2]["messages"][0]["content"])
+
+    @unittest.skipUnless(os.name == "posix", "SIGINT")
+    def test_interrupt_drops_live_call(self):
+        self.env["NIB_MCP_HTTP"] = self.url
+        self.stall = "tools/call"
+        self.replies.append(test_loop.run_call('await tools.mcp("docs.find", {q:"stall"})'))
+        process = subprocess.Popen([str(test_loop.BIN), "ask", "--json", "Search fixture"],
+                                   cwd=self.cwd, env=self.env, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.assertTrue(self.stalled.wait(5))
+            process.send_signal(signal.SIGINT)
+            out, err = process.communicate(timeout=5)
+            self.assertTrue(self.disconnected.wait(1))
+            self.assertNotEqual(process.returncode, 0, out + err)
+            self.assertIn("canceled", out.lower(), out + err)
+            self.assertEqual(len(self.requests), 1)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
 
     def test_reject_redirect(self):
         self.redirect = True

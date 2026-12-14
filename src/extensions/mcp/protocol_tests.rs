@@ -198,6 +198,35 @@ fn invalid_discovery_never_publishes_a_catalog() {
 }
 
 #[test]
+fn malformed_http_errors_do_not_trigger_legacy_negotiation() {
+    let servers = [server(true)];
+    for body in [
+        json!({"jsonrpc":"2.0","id":1}),
+        json!({"jsonrpc":"2.0","id":1,"error":null}),
+        json!({"jsonrpc":"2.0","id":1,"error":{"code":"-32602","message":"bad"}}),
+        json!({"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":false}}),
+        json!({"jsonrpc":"2.0","error":{"code":-32602,"message":"missing id"}}),
+        json!({"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32602,"message":"both"}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"unexpected","result":{}}),
+    ] {
+        let mut client = Client::new(&servers, |req| {
+            assert!(req.fresh);
+            Ok(http(400, "application/json", body.to_string(), None))
+        });
+        assert_eq!(client.refresh("docs"), Err(Error::InvalidJsonRpc), "{body}");
+    }
+}
+
+#[test]
+fn http_failure_status_cannot_publish_a_successful_result() {
+    let servers = [server(true)];
+    let mut client = Client::new(&servers, |_| {
+        Ok(http(500, "application/json", modern(1), None))
+    });
+    assert_eq!(client.refresh("docs"), Err(Error::InvalidResponse));
+}
+
+#[test]
 fn disabled_servers_never_exchange() {
     let mut servers = [server(false)];
     servers[0].enabled = false;

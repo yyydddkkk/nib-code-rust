@@ -16,10 +16,13 @@ use std::{
         Mutex, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tower_service::Service;
 
+// One budget per operation, including negotiation, all pages and cache contention.
+const PROMPT_BUDGET: Duration = Duration::from_secs(3);
+const INVOKE_BUDGET: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(10);
 type Exchange<'a> = dyn FnMut(Request<'_>) -> Result<Response, Error> + 'a;
 
@@ -82,8 +85,10 @@ impl SessionMcp {
     }
 
     pub fn prompt(&self, base: &str) -> String {
-        self.with_client(&AtomicBool::new(false), |client| client.prompt(base))
-            .unwrap_or_else(|_| base.to_owned())
+        self.with_client(&AtomicBool::new(false), PROMPT_BUDGET, |client| {
+            client.prompt(base)
+        })
+        .unwrap_or_else(|_| base.to_owned())
     }
 
     pub fn invoke(&self, name: &str, args: Value, cancel: &AtomicBool) -> Result<Value> {
@@ -108,28 +113,45 @@ impl SessionMcp {
             _ => bail!("Unknown MCP operation"),
         };
         let target = target.context("expected a server.tool name")?;
-        split(target)?;
-        let result = self.with_client(cancel, |client| match arguments {
-            None => client.schema(target).cloned(),
-            Some(args) => client.call(target, args),
+        let (server, _) = split(target)?;
+        let (result, message) = self.with_client(cancel, INVOKE_BUDGET, |client| {
+            let result = match arguments {
+                None => client.schema(target).cloned(),
+                Some(args) => client.call(target, args),
+            };
+            (result, client.take_error_message(server))
         })?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Canceled.into());
+        }
         match result {
             Ok(value) if arguments.is_some() => Ok(mapped(value, attach)),
             Ok(value) => Ok(value),
             Err(Error::Canceled) => Err(Error::Canceled.into()),
-            Err(error) => Ok(json!({"ok":false,"content":"","error":error.to_string()})),
+            Err(error) => {
+                let detail = match (error, message) {
+                    (Error::ServerError, Some(message)) => message,
+                    _ => error.to_string(),
+                };
+                Ok(json!({"ok":false,"content":"","error":detail}))
+            }
         }
     }
 
     fn with_client<T: Send>(
         &self,
         cancel: &AtomicBool,
+        budget: Duration,
         run: impl FnOnce(&mut Client<'_, &mut Exchange<'_>>) -> T + Send,
     ) -> Result<T> {
+        let deadline = Instant::now() + budget;
         let work = || {
             let mut cache = loop {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Error::Canceled.into());
+                }
+                if Instant::now() >= deadline {
+                    return Err(Error::Timeout.into());
                 }
                 match self.cache.try_lock() {
                     Ok(cache) => break cache,
@@ -141,7 +163,12 @@ impl SessionMcp {
                 .enable_all()
                 .build()?;
             let mut https = self.connector.clone();
-            let mut exchange = |request: Request<'_>| {
+            let mut exchange = |mut request: Request<'_>| {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                request.timeout_ms = request.timeout_ms.min(remaining.as_millis() as u64);
+                if request.timeout_ms == 0 {
+                    return Err(Error::Timeout);
+                }
                 let connect = |uri| {
                     let connection = https.call(uri);
                     async move { connection.await.map(TokioIo::new).map_err(io::Error::other) }

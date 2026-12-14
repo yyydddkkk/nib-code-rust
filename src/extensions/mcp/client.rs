@@ -62,7 +62,14 @@ impl<'a, E: FnMut(Request<'_>) -> Result<Response, Error>> Client<'a, E> {
                 state.dirty = false;
             }
             let page = state.send(&mut self.exchange, Method::List(cursor))?;
-            Ok(page.ok_or(Error::MissingReply)?.raw)
+            let page = page.ok_or(Error::MissingReply)?;
+            if let Some(cursor) = checked(&page.value)?.get("nextCursor")
+                && !cursor.is_string()
+                && !cursor.is_null()
+            {
+                return Err(Error::InvalidToolList);
+            }
+            Ok(page.raw)
         })
     }
 
@@ -91,6 +98,12 @@ impl<'a, E: FnMut(Request<'_>) -> Result<Response, Error>> Client<'a, E> {
             self.refresh(id)?;
         }
         self.catalog.schema(target)
+    }
+
+    pub(super) fn take_error_message(&mut self, id: &str) -> Option<String> {
+        self.states[self.catalog.position(id).ok()?]
+            .last_error
+            .take()
     }
 
     pub fn call(&mut self, target: &str, arguments: &Value) -> Result<Value, Error> {
@@ -160,6 +173,7 @@ struct State {
     dirty: bool,
     version: &'static str,
     session: Option<String>,
+    last_error: Option<String>,
     fresh: bool,
 }
 
@@ -173,6 +187,7 @@ impl State {
             dirty: false,
             version: PROTOCOL_VERSION,
             session: None,
+            last_error: None,
             fresh: true,
         }
     }
@@ -241,6 +256,7 @@ impl State {
         exchange: &mut impl FnMut(Request<'_>) -> Result<Response, Error>,
         method: Method<'_>,
     ) -> Result<Option<Reply>, Error> {
+        self.last_error = None;
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(Error::LimitExceeded)?;
         let http = self.http;
@@ -295,6 +311,7 @@ impl State {
         notification: bool,
     ) -> Result<Option<Reply>, Error> {
         let http = self.http;
+        let mut failed_status = false;
         let (body, format, fallback) = match response {
             Response::Lines(body) if !http => {
                 if notification && body.is_empty() {
@@ -322,6 +339,10 @@ impl State {
                 if notification && status == 202 {
                     return Ok(None);
                 }
+                if notification {
+                    return Err(Error::InvalidResponse);
+                }
+                failed_status = !(200..300).contains(&status);
                 let fallback = probe && (400..500).contains(&status);
                 let media = content_type.split(';').next().unwrap_or_default().trim();
                 let format = if media.eq_ignore_ascii_case("application/json") {
@@ -337,22 +358,23 @@ impl State {
             }
             _ => return Err(Error::InvalidResponse),
         };
-        let tolerate_invalid = http && fallback && matches!(format, Format::Json);
-        let reply = match decode(&body, format, id, &mut self.dirty) {
-            Err(Error::InvalidJsonRpc | Error::MissingReply) if tolerate_invalid => {
-                return Ok(None);
-            }
-            other => other?,
-        };
+        let reply = decode(&body, format, id, &mut self.dirty)?;
+        if failed_status && reply.value.get("result").is_some() {
+            return Err(Error::InvalidResponse);
+        }
         if probe {
             match reply.value["error"]["code"].as_i64() {
                 Some(-32022) => return Err(Error::UnsupportedProtocolVersion),
                 Some(-32020 | -32021) => return Err(Error::ModernProtocolError),
                 _ => {}
             }
-            if fallback && !reply.value["result"].is_object() {
+        }
+        if let Some(error) = reply.value.get("error") {
+            let message = error["message"].as_str().ok_or(Error::InvalidJsonRpc)?;
+            if probe && fallback {
                 return Ok(None);
             }
+            self.last_error = Some(message.to_owned());
         }
         Ok(Some(reply))
     }
