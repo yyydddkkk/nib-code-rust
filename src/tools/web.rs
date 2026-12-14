@@ -1,8 +1,11 @@
 //! Single-origin HTTP/1 GET. Session workers use a fixed, explicitly granted
 //! endpoint; no provider authentication, cookie store or proxy is inherited.
+mod compression;
+
 use super::html;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
+use compression::Encoding;
 use http::{Request, header};
 use http_body_util::{BodyExt, Empty};
 use hyper::{body::Body, client::conn::http1};
@@ -162,7 +165,7 @@ where
             )
             .header(header::ACCEPT, ACCEPT)
             .header(header::USER_AGENT, "Mozilla/5.0 (compatible; nib)")
-            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::ACCEPT_ENCODING, "gzip, deflate")
             .body(Empty::<Bytes>::new())?;
         let hop = tokio::select! {
             biased;
@@ -172,7 +175,7 @@ where
                     sleep(Duration::from_millis(50).min(timeout.saturating_sub(start.elapsed()))).await;
                 }
             } => return err,
-            result = async { exchange(connect().await?, request).await } => result?,
+            result = async { exchange(connect().await?, request, &check).await } => result?,
         };
         match hop {
             Hop::Redirect(location) => {
@@ -213,6 +216,7 @@ enum Hop {
 async fn exchange(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     request: Request<Empty<Bytes>>,
+    check: &impl Fn() -> Result<()>,
 ) -> Result<Hop> {
     let (mut sender, connection) = http1::Builder::new()
         .max_buf_size(32 * 1024)
@@ -230,12 +234,7 @@ async fn exchange(
             ensure!(location.len() <= MAX_URL, "redirect too long");
             return Ok(Hop::Redirect(location.to_owned()));
         }
-        for encoding in headers.get_all(header::CONTENT_ENCODING) {
-            ensure!(
-                encoding.as_bytes().eq_ignore_ascii_case(b"identity"),
-                "unsupported content encoding"
-            );
-        }
+        let encoding = Encoding::parse(headers)?;
         let content_type = headers
             .get(header::CONTENT_TYPE)
             .map(|v| v.to_str())
@@ -249,11 +248,12 @@ async fn exchange(
         ensure!(minimum <= MAX_BODY as u64, "response exceeds 5 MB");
         let mut body = Vec::with_capacity(minimum as usize);
         while let Some(frame) = incoming.frame().await {
+            check()?;
             if let Ok(data) = frame?.into_data() {
-                ensure!(data.len() <= MAX_BODY - body.len(), "response exceeds 5 MB");
-                body.extend_from_slice(&data);
+                compression::append(&mut body, &data)?;
             }
         }
+        let body = encoding.decode(body, check)?;
         Ok(Hop::Body {
             status,
             content_type,

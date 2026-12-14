@@ -63,6 +63,7 @@ async fn run(raw: bool, replies: Vec<Vec<u8>>) -> Result<Page> {
             assert!(req.contains(
                 "accept: text/markdown, text/plain;q=0.9, text/html;q=0.8, */*;q=0.5\r\n"
             ));
+            assert!(req.contains("accept-encoding: gzip, deflate\r\n"));
             assert!(req.contains("user-agent: Mozilla/5.0 (compatible; nib)\r\n"));
             assert!(!req.contains("authorization:") && !req.contains("cookie:"));
             stream.write_all(&reply).await.unwrap();
@@ -277,6 +278,120 @@ async fn chunked_body_limit() {
     reply.extend_from_slice(b"\r\n0\r\n\r\n");
     assert_eq!(
         run(false, vec![reply]).await.unwrap_err().to_string(),
+        "response exceeds 5 MB"
+    );
+}
+
+fn compressed(gzip: bool, input: &[u8]) -> Vec<u8> {
+    use flate2::{
+        Compression,
+        read::{GzEncoder, ZlibEncoder},
+    };
+    use std::io::Read;
+
+    let mut encoded = Vec::new();
+    if gzip {
+        GzEncoder::new(input, Compression::fast())
+            .read_to_end(&mut encoded)
+            .unwrap();
+    } else {
+        ZlibEncoder::new(input, Compression::fast())
+            .read_to_end(&mut encoded)
+            .unwrap();
+    }
+    encoded
+}
+
+#[test]
+fn validates_complete_streams_in_memory() {
+    for gzip in [true, false] {
+        let decode = |body| {
+            let encoding = if gzip {
+                Encoding::Gzip
+            } else {
+                Encoding::Deflate
+            };
+            encoding.decode(body, &|| Ok(()))
+        };
+        let valid = compressed(gzip, b"hello");
+        assert_eq!(decode(valid.clone()).unwrap(), b"hello");
+        assert_eq!(decode(compressed(gzip, b"")).unwrap(), b"");
+        for end in 0..valid.len() {
+            assert!(
+                decode(valid[..end].to_vec()).is_err(),
+                "accepted prefix {end}"
+            );
+        }
+        let mut corrupt = valid.clone();
+        let checksum = corrupt.len() - if gzip { 8 } else { 4 };
+        corrupt[checksum] ^= 1;
+        assert!(decode(corrupt).is_err());
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert!(decode(trailing).is_err());
+        let joined = decode(valid.repeat(2));
+        if gzip {
+            assert_eq!(joined.unwrap(), b"hellohello");
+        } else {
+            assert!(joined.is_err());
+        }
+    }
+}
+
+#[test]
+fn decoded_boundary_and_interrupts() {
+    use std::cell::Cell;
+    for gzip in [true, false] {
+        let encoding = || {
+            if gzip {
+                Encoding::Gzip
+            } else {
+                Encoding::Deflate
+            }
+        };
+        let data = vec![b'a'; MAX_BODY];
+        let body = compressed(gzip, &data);
+        for message in ["canceled", "timed out after 1 ms"] {
+            let checks = Cell::new(0);
+            let result = encoding().decode(body.clone(), &|| {
+                checks.set(checks.get() + 1);
+                ensure!(checks.get() < 4, "{message}");
+                Ok(())
+            });
+            assert_eq!(result.unwrap_err().to_string(), message);
+        }
+        assert_eq!(encoding().decode(body, &|| Ok(())).unwrap(), data);
+        let over = compressed(gzip, &vec![b'a'; MAX_BODY + 1]);
+        assert_eq!(
+            encoding().decode(over, &|| Ok(())).unwrap_err().to_string(),
+            "response exceeds 5 MB"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_stacked_encodings_and_oversized_wire_before_decoding() {
+    for header in [
+        "gzip, deflate",
+        "gzip\r\nContent-Encoding: identity",
+        "identity\r\nContent-Encoding: gzip",
+        "zstd",
+    ] {
+        let reply = response(&format!("Content-Encoding: {header}\r\n"), b"text");
+        assert_eq!(
+            run(false, vec![reply]).await.unwrap_err().to_string(),
+            "unsupported content encoding"
+        );
+    }
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+        MAX_BODY + 1
+    );
+    assert_eq!(
+        run(false, vec![reply.into_bytes()])
+            .await
+            .unwrap_err()
+            .to_string(),
         "response exceeds 5 MB"
     );
 }
