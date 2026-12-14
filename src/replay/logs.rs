@@ -23,7 +23,15 @@ pub(super) struct Run {
     pub remaining_steps: Option<u64>,
     pub recording_id: Option<String>,
     pub full_output: Option<String>,
-    background: Option<String>,
+    origin: Origin,
+}
+
+// Old logs can carry a keyed background_run without a RunResult. An explicit
+// foreground result, however, owns its output even when it carries Inbox text.
+enum Origin {
+    Legacy,
+    Foreground,
+    Background(String),
 }
 
 fn string(v: &Value, k: &str) -> Option<String> {
@@ -39,25 +47,27 @@ fn rows(data: &str) -> impl Iterator<Item = Result<Value>> + '_ {
         .map(|s| Ok(serde_json::from_str(s)?))
 }
 
-fn completion(runs: &mut BTreeMap<Key, Run>, event: &Value, c: &Value) -> Result<()> {
-    if event["state"].as_str().is_some_and(|s| s != "finished") || c.is_null() {
+fn completion(runs: &mut BTreeMap<Key, Run>, id: Option<&str>, c: &Value) -> Result<()> {
+    if c.is_null() {
         return Ok(());
     }
     let key = Key(nat(&c["step"])?, nat(&c["run_index"])?);
-    if let Some(run) = runs.get_mut(&key) {
-        if let (Some(want), Some(actual)) = (
-            &run.background,
-            event["id"].as_str().or(event["background_id"].as_str()),
-        ) && want != actual
-        {
-            return Ok(());
-        }
-        run.expected = string(c, "output");
-        run.summary = string(c, "completion_summary");
-        run.remaining_steps = None;
-        if let Some(reference) = c["source_reference"].as_bool() {
-            run.source_reference = reference;
-        }
+    let Some(run) = runs.get_mut(&key) else {
+        return Ok(());
+    };
+    // IDs can be reused. Keep the registration on the original key even
+    // after a completion: a subsequent receipt updates that Run, never the
+    // next registration with the same ID.
+    match &run.origin {
+        Origin::Foreground => return Ok(()),
+        Origin::Background(want) if id.is_some_and(|actual| actual != want) => return Ok(()),
+        _ => {}
+    }
+    run.expected = Some(string(c, "output").context("InvalidReplayLog")?);
+    run.summary = string(c, "completion_summary");
+    run.remaining_steps = None;
+    if let Some(reference) = c["source_reference"].as_bool() {
+        run.source_reference = reference;
     }
     Ok(())
 }
@@ -94,11 +104,10 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
         }
         ensure!(!torn, "InvalidReplayLog");
         if !row["background"].is_null() {
-            completion(
-                &mut runs,
-                &row["background"],
-                &row["background"]["completion"],
-            )?;
+            let event = &row["background"];
+            if event["state"].is_null() || event["state"] == "finished" {
+                completion(&mut runs, event["id"].as_str(), &event["completion"])?;
+            }
             continue;
         }
         if [
@@ -142,7 +151,11 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
         }
         for (m, msg) in messages.iter().enumerate() {
             if row["deliveries"].is_null() {
-                completion(&mut runs, msg, &msg["background_run"])?;
+                completion(
+                    &mut runs,
+                    msg["background_id"].as_str(),
+                    &msg["background_run"],
+                )?;
             }
             if msg["role"] != "assistant" {
                 continue;
@@ -187,24 +200,25 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
                     remaining_steps: None,
                     recording_id: None,
                     full_output: None,
-                    background: None,
+                    origin: Origin::Legacy,
                 };
                 if let Some(result) = row["run_results"]
                     .as_array()
                     .and_then(|a| a.iter().find(|r| r["tool_call_id"] == id))
                 {
-                    run.background = string(result, "background_id");
                     run.summary = string(result, "completion_summary");
                     run.hook_payload = string(result, "hook_payload");
                     run.remaining_steps = result["remaining_steps"].as_u64();
                     run.recording_id = string(result, "rust_recording_id");
                     run.full_output = string(result, "full_output");
-                    if run.background.is_some() {
+                    run.origin = Origin::Foreground;
+                    if let Some(id) = string(result, "background_id") {
+                        run.origin = Origin::Background(id);
                         expected = None;
                     } else if let Some(own) = string(result, "output") {
                         expected = Some(own);
                     } else if folded
-                        && row["deliveries"].is_null()
+                        && row.get("deliveries").is_none()
                         && let (Some(text), Some(n)) =
                             (&mut expected, result["output_bytes"].as_u64())
                     {
@@ -215,9 +229,14 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
                 runs.insert(key, run);
             }
         }
-        if let Some(deliveries) = row["deliveries"].as_array() {
+        if !row["deliveries"].is_null() {
+            let deliveries = row["deliveries"].as_array().context("InvalidReplayLog")?;
             for d in deliveries {
-                completion(&mut runs, &d["event"], &d["event"]["completion"])?;
+                let event = &d["event"];
+                if event["state"] == "finished" && event["kind"] == "run" {
+                    let id = event["id"].as_str().context("InvalidReplayLog")?;
+                    completion(&mut runs, Some(id), &event["completion"])?;
+                }
             }
         }
     }

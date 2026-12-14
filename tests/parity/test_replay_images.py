@@ -30,6 +30,17 @@ def meta(step=1, run=0, **extra):
     return {"step": step, "run": run, "meta": {"start_ms_epoch": 1700000000123, "end": "ok", **extra}}
 
 
+def finished(step, output, ident="r1", index=0, **fields):
+    return {"kind": "run", "state": "finished", "id": ident, "ok": True,
+            "completion": {"step": step, "run_index": index, "output": output,
+                           "ok": True, "run_ms": 1, "tool_bytes": 0, "calls": [],
+                           "calls_omitted": 0, "changes": [], **fields}}
+
+
+def receipt(event, via="wait"):
+    return {"via": via, "event": event, "output_bytes": len(event["completion"]["output"].encode())}
+
+
 class Replay(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -62,6 +73,91 @@ class Replay(unittest.TestCase):
         report = json.loads(self.command(*args, "--json").stdout)
         self.assertEqual(before, {p: p.read_bytes() for p in self.sessions.iterdir()})
         return report
+
+    def test_reused_background_id_and_repeated_receipts_across_compaction(self):
+        first = finished(1, "first")
+        second = finished(2, "summary\nsecond", completion_summary="summary")
+        registration = {"tool_call_id": "r", "background_id": "r1", "remaining_steps": 1}
+        rows = [
+            {"messages": [{"role": "system", "content": "synthetic"},
+                          assistant("0"), tool("inherited")],
+             "forked_from": {"session": "parent", "message_count": 3}},
+            {"from": 3, "messages": [assistant('console.log("first")'), tool("registered")],
+             "run_results": [registration]},
+            {"background": first},
+            {"from": 5, "messages": [assistant('console.log("second")'), tool("registered")],
+             "run_results": [registration], "deliveries": [receipt(first), receipt(first)]},
+            # A replacement changes history length but neither adds Steps nor delivers.
+            {"from": 1, "messages": [assistant("0"), tool("retained")],
+             "deliveries": [receipt(finished(1, "replacement")), receipt(second)]},
+            {"from": 3, "messages": [{"role": "user", "source": "background",
+                                       "background_id": "r1", "background_run": second["completion"]}],
+             "deliveries": []},
+            {"background": dict(second, state="lost")},
+            {"from": 4, "messages": [], "deliveries": [receipt(finished(2, "wrong", "r2"))]},
+        ]
+        calls = [meta(2), meta(1)]
+        self.write(rows, calls)
+        with self.main.open("a") as log:
+            log.write(json.dumps({"background": second}))  # uncommitted
+        pending = self.replay("--all")
+        self.assertEqual((pending["total"], pending["matched"], pending["undetermined"]),
+                         (2, 1, 1), pending)
+        self.assertTrue(self.replay("--run", "2:0")["incomplete"])
+
+        rows.extend([
+            {"background": finished(2, "earlier")},
+            {"from": 4, "messages": [assistant('console.log("own")'), tool("own\nInbox: second")],
+             "run_results": [{"tool_call_id": "r", "output": "own"}],
+             "deliveries": [receipt(second, "fold"), receipt(first, "fold")]},
+            {"from": 6, "messages": [], "deliveries": [
+                receipt(second), receipt(finished(2, "stale", "r2")),
+                receipt(finished(3, "not the foreground output"))]},
+        ])
+        self.write(rows, calls + [meta(3)])
+        report = self.replay("--all")
+        self.assertEqual((report["total"], report["matched"]), (3, 3), report)
+        self.assertEqual([(r["run"], r["output"]) for r in report["reports"]],
+                         [("2:0", "summary\nsecond"), ("1:0", "first"), ("3:0", "own")])
+        self.assertEqual(self.replay("--run", "2:0"), report["reports"][0])
+
+    def test_recovered_legacy_completion_uses_background_id_and_run_index(self):
+        msg = assistant('console.log("own")')
+        msg["tool_calls"].extend(assistant('console.log("done")', "other")["tool_calls"])
+        rows = [
+            {"messages": [{"role": "system", "content": "synthetic"}],
+             "tuning": {"delivery": "tool"}},
+            {"from": 1, "messages": [msg, tool("own\nInbox"), tool("registered", "other")],
+             "run_results": [{"tool_call_id": "r", "output_bytes": 3},
+                             {"tool_call_id": "other", "background_id": "r7"}]},
+        ]
+        self.write(rows, [meta(run=1), meta()])
+        legacy = {"role": "user", "source": "background", "background_id": "r7",
+                  "background_run": finished(1, "done", "r7", 1)["completion"]}
+        with self.main.open("a") as log:
+            log.write('{"torn":\n')
+            for row in [
+                {"repair": True},
+                {"from": 4, "messages": [legacy]},
+                {"background": {"kind": "run", "id": "r7", "state": "finished"}},
+                {"from": 5, "messages": [dict(legacy, id="r7", background_id="r8",
+                                               background_run=finished(1, "wrong", index=1)["completion"])]},
+            ]:
+                log.write(json.dumps(row) + "\n")
+        report = self.replay("--all")
+        self.assertEqual((report["total"], report["matched"]), (2, 2), report)
+
+    def test_background_recovery_discards_only_uncommitted_utf8_tails(self):
+        self.write([{"messages": [assistant('console.log("完成")'), tool("registered")],
+                     "run_results": [{"tool_call_id": "r", "background_id": "r1"}]},
+                    {"background": finished(1, "完成")}], [meta()])
+        for path in (self.main, self.calls):
+            with path.open("ab") as log:
+                log.write('{"partial":"完'.encode()[:-1])
+        self.assertTrue(self.replay("--run", "1:0")["match"])
+        with self.calls.open("ab") as log:
+            log.write(b'"}\n')
+        self.command("--all", ok=False)
 
     def test_race_and_global_indices_without_effects(self):
         code = 'const a=tools.read({path:"sample",limit:1}).then(()=>console.log("first")); const b=tools.write({path:"never-created",content:"fixture"}).then(()=>console.log("second")); await Promise.all([a,b]); console.log("done");'

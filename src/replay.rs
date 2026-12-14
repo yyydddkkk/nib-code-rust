@@ -76,13 +76,22 @@ impl Options {
     }
 }
 
-fn read(path: &Path, limit: usize) -> Result<String> {
+fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     ensure!(path.metadata()?.is_file(), "expected regular replay file");
     let f = File::open(path)?;
     ensure!(f.metadata()?.is_file(), "expected regular replay file");
     let mut bytes = Vec::new();
     f.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= limit, "replay input exceeds byte limit");
+    Ok(bytes)
+}
+
+fn read_log(path: &Path) -> Result<String> {
+    let mut bytes = read(path, MAX_LOG)?;
+    // A crash can split a UTF-8 code point. Apply the JSONL commit boundary
+    // before decoding, without relaxing UTF-8 checks on records or scripts.
+    let committed = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    bytes.truncate(committed);
     Ok(String::from_utf8(bytes)?)
 }
 
@@ -265,15 +274,17 @@ pub fn cli(args: &[String], home: &Path) -> Result<()> {
     let opt = Options::parse(args)?;
     let dir = home.join("sessions");
     let outputs = dir.join(format!("{}.outputs", opt.id));
-    let runs = logs::load_main(&read(&dir.join(format!("{}.jsonl", opt.id)), MAX_LOG)?)?;
+    let runs = logs::load_main(&read_log(&dir.join(format!("{}.jsonl", opt.id)))?)?;
     let records = logs::load_calls(
-        &read(&dir.join(format!("{}.calls.jsonl", opt.id)), MAX_LOG)
+        &read_log(&dir.join(format!("{}.calls.jsonl", opt.id)))
             .context("ReplayMetadataNotFound")?,
     )?;
     let script = opt
         .script
         .as_deref()
         .map(|p| read(p, MAX_SCRIPT))
+        .transpose()?
+        .map(String::from_utf8)
         .transpose()?;
     if let Some(key) = opt.key {
         let run = runs.get(&key).context("ReplayRunNotFound")?;
