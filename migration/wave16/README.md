@@ -58,6 +58,17 @@ Do not change the acceptance ledger or remove exclusions to make a gate pass.
   11, tui 35, cli_release 40 and test_ci 9 passed. These are test executions,
   not distinct reference assertions. No live model, release or cutover.
 
+## Follow-up integration (Waves 17–18)
+
+| Finding | Change and evidence | Remaining boundary |
+| --- | --- | --- |
+| BG16-12 | `9d70d1a`: retry with JSON correction, separate Codex instructions, cumulative usage and redacted 512-byte UTF-8 diagnostics. See `ToolFreeQueries` retry and exhaustion tests. | No general schema validator or live service testing. |
+| EX-01 | `26983e8`: standalone server order survives parsing and Session freezing; `test_standalone_mcp_header_preserves_declaration_order` checks mixed switches. | Not runtime server discovery. |
+| EX-05 | `51f66ff`: cursor-aware native skill completion, Enter/Tab insertion and scrolling in PTY tests. | Plugin skill completion is separate. |
+| BG16-11 | `ad0ea8e`: own-child `resume` and legacy `id`, conflicts, admission and parent binding checks. The integrated host distinguishes busy reservations by error type, not message text. | Tool-free only; unclaimed results still block reuse. |
+| EX-04 | `f948afa`: explicit expansion and authorized read guidance. `test_indexed_skill_reads_obey_workspace_roots` covers both permitted and denied reads. | No additional workspace rights or plugin execution. |
+| REL-19 | `698b8d6`: `scripts/bench_record.py` pairs isolated Rust Sessions, validates output and sidecars, and omits warmups. | Instrumentation only, not a matched Zig/Release performance comparison. |
+
 ## Remaining work, in dependency order
 
 1. **Session boundaries** (BG16-05/07/08/11/12, PRES-17). Align reuse
