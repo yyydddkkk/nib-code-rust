@@ -554,6 +554,77 @@ checks.every(Boolean)"""
         self.assertEqual(replay.returncode, 0, replay.stderr)
         self.assertEqual(json.loads(replay.stdout)["matched"], 3)
 
+    def test_resume_compacts_interleaved_completions_in_physical_order(self):
+        self.env["NIB_RECORD"] = "on"
+        for name in ("first", "second", "orphan"):
+            (self.cwd / name).write_text(name)
+        code = '(await tools.read({path:"%s"})).text'
+        events, _, _ = self.ask([code % "first", code % "second"])
+        sid = events[0]["start"]["session_id"]
+        path = Path(self.env["NIB_HOME"]) / "sessions" / (sid + ".calls.jsonl")
+        a, am, b, bm = path.read_bytes().splitlines(keepends=True)
+        first, second = json.loads(a), json.loads(b)
+        orphan = first["result"].replace("first", "orphan")
+        future = dict(first, step=4, result=orphan,
+                      sha256=hashlib.sha256(orphan.encode()).hexdigest())
+
+        def group(*rows):
+            return b"".join((json.dumps(row) + "\n").encode() for row in rows)
+
+        # Step 1 finished last. Neither future footer can confer identity,
+        # even with a copied native ID. Preserve the original row bytes.
+        late = b"  " + a + am
+        path.write_bytes(group(dict(json.loads(bm), step=6)) + b + bm +
+                         group(future, dict(json.loads(am), step=4)) + late + b'{"step":')
+        self.ask([code % name for name in ("first", "second", "orphan")], "--resume", sid)
+        retained = b + bm + late
+        data = path.read_bytes()
+        self.assertTrue(data.startswith(retained))
+        rows = list(map(json.loads, data[len(retained):].splitlines()))
+        self.assertEqual([r["step"] for r in rows], [4, 4, 5, 5, 6, 6])
+        self.assertEqual([r["result"] for r in rows[::2]],
+                         [{"same_as": first["sha256"]}, {"same_as": second["sha256"]}, orphan])
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        for name in ("first", "second", "orphan"):
+            (self.cwd / name).unlink()
+        replay = self.invoke("replay", sid, "--all", "--json")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(json.loads(replay.stdout)["matched"], 5)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX flock and file size limit")
+    def test_interleaved_restore_lock_and_partial_write_leave_original_intact(self):
+        import fcntl
+        self.env["NIB_RECORD"] = "on"
+        (self.cwd / "input").write_text("original")
+        code = '(await tools.read({path:"input"})).text'
+        events, _, _ = self.ask([code])
+        sid = events[0]["start"]["session_id"]
+        path = Path(self.env["NIB_HOME"]) / "sessions" / (sid + ".calls.jsonl")
+        # Pad a retained row beyond the child limit without limiting the main log.
+        original = b'{"step":20,"run":0,"meta":{}}\n' + b" " * 524288 + path.read_bytes()
+        path.write_bytes(original)
+        with path.open("r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.ask([code], "--resume", sid)
+            self.assertEqual(path.read_bytes(), original)
+
+        self.replies.extend([test_loop.run_call(code), test_loop.answer("done")])
+        wrapper = """import os, resource, signal, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (262144, 262144))
+os.execv(sys.argv[1], sys.argv[1:])
+"""
+        result = subprocess.run([sys.executable, "-c", wrapper, str(test_loop.BIN),
+                                 "ask", "--json", "--resume", sid, "File fixture"],
+                                cwd=self.cwd, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("tool call recording disabled"), 1, result.stderr)
+        self.assertEqual(path.read_bytes(), original)
+        self.ask([code], "--resume", sid)
+        first, _, new, _ = map(json.loads, path.read_bytes().splitlines())
+        self.assertEqual(new["result"], {"same_as": first["sha256"]})
+
     def test_resume_does_not_alias_unverified_results(self):
         self.env["NIB_RECORD"] = "on"
         (self.cwd / "shared.txt").write_text("correct")

@@ -1255,7 +1255,7 @@ impl Log {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
         }
         let mut file = match options.clone().create_new(true).open(&path) {
             Ok(file) => file,
@@ -1285,16 +1285,16 @@ impl Log {
         );
         // Stage only verified literal results until their matching footer.
         let mut pending = HashMap::<_, Vec<[u8; 32]>>::new();
-        // Synchronous Runs append in Step order. Remove orphan suffixes
-        // and torn tails; never rewrite interleaved legacy committed rows.
+        let mut restored = sandbox::record::Recorder::new(true);
+        // Completion order need not be Step order. Compact complete lines in
+        // the bounded read buffer; leave the original intact during validation.
         let mut offset = 0;
         let mut retained = 0;
-        let mut orphan = false;
-        for line in bytes.split_inclusive(|b| *b == b'\n') {
-            if !line.ends_with(b"\n") {
-                break;
-            }
-            offset += line.len();
+        let mut moved = false;
+        while let Some(len) = memchr::memchr(b'\n', &bytes[offset..]) {
+            let start = offset;
+            offset += len + 1;
+            let line = &bytes[start..offset];
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
@@ -1302,42 +1302,63 @@ impl Log {
             let n = row["step"].as_u64().context("missing recorded Step")?;
             ensure!(n > 0, "invalid recorded Step");
             if n >= step as u64 {
-                orphan = true;
-            } else {
-                ensure!(!orphan, "interleaved orphan recordings");
-                retained = offset;
-                let Some(run) = row["run"].as_u64() else {
-                    continue;
-                };
-                let key = (n, run);
-                let Some(expected) = ids.get(&key) else {
-                    continue;
-                };
-                if let Some(meta) = row.get("meta") {
-                    if let Some(hashes) = pending.remove(&key)
-                        && meta["rust_recording_id"].as_str() == Some(expected.as_str())
-                        && meta["incomplete"] == false
-                    {
-                        self.committed_recorder
-                            .get_or_insert_with(|| sandbox::record::Recorder::new(true))
-                            .restore_hashes(hashes);
-                    }
-                } else if row["ok"] == true
-                    && row["truncated"] == false
-                    && let Some(text) = row["result"].as_str()
+                continue;
+            }
+            if start != retained {
+                bytes.copy_within(start..offset, retained);
+                moved = true;
+            }
+            retained += offset - start;
+            let Some(run) = row["run"].as_u64() else {
+                continue;
+            };
+            let key = (n, run);
+            let Some(expected) = ids.get(&key) else {
+                continue;
+            };
+            if let Some(meta) = row.get("meta") {
+                if let Some(hashes) = pending.remove(&key)
+                    && meta["rust_recording_id"].as_str() == Some(expected.as_str())
+                    && meta["incomplete"] == false
                 {
-                    use sha2::{Digest, Sha256};
-                    let hash = Sha256::digest(text.as_bytes());
-                    if row["sha256"] == format!("{hash:x}") {
-                        pending.entry(key).or_default().push(hash.into());
-                    }
+                    restored.restore_hashes(hashes);
+                }
+            } else if row["ok"] == true
+                && row["truncated"] == false
+                && let Some(text) = row["result"].as_str()
+            {
+                use sha2::{Digest, Sha256};
+                let hash = Sha256::digest(text.as_bytes());
+                if row["sha256"] == format!("{hash:x}") {
+                    pending.entry(key).or_default().push(hash.into());
                 }
             }
         }
-        if retained != bytes.len() {
+        if moved {
+            // Never overwrite a later committed group with a partial write.
+            // Hold both locks across rename and keep the published handle.
+            let mut replacement = tempfile::NamedTempFile::new_in(&self.directory)?;
+            replacement.as_file().try_lock()?;
+            replacement.write_all(&bytes[..retained])?;
+            replacement.as_file().sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let locked = file.metadata()?;
+                let current = fs::symlink_metadata(&path)?;
+                ensure!(
+                    (locked.dev(), locked.ino()) == (current.dev(), current.ino()),
+                    "sidecar changed during restore"
+                );
+            }
+            file = replacement.persist(&path)?;
+            #[cfg(unix)]
+            File::open(&self.directory)?.sync_all()?;
+        } else if retained != bytes.len() {
             file.set_len(retained as u64)?;
             file.sync_data()?;
         }
+        self.committed_recorder = Some(restored);
         Ok(file)
     }
 
