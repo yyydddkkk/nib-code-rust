@@ -1,4 +1,4 @@
-"""Plan Rust parity tests offline; no builds or test execution.
+"""Plan Rust integration tests offline; no builds or test execution.
 
     python3 scripts/ci_matrix.py
     python3 scripts/ci_matrix.py --platform macos --seconds timings.json
@@ -43,23 +43,28 @@ SECONDS = {
 
 
 def discover_tests(root):
-    directory = root / "tests/parity"
     tests = []
-    for path in sorted(directory.glob("test_*.py")):
-        if (not re.fullmatch(r"test_\w+\.py", path.name) or not path.is_file()
-                or path.is_symlink() or path.resolve().parent != root.resolve() / "tests/parity"):
-            raise ValueError(f"Invalid parity script: {path}")
-        tests.append(path.relative_to(root).as_posix())
-    if not tests:
-        raise ValueError(f"No parity scripts in {directory}")
-    return tests
+    for relative in ("tests", "tests/parity"):
+        directory = root / relative
+        kind = "parity" if relative == "tests/parity" else "top-level"
+        if directory.is_symlink():
+            raise ValueError(f"Invalid {kind} directory: {directory}")
+        paths = sorted(directory.glob("test_*.py"))
+        if not paths and kind == "parity":
+            raise ValueError(f"No parity scripts in {directory}")
+        for path in paths:
+            if (not re.fullmatch(r"test_\w+\.py", path.name) or not path.is_file()
+                    or path.is_symlink() or path.resolve().parent != root.resolve() / relative):
+                raise ValueError(f"Invalid {kind} script: {path}")
+            tests.append(path.relative_to(root).as_posix())
+    return sorted(tests)
 
 
 def balanced_groups(tests, seconds, count=4):
     if count < 1:
         raise ValueError("Group count must be positive")
     if len(set(tests)) != len(tests):
-        raise ValueError("Duplicate parity script")
+        raise ValueError("Duplicate test script")
     if not isinstance(seconds, dict) or any(
         type(value) not in (int, float) or value <= 0 or not math.isfinite(value)
         for value in seconds.values()
@@ -75,10 +80,15 @@ def balanced_groups(tests, seconds, count=4):
     return groups
 
 
+def named_groups(tests, seconds, count):
+    return {f"group-{index}": group
+            for index, group in enumerate(balanced_groups(tests, seconds, count))}
+
+
 def shards(tests, seconds, count):
     return {"include": [
-        {"name": f"group-{index}", "test": " ".join(group)}
-        for index, group in enumerate(balanced_groups(tests, seconds, count))
+        {"name": name, "test": " ".join(group)}
+        for name, group in named_groups(tests, seconds, count).items()
     ]}
 
 

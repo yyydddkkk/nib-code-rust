@@ -1,4 +1,4 @@
-"""Run a complete parity matrix from the repository root, or one named shard.
+"""Run a complete offline matrix from the repository root, or one named shard.
 
     cargo build --offline --locked --bins --examples
     cargo build --offline --locked --release --bin nib
@@ -37,7 +37,7 @@ def load_groups(matrix):
             raise ValueError("Expected nonempty groups")
     tests = [test for group in groups.values() for test in group]
     if len(tests) != len(set(tests)):
-        raise ValueError("Duplicate parity script")
+        raise ValueError("Duplicate test script")
     expected = set(discover_tests(Path.cwd()))
     if set(tests) != expected:
         raise ValueError(f"Unexpected scripts: {sorted(set(tests) - expected)}; "
@@ -45,13 +45,19 @@ def load_groups(matrix):
     return groups
 
 
-def test_environment(home, test):
+def profile(test):
+    return "release" if test == "tests/parity/test_cli_release.py" else "debug"
+
+
+def test_environment(home, test, toolchain=None):
     # Don't pass ambient provider configuration or credentials to fixtures.
-    keep = {"PATH", "LANG", "LC_ALL", "TERM", "NIB_TEST_LOCAL_RUST_TOOLCHAIN"}
+    keep = {"PATH", "LANG", "LC_ALL", "TERM"}
     env = {key: value for key, value in os.environ.items() if key in keep}
-    profile = "release" if test == "tests/parity/test_cli_release.py" else "debug"
-    env.update(HOME=home, USERPROFILE=home, NO_PROXY="localhost,127.0.0.1,::1",
-               NIB_TEST_BIN=str(Path.cwd() / "target" / profile / "nib"))
+    if test == "tests/parity/test_platform_process.py" and toolchain:
+        env["NIB_TEST_LOCAL_RUST_TOOLCHAIN"] = str(toolchain)
+    env.update(HOME=home, USERPROFILE=home, NO_PROXY="localhost,127.0.0.1,::1")
+    if test:
+        env["NIB_TEST_BIN"] = str(Path.cwd() / "target" / profile(test) / "nib")
     for key in ("NIB_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
                 "TMPDIR", "TMP", "TEMP"):
@@ -61,20 +67,52 @@ def test_environment(home, test):
     return env
 
 
-def run_group(tests, logs):
+def logged(command, env, log):
+    with log.open("wb") as output:
+        try:
+            return subprocess.run(command, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=output, stderr=subprocess.STDOUT).returncode
+        except OSError as error:
+            output.write(str(error).encode())
+            return 127
+
+
+def run_group(tests, logs, toolchain=None):
+    durations = {}
     failed = []
     for test in tests:
         print(f"Running {test}", flush=True)
         started = time.monotonic()
-        log = logs / (Path(test).name + ".log")
-        with tempfile.TemporaryDirectory() as home, log.open("wb") as output:
-            result = subprocess.run([sys.executable, "-B", "-u", test],
-                                    env=test_environment(home, test),
-                                    stdout=output, stderr=subprocess.STDOUT)
-        print(f"Duration: {test} {time.monotonic() - started:.3f}s", flush=True)
-        if result.returncode:
-            failed.append((test, result.returncode, log))
-    return failed
+        prefix = "" if test.startswith("tests/parity/") else "top-"
+        log = logs / (prefix + Path(test).name + ".log")
+        with tempfile.TemporaryDirectory() as home:
+            status = logged([sys.executable, "-B", "-u", test],
+                            test_environment(home, test, toolchain), log)
+        durations[test] = max(0.001, round(time.monotonic() - started, 3))
+        print(f"Duration: {test} {durations[test]:.3f}s", flush=True)
+        if status:
+            failed.append((test, status, log))
+    return failed, durations
+
+
+def report_failure(test, status, log):
+    print(f'FAIL: {test} (exit {status})\n{log.read_text(errors="replace")}', flush=True)
+
+
+def run_groups(groups, logs, toolchain=None, timing_name="seconds.json"):
+    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        results = list(pool.map(lambda group: run_group(group, logs, toolchain), groups.values()))
+    failed = []
+    durations = {}
+    for failures, timings in results:
+        failed.extend(failures)
+        durations.update(timings)
+    timing_log = logs / timing_name
+    timing_log.write_text(json.dumps(durations, indent=2, sort_keys=True) + "\n")
+    for failure in failed:
+        report_failure(*failure)
+    print(f"{len(durations)} scripts, {len(failed)} failed ({len(groups)} groups)")
+    return bool(failed)
 
 
 def main():
@@ -91,13 +129,8 @@ def main():
 
     logs = Path("e2e-logs")
     logs.mkdir(exist_ok=True)
-    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-        results = list(pool.map(lambda group: run_group(group, logs), groups.values()))
-    failed = [failure for result in results for failure in result]
-    for test, status, log in failed:
-        print(f'FAIL: {test} (exit {status})\n{log.read_text(errors="replace")}', flush=True)
-    print(f"{sum(map(len, groups.values()))} scripts, {len(failed)} failed ({len(groups)} groups)")
-    return bool(failed)
+    timing_name = f"{args.group}-seconds.json" if args.group else "seconds.json"
+    return run_groups(groups, logs, os.environ.get("NIB_TEST_LOCAL_RUST_TOOLCHAIN"), timing_name)
 
 
 if __name__ == "__main__":

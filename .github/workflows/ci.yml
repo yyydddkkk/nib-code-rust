@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.classify.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mode=full
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            mode=$(python3 -B scripts/ci_release_metadata.py "$BASE" "$HEAD" "$GITHUB_SHA")
+          fi
+          if [[ $mode == metadata ]]; then
+            export HOME="$(mktemp -d)"
+            python3 -B tests/parity/test_cli_release.py ReleaseMetadataTest
+            python3 -B tests/test_ci.py
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+  native:
+    needs: plan
+    if: needs.plan.outputs.mode == 'full'
+    # Single-use isolated images only, preloaded with the locked Cargo cache
+    # and test_all.py prerequisites. Never run PRs on persistent machines.
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux, macos]
+    runs-on: nib-offline-${{ matrix.platform }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B scripts/test_all.py --platform ${{ matrix.platform }}
+
+  gate:
+    needs: [plan, native]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require selected validation
+        shell: bash
+        env:
+          PLAN: ${{ needs.plan.result }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          NATIVE: ${{ needs.native.result }}
+        run: |
+          [[ $PLAN == success ]] || exit 1
+          [[ $MODE:$NATIVE == metadata:skipped || $MODE:$NATIVE == full:success ]] || exit 1

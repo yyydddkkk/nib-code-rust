@@ -1,7 +1,8 @@
-"""Offline checks for Rust parity planning and execution (stdlib only)."""
+"""Offline checks for Rust CI planning and execution (stdlib only)."""
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,7 @@ def invoke(script, cwd, *args):
 
 
 class Planning(unittest.TestCase):
-    def test_discovery_only_runnable_parity_paths(self):
+    def test_discovery_only_runnable_test_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             parity = root / "tests/parity"
@@ -35,10 +36,27 @@ class Planning(unittest.TestCase):
             for name in ("test_z.py", "test_a.py"):
                 (parity / name).touch()
             self.assertEqual(ci.discover_tests(root),
-                             ["tests/parity/test_a.py", "tests/parity/test_z.py"])
+                             ["tests/parity/test_a.py", "tests/parity/test_z.py", "tests/test_ci.py"])
             (parity / "test_bad name.py").touch()
             with self.assertRaisesRegex(ValueError, "Invalid parity"):
                 ci.discover_tests(root)
+
+    def test_new_scripts_in_both_directories_and_symlink_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests/parity").mkdir(parents=True)
+            paths = ["tests/parity/test_first.py", "tests/test_new.py", "tests/parity/test_new.py"]
+            for index, name in enumerate(paths, 1):
+                (root / name).touch()
+                for matrix in ci.matrices(ci.discover_tests(root), {}).values():
+                    self.assertCountEqual([t for entry in matrix["include"]
+                                           for t in entry["test"].split()], paths[:index])
+            for directory in ("tests", "tests/parity"):
+                link = root / directory / "test_alias.py"
+                link.symlink_to(root / paths[0])
+                with self.assertRaisesRegex(ValueError, "Invalid"):
+                    ci.discover_tests(root)
+                link.unlink()
 
     def test_longest_first_ties_and_default(self):
         seconds = {"a": 8, "b": 7, "c": 6, "d": 5}
@@ -62,7 +80,10 @@ class Planning(unittest.TestCase):
             ci.balanced_groups(["a", "a"], {})
 
     def test_exact_repository_coverage_and_stability(self):
-        tests = sorted(p.relative_to(ROOT).as_posix() for p in ROOT.glob("tests/parity/test_*.py"))
+        tests = sorted(p.relative_to(ROOT).as_posix()
+                       for directory in (ROOT / "tests", ROOT / "tests/parity")
+                       for p in directory.glob("test_*.py"))
+        self.assertIn("tests/test_loop.py", tests)
         self.assertIn("tests/parity/test_tui.py", tests)
         self.assertEqual(ci.discover_tests(ROOT), tests)
         self.assertLessEqual(set(ci.SECONDS), set(tests))
@@ -165,6 +186,114 @@ class Execution(unittest.TestCase):
         (self.parity / "test_new.py").touch()
         self.assertEqual(self.execute({"include": [{"test": test}]}).returncode, 2)
         self.assertFalse((self.root / "e2e-logs").exists())
+
+
+class Driver(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / "tests/parity").mkdir(parents=True)
+        (self.root / "scripts").mkdir()
+        for script in ("ci_matrix.py", "ci_e2e_groups.py", "test_all.py"):
+            shutil.copyfile(ROOT / "scripts" / script, self.root / "scripts" / script)
+        self.env = dict(PATH=str(self.root) + os.pathsep + os.environ["PATH"],
+                        HOME=str(self.root), NIB_API_KEY="not-for-tests",
+                        NIB_TEST_BIN="ignored", CARGO_TARGET_DIR="ignored")
+        cargo = self.root / "cargo"
+        cargo.write_text("""#!/bin/sh
+set -eu
+echo "$@" >> commands
+test "$CARGO_NET_OFFLINE" = true
+test "$CARGO_TARGET_DIR" = "$PWD/target"
+test "$HOME" != "$PWD"
+test -d "$NIB_HOME"
+test -z "${NIB_API_KEY-}"
+if test -f fail-"$1"; then echo "failed $1"; exit 17; fi
+""")
+        cargo.chmod(0o700)
+        self.tests = ["tests/parity/test_cli_release.py", "tests/test_cli_release.py", "tests/test_last.py"]
+        for name in self.tests:
+            (self.root / name).write_text(
+                "import os\nfrom pathlib import Path\n"
+                "assert 'NIB_API_KEY' not in os.environ and 'CARGO_HOME' not in os.environ\n"
+                "assert Path(os.environ['NIB_HOME']).parent == Path.home()\n"
+                "assert Path(os.environ['NIB_TEST_BIN']).name == 'nib'\n"
+                "print(Path(os.environ['NIB_TEST_BIN']).parent.name, Path.home())\n"
+                "if Path('fail-' + Path(__file__).parent.name).exists(): raise SystemExit(8)\n")
+
+    def driver(self, *args, status=0):
+        result = subprocess.run([sys.executable, self.root / "scripts/test_all.py", *args],
+                                cwd=self.root / "tests", env=self.env, capture_output=True,
+                                text=True, timeout=15)
+        self.assertEqual(result.returncode, status, result)
+        return result.stdout
+
+    def test_dry_run_matches_matrix_without_side_effects(self):
+        seconds = {self.tests[-1]: 55}
+        (self.root / "tests/times.json").write_text(json.dumps(seconds))
+        for platform, native in (("linux", "native_pending_tcp"), ("macos", "macos_transport")):
+            args = ("--dry-run", "--platform", platform, "--seconds", "times.json")
+            plan = json.loads(self.driver(*args))
+            self.assertIn(native, " ".join(plan["rust"]["native"]))
+            self.assertEqual(plan["profiles"][self.tests[0]], "release")
+            self.assertEqual(plan["profiles"][self.tests[1]], "debug")
+            for step, command in plan["rust"].items():
+                if step != "fmt":
+                    self.assertIn("--locked", command)
+                    self.assertIn("--offline", command)
+            self.assertIn("--examples", plan["rust"]["debug"])
+            self.assertIn("--release", plan["rust"]["release"])
+            for shard in ci.matrices(self.tests, seconds)[platform]["include"]:
+                name = shard["name"]
+                self.assertEqual(plan["groups"][name], shard["test"].split())
+                selected = json.loads(self.driver(*args, "--group", name))
+                self.assertEqual(selected["groups"], {name: plan["groups"][name]})
+        self.driver("--group", "group-99", status=2)
+        self.driver("--jobs", "0", status=2)
+        self.assertFalse((self.root / "target").exists())
+        self.assertFalse((self.root / "commands").exists())
+
+    def test_check_and_script_failures_aggregate_with_distinct_logs(self):
+        for name in ("clippy", "parity", "tests"):
+            (self.root / ("fail-" + name)).touch()
+        output = self.driver("--jobs", "2", status=1)
+        self.assertIn("FAIL: clippy (exit 17)", output)
+        self.assertIn("3 scripts, 3 failed", output)
+        for name in self.tests:
+            self.assertIn(f"FAIL: {name} (exit 8)", output)
+        logs, = (self.root / "target/ci-logs").iterdir()
+        times = logs / "seconds.json"
+        durations = json.loads(times.read_text())
+        self.assertCountEqual(durations, self.tests)
+        self.assertTrue(all(seconds > 0 for seconds in durations.values()))
+        homes = set()
+        for prefix, profile in (("", "release"), ("top-", "debug")):
+            line = (logs / (prefix + "test_cli_release.py.log")).read_text()
+            actual, home = line.strip().split(" ", 1)
+            self.assertEqual(actual, profile)
+            self.assertFalse(Path(home).exists())
+            homes.add(home)
+        self.assertEqual(len(homes), 2)
+        for flag in self.root.glob("fail-*"):
+            flag.unlink()
+        self.assertIn("3 scripts, 0 failed", self.driver("--seconds", times))
+
+    def test_one_failing_shard_blocks_full_run_even_when_rust_passes(self):
+        (self.root / "fail-parity").touch()
+        groups = json.loads(self.driver("--dry-run"))["groups"]
+        failing, = [name for name, tests in groups.items() if self.tests[0] in tests]
+        passing = next(name for name in groups if name != failing)
+        self.assertIn("1 scripts, 1 failed", self.driver("--group", failing, status=1))
+        self.assertIn("1 scripts, 0 failed", self.driver("--group", passing))
+        self.assertIn("3 scripts, 1 failed", self.driver(status=1))
+
+    def test_failed_build_does_not_run_stale_scripts(self):
+        (self.root / "fail-build").touch()
+        output = self.driver(status=1)
+        self.assertIn("Rust failures: debug, release", output)
+        self.assertNotIn("Running tests/", output)
+        self.assertFalse(list(self.root.glob("target/ci-logs/*/*.py.log")))
 
 
 if __name__ == "__main__":
