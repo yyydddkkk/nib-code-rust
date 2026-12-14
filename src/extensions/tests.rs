@@ -189,6 +189,19 @@ fn frozen_package_catalog_inherited_even_after_registration_removed() {
     );
     assert!(old.command("/example:check one two").unwrap().command);
     assert!(old.command("/example:check-other").is_none());
+    assert!(
+        old.expand("/example:check one two")
+            .contains("Check one two")
+    );
+    for input in [
+        "/ example:check files",
+        "/\texample:check files",
+        "/\nexample:check files",
+        "/example:check\rfiles",
+    ] {
+        assert!(old.command(input).is_none(), "{input:?}");
+        assert_eq!(old.expand(input), input);
+    }
     assert_eq!(old.servers[0].env_bindings["TOKEN"], "${FIXTURE_TOKEN}");
     fs::remove_file(record).unwrap();
     put(&home.join("config.toml"), "[plugins]\nexample = false\n");

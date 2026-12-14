@@ -294,7 +294,8 @@ impl Snapshot {
     }
 
     pub fn command(&self, text: &str) -> Option<&Skill> {
-        let name = text.strip_prefix('/')?.split_whitespace().next()?;
+        // The command name must start immediately after the slash.
+        let name = text.strip_prefix('/')?.split([' ', '\t', '\n']).next()?;
         self.skills
             .iter()
             .find(|s| s.plugin_root.is_some() && s.name == name)
