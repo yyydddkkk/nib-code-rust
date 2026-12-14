@@ -38,6 +38,15 @@ impl Recorder {
         }
     }
 
+    /// Keep only result identities after the caller has committed this Step.
+    /// A large last Run must not keep its capture buffer alive between Turns.
+    pub fn into_next_step(self) -> Self {
+        Self {
+            seen: self.seen,
+            ..Self::new(self.enabled)
+        }
+    }
+
     pub fn begin(&mut self, step: usize, run: usize) {
         if !self.enabled {
             return;

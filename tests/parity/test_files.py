@@ -501,6 +501,31 @@ checks.every(Boolean)"""
         self.assertEqual(json.loads(result.stdout)["matched"],1)
         self.assertEqual((self.cwd/"fixture.txt").read_text(),"changed")
 
+    def test_committed_steps_share_recorded_results_but_not_sessions(self):
+        source = self.cwd / "shared.txt"
+        source.write_text("same result")
+        self.env["NIB_RECORD"] = "on"
+        code = '(await tools.read({path:"shared.txt"})).text'
+        events, _, _ = self.ask([code, "42", code])
+        sid = events[0]["start"]["session_id"]
+        directory = Path(self.env["NIB_HOME"]) / "sessions"
+
+        def reads(session_id):
+            path = directory / (session_id + ".calls.jsonl")
+            return [row for row in map(json.loads, path.read_text().splitlines())
+                    if row.get("name") == "read"]
+
+        first, second = reads(sid)
+        self.assertEqual((first["step"], second["step"]), (1, 3))
+        self.assertEqual(json.loads(first["result"])["text"], "same result")
+        self.assertEqual(second["result"], {"same_as": first["sha256"]})
+        other, _, _ = self.ask([code])
+        self.assertEqual(reads(other[0]["start"]["session_id"])[0]["result"], first["result"])
+        source.unlink()
+        result = self.invoke("replay", sid, "--all", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["matched"], 3)
+
     def test_recorded_file_output_preserves_payload_budget_and_replays(self):
         (self.cwd/"large.txt").write_text("x"*50000)
         self.env.update(NIB_RECORD="on",NIB_MAX_STEPS="1",NIB_RUN_OUTPUT_BYTES="16384")

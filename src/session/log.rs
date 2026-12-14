@@ -223,6 +223,7 @@ pub struct Log {
     poisoned: bool,
     calls: Option<File>,
     recording_failed: bool,
+    committed_recorder: Option<sandbox::record::Recorder>,
     last_fallback: Option<(u64, String)>,
     pub(super) background_recovery: nib::background::Recovery,
 }
@@ -757,6 +758,7 @@ impl Log {
             poisoned: false,
             calls: None,
             recording_failed: false,
+            committed_recorder: None,
             last_fallback: None,
             background_recovery,
         };
@@ -1001,6 +1003,7 @@ impl Log {
             poisoned: false,
             calls: None,
             recording_failed: false,
+            committed_recorder: None,
             last_fallback: None,
             background_recovery,
         };
@@ -1156,13 +1159,28 @@ impl Log {
         }
     }
 
+    // Move, rather than share, the alias index. Abandoning a Step drops its
+    // speculative hashes; the next Step can safely restart with literal results.
+    pub fn take_recorder(&mut self) -> sandbox::record::Recorder {
+        self.committed_recorder
+            .take()
+            .unwrap_or_else(|| sandbox::record::Recorder::new(true))
+    }
+
     // Called after the main Step has committed. Recording failure is nonfatal.
-    pub fn record_runs(&mut self, step: usize, rows: &[u8]) {
+    pub fn record_runs(
+        &mut self,
+        step: usize,
+        rows: &[u8],
+        recorder: Option<sandbox::record::Recorder>,
+    ) {
         if rows.is_empty() || self.recording_failed {
             return;
         }
         if self.append_calls(step, rows).is_err() {
             self.disable_recording();
+        } else {
+            self.committed_recorder = recorder.map(sandbox::record::Recorder::into_next_step);
         }
     }
 

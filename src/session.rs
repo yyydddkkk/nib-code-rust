@@ -1338,9 +1338,11 @@ impl<P: Provider> Session<P> {
             let step = self.log.as_ref().map_or(0, |log| log.ordinal + 1);
             let mut recorded = Vec::new();
             let mut scopes = Vec::new();
-            let host_recorder = recording_id
-                .as_ref()
-                .map(|_| Rc::new(RefCell::new(sandbox::record::Recorder::new(true))));
+            let host_recorder = self
+                .log
+                .as_mut()
+                .filter(|_| recording_id.is_some())
+                .map(|log| Rc::new(RefCell::new(log.take_recorder())));
             for (index, call) in tool_calls.iter().enumerate() {
                 ensure!(!cancel.load(Ordering::Acquire), "Canceled");
                 let mut resolved = resolve_run(call, self.log.as_ref())?;
@@ -1739,7 +1741,10 @@ impl<P: Provider> Session<P> {
             *committed = self.messages.len();
             if let Some(log) = &mut self.log {
                 log.ordinal += 1;
-                log.record_runs(step, &recorded);
+                let recorder = host_recorder
+                    .and_then(Rc::into_inner)
+                    .map(RefCell::into_inner);
+                log.record_runs(step, &recorded, recorder);
             }
             stats.steps += 1;
             stats.timing.model_ms += model_ms;
@@ -2165,7 +2170,16 @@ mod tests {
             query_limits: Default::default(),
             query_small_model: None,
         };
-        let mut reply = call("first");
+        let read = |id| {
+            let mut reply = call(id);
+            if let Message::Assistant { tool_calls, .. } = &mut reply.message {
+                tool_calls[0].function.arguments =
+                    json!({"code":"await tools.read({path:'input.txt'})"}).to_string();
+            }
+            reply
+        };
+        std::fs::write(temp.path().join("input.txt"), "fixture").unwrap();
+        let mut reply = read("first");
         if let Message::Assistant { tool_calls, .. } = &mut reply.message {
             let mut second = tool_calls[0].clone();
             second.id = "second".into();
@@ -2173,7 +2187,7 @@ mod tests {
         }
         let mut session = Session::open(
             Mock {
-                replies: [reply].into(),
+                replies: [reply, read("retry"), answer("ok")].into(),
             },
             settings(),
             None,
@@ -2197,6 +2211,14 @@ mod tests {
         assert!(result.is_err());
         assert!(!path.exists());
         assert_eq!(session.log.as_ref().unwrap().ordinal, 0);
+
+        // A canceled Step never published the original bytes, so the retry
+        // must not refer to them through a same_as alias.
+        assert_eq!(turn(&mut session, "retry", |_| {}).unwrap(), "ok");
+        let calls = std::fs::read_to_string(&path).unwrap();
+        let row: Value = serde_json::from_str(calls.lines().next().unwrap()).unwrap();
+        assert_eq!(row["name"], "read");
+        assert!(row["result"].as_str().unwrap().contains("fixture"));
 
         // A later failed model Step must not discard a committed Run.
         let mut session = Session::open(
