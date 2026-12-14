@@ -98,8 +98,12 @@ files/platform-process owners.
   incomplete footer. Disabled capture does not parse/hash/copy results.
   Serialization failure rolls back the partial row and disables capture.
   Session file Runs now use this actual capture path. Newly recorded host
-  footers carry the committed Run identity and policy 3; retained aliases
-  span the current Step and the main log commits before sidecar append.
+  footers carry the committed Run identity and policy 3. Within an open
+  Session, Steps reuse successful result hashes only after the main log
+  commits and the sidecar syncs. An abandoned Step drops the in-memory
+  index; later captures can safely write literal results again. Reopening
+  a Session also starts with an empty index. The recorder does not retain
+  the last Run's output buffer between Steps.
   Offline virtual replay of native file rows uses the same bounded
   formatter, without opening original files or output artifacts. Durable
   Session-wide hash restoration, background flush and complete virtual
