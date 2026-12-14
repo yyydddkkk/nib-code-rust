@@ -20,7 +20,7 @@ class MigrationTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         (self.root / "migration").mkdir()
         self.plan = {"baseline": {"version": "test", "commit": "abc", "repository": "reference"}, "tasks": [
             {"id": "one", "title": "First", "source": ["src/*"], "reference_tests": ["test_first.py"], "scope": "first", "gate": "tests/one.py"},

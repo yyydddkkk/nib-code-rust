@@ -447,7 +447,7 @@ impl QueryCapability for IsolatedQuery {
         self.parse(serde_json::from_str(args).map_err(|_| "invalid llm arguments".to_owned())?)
             .map_err(|error| error.to_string())?;
         self.calls
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < self.limits.calls).then_some(n + 1)
             })
             .map(|_| ())

@@ -163,7 +163,7 @@ fn latest_eight_edited_turns_are_retained_and_empty_turns_do_not_evict() {
     }
     for i in (1..=8).rev() {
         let result = history.undo(&workspace, &cancel).unwrap();
-        assert_eq!(result.restored, [root.join("file")]);
+        assert_eq!(result.restored, [root.join("file").canonicalize().unwrap()]);
         assert_eq!(
             fs::read_to_string(root.join("file")).unwrap(),
             i.to_string()

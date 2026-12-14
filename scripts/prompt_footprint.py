@@ -48,7 +48,7 @@ def fixtures(binary):
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
         thread.start()
         try:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             home, cwd, codex = root / "nib", root / "work", root / "codex"
             for path in (home, cwd, codex):
                 path.mkdir()

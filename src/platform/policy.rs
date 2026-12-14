@@ -75,7 +75,7 @@ mod tests {
         ];
         assert_eq!(
             explicit_roots(&project, &requested, Some(&home), &state).unwrap(),
-            [extra]
+            [extra.canonicalize().unwrap()]
         );
         for broad in [temp.path(), home.as_path()] {
             assert!(
