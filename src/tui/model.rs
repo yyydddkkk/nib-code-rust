@@ -11,7 +11,9 @@ use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
 };
+use serde_json::Value;
 use std::{
+    collections::{HashMap, HashSet},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -159,6 +161,141 @@ fn restored_images(message: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+struct Background<'a> {
+    label: String,
+    status: &'static str,
+    output: &'a str,
+    ok: bool,
+}
+
+fn background(message: &Value) -> Background<'_> {
+    let id = message["background_id"].as_str().unwrap_or("?");
+    let kind = match message["background_kind"].as_str() {
+        Some("run") => "Run",
+        Some("bash") => "bash",
+        _ => "agent",
+    };
+    let content = message["content"].as_str().unwrap_or("");
+    if content.starts_with("[background ")
+        && content.lines().next().is_some_and(|s| s.contains(" lost:"))
+    {
+        return Background {
+            label: format!("! {id} {kind} · lost"),
+            status: "lost",
+            output: content,
+            ok: false,
+        };
+    }
+    let (heading, body) = content
+        .split_once('\n')
+        .filter(|(h, _)| h.starts_with("[background ") || h.starts_with("background "))
+        .unwrap_or(("", content));
+    let completion = &message["background_run"];
+    let output = completion["output"].as_str().unwrap_or(body);
+    let parsed = serde_json::from_str::<Value>(body).unwrap_or_default();
+    let ok = message["background_ok"]
+        .as_bool()
+        .or_else(|| completion["ok"].as_bool())
+        .unwrap_or_else(|| {
+            if kind == "bash" {
+                parsed["exit_code"] == 0
+            } else {
+                parsed["ok"] == true
+            }
+        });
+    let timed_out = parsed["timed_out"] == true
+        || parsed["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("timed out"))
+        || body.starts_with("{\"timed_out\":true,");
+    let status = if ok {
+        "completed"
+    } else if timed_out {
+        "timed out"
+    } else {
+        "failed"
+    };
+    let mut label = format!("{id} {kind} · {status}");
+    let mut mark = if ok {
+        "✓"
+    } else if timed_out {
+        "!"
+    } else {
+        "✗"
+    };
+    if let Some(next) = parsed["superseded_by"].as_str() {
+        label = format!("{id} superseded by {next}");
+        mark = " ";
+    } else if kind == "bash" {
+        if let Some(fields) = heading
+            .strip_prefix(&format!("[background bash {id} finished · "))
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            let mut parts = fields.split(" · ");
+            let state = parts.next().unwrap_or(status);
+            if state == "timed out" {
+                mark = "!";
+            }
+            label = format!("{id} bash · {state}");
+            if let Some(ms) = parts
+                .next()
+                .and_then(|s| s.strip_suffix(" ms"))
+                .and_then(|n| n.parse().ok())
+            {
+                label.push_str(&format!(" · {}", time(Duration::from_millis(ms))));
+            }
+        } else if !timed_out && let Some(code) = parsed["exit_code"].as_i64() {
+            label.push_str(&format!(" · exit {code}"));
+        }
+    }
+    Background {
+        label: format!("{mark} {label}"),
+        status,
+        output,
+        ok,
+    }
+}
+
+fn bash_details(message: &Value, label: &mut String) -> Vec<String> {
+    message["bash_tasks"]
+        .as_array()
+        .or_else(|| message["bash_replacements"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|task| {
+            let id = task["id"].as_str()?;
+            if task["state"] == "started" && task["superseded_by"].is_null() {
+                return None;
+            }
+            let mut row = id.to_owned();
+            if let Some(cmd) = task["command"].as_str() {
+                row.push_str(&format!(" {cmd}"));
+            }
+            if let Some(ms) = task["elapsed_ms"].as_u64() {
+                row.push_str(&format!(" · {}", time(Duration::from_millis(ms))));
+            }
+            if let Some(next) = task["superseded_by"].as_str() {
+                row.push_str(&format!(" · superseded by {next}"));
+            } else {
+                let status = match task["status"].as_str() {
+                    None | Some("done") => "completed",
+                    Some("timed_out") => "timed out",
+                    Some("working") => "running",
+                    Some(s) => s,
+                };
+                if matches!(status, "failed" | "timed out" | "canceled") {
+                    label.push_str(&format!(" · {id} {status}"));
+                }
+                row.push_str(&format!(" · {status}"));
+                if let Some(code) = task["exit_code"].as_i64() {
+                    row.push_str(&format!(" · exit {code}"));
+                }
+            }
+            Some(row)
+        })
+        .collect()
+}
+
 enum Block {
     User {
         text: String,
@@ -166,7 +303,9 @@ enum Block {
     },
     Answer(String),
     Run {
-        script: String,
+        script: Option<String>,
+        label: Option<String>,
+        tasks: Vec<String>,
         output: Option<String>,
         ok: bool,
         open: bool,
@@ -251,10 +390,45 @@ impl Model {
         i
     }
     pub fn restore(&mut self, history: &History) {
+        // A background Run finishes in its original block, even when the
+        // completion arrives several Steps later. Other tasks fold separately.
+        let mut origins = HashSet::new();
+        let mut completions = HashMap::new();
+        for m in &history.messages {
+            if let Some(id) = m["background_id"].as_str() {
+                if m["role"] == "tool" {
+                    origins.insert(id);
+                } else if m["source"] == "background"
+                    && m["background_kind"] == "run"
+                    && origins.contains(id)
+                {
+                    completions.insert(id, m);
+                }
+            }
+        }
         let mut messages = history.messages.iter();
         while let Some(message) = messages.next() {
             let content = message["content"].as_str().unwrap_or("");
             match message["role"].as_str() {
+                Some("user") if message["source"] == "background" => {
+                    if message["background_kind"] == "run"
+                        && message["background_id"]
+                            .as_str()
+                            .is_some_and(|id| completions.contains_key(id))
+                    {
+                        continue;
+                    }
+                    let mut task = background(message);
+                    self.push(Block::Run {
+                        tasks: bash_details(message, &mut task.label),
+                        label: Some(task.label),
+                        output: Some(task.output.into()),
+                        script: None,
+                        ok: task.ok,
+                        open: false,
+                        full: false,
+                    });
+                }
                 Some("user") if ordinary_user(message) => {
                     self.push(Block::User {
                         text: content.into(),
@@ -283,9 +457,29 @@ impl Model {
                                 .as_str()
                                 .or_else(|| args["code"].as_str())
                                 .unwrap_or("");
-                            let (ok, output) = restored_output(result);
+                            let id = result["background_id"].as_str();
+                            let completion = id.and_then(|id| completions.get(id).copied());
+                            let mut label = "  Run".to_owned();
+                            let mut tasks = completion
+                                .map(|m| bash_details(m, &mut label))
+                                .unwrap_or_default();
+                            if tasks.is_empty() {
+                                tasks = bash_details(result, &mut label);
+                            }
+                            let (ok, output) = if let (Some(id), Some(m)) = (id, completion) {
+                                let task = background(m);
+                                label.push_str(&format!(" · {id} {}", task.status));
+                                (task.ok, task.output.into())
+                            } else {
+                                if let Some(id) = id {
+                                    label.push_str(&format!(" · {id} running"));
+                                }
+                                restored_output(result)
+                            };
                             self.push(Block::Run {
-                                script: script.into(),
+                                label: (label != "  Run").then_some(label),
+                                tasks,
+                                script: Some(script.into()),
                                 output: Some(output),
                                 ok,
                                 open: !ok,
@@ -382,7 +576,9 @@ impl Model {
             Event::RunStart(script) => {
                 self.draft = None;
                 self.run = Some(self.push(Block::Run {
-                    script,
+                    script: Some(script),
+                    label: None,
+                    tasks: vec![],
                     output: None,
                     ok: true,
                     open: false,
@@ -576,13 +772,17 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
         Block::Footer(s) if !simple => add(Line::styled(s.clone(), dim()).right_aligned(), None),
         Block::Footer(_) => {}
         Block::Run {
+            label,
+            tasks,
             script,
             output,
             ok,
             open,
             full,
         } => {
-            let title = if output.is_none() {
+            let title = if let Some(label) = label {
+                label.as_str()
+            } else if output.is_none() {
                 "  Run · running"
             } else if !ok {
                 "  Run · failed ✗"
@@ -591,7 +791,7 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
             };
             add(
                 Line::styled(
-                    title,
+                    fit(&safe_name(title), width),
                     if *ok {
                         dim()
                     } else {
@@ -601,10 +801,13 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
                 Some(Toggle::Block(i)),
             );
             if *open {
-                for (name, text) in [
-                    ("Result", output.as_deref().unwrap_or("")),
-                    ("Script", script.as_str()),
-                ] {
+                for task in tasks {
+                    for row in wrap(&clean(task), width.saturating_sub(4)) {
+                        add(Line::styled(format!("    {}", row.text), dim()), None);
+                    }
+                }
+                for (name, text) in [("Result", output.as_deref()), ("Script", script.as_deref())] {
+                    let Some(text) = text else { continue };
                     add(Line::styled(format!("    {name}"), dim()), None);
                     let cleaned = clean(text);
                     let count = cleaned.trim_end_matches('\n').lines().count();
@@ -649,6 +852,38 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restored_bash_headings_and_truncated_results_keep_terminal_status() {
+        for (content, label, body) in [
+            (
+                "[background bash b1 finished · exit 0 · 15 ms]\nfailed command",
+                "b1 bash · exit 0 · <1s",
+                "failed command",
+            ),
+            (
+                "[background bash b1 finished · timed out · 2000 ms]\npartial output",
+                "b1 bash · timed out · 2s",
+                "partial output",
+            ),
+            (
+                "[background bash b1 finished · canceled]\npartial",
+                "b1 bash · canceled",
+                "partial",
+            ),
+            (
+                "[background bash b1 finished]\n{\"output\":\"partial",
+                "b1 bash · completed",
+                "{\"output\":\"partial",
+            ),
+        ] {
+            let message = serde_json::json!({"background_id":"b1","background_kind":"bash",
+                "background_ok":!content.contains("timed out") && !content.contains("canceled"),"content":content});
+            let task = background(&message);
+            assert!(task.label.ends_with(label), "{}", task.label);
+            assert_eq!(task.output, body);
+        }
+    }
+
     #[test]
     fn image_metadata_is_display_only_even_for_missing_files() {
         let history = History {

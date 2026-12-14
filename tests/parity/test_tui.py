@@ -918,6 +918,67 @@ class TuiTest(unittest.TestCase):
                 r.send("\x04")
                 self.assert_restored_terminal(r)
 
+    def test_resume_background_status_and_own_run_output(self):
+        with fixture([]) as (t, root, requests):
+            log = next(Path(t.env["NIB_HOME"]).joinpath("sessions").glob("*.jsonl"))
+            t.quit()
+            calls = [{"id": name, "type": "function", "function": {
+                "name": "run", "arguments": json.dumps({"code": "stored " + name})}}
+                     for name in ("first", "second")]
+            completion = {"step": 1, "run_index": 0, "ok": False, "output": "late error",
+                          "calls": [{"name": "bash", "run_index": 0, "id": "b1", "ok": True}]}
+            records = [
+                {"bash": {"id": "b1", "run": 1, "state": "started", "command": "echo previous"}},
+                {"bash": {"id": "b1", "run": 1, "state": "superseded", "superseded_by": "b2"}},
+                {"from": 1, "messages": [
+                    {"role": "user", "content": "remember only me"},
+                    {"role": "assistant", "tool_calls": calls},
+                    {"role": "tool", "tool_call_id": "first", "content": "registration only"},
+                    {"role": "tool", "tool_call_id": "second", "content": "own\n\nfolded context"}],
+                 "run_results": [{"tool_call_id": "second", "output": "own result", "ok": True,
+                                  "executed_source": 'await tools.write({path:"reran",content:"bad"})'},
+                                 {"tool_call_id": "first", "background_id": "r3"}],
+                 "deliveries": [{"via": "fold", "output_bytes": 12, "event": {
+                     "kind": "agent", "id": "a2", "state": "finished", "ok": False,
+                     "result": '[background agent a2 finished]\n{"error":"compiler error"}'}}]},
+                {"from": 5, "messages": [
+                    {"role": "user", "source": "background", "background_id": "r3",
+                     "background_kind": "run", "background_ok": False,
+                     "content": "[background run r3 finished]\nsummary only"},
+                    {"role": "user", "source": "background", "background_id": "b2",
+                     "background_kind": "bash",
+                     "content": '[background bash b2 finished]\n{"exit_code":0,"output":"ready"}'},
+                    {"role": "user", "source": "background", "background_id": "a10",
+                     "background_kind": "agent", "content": "[background agent a10 lost: process ended]"}],
+                 "deliveries": [{"via": "insert", "output_bytes": 10, "event": {
+                     "kind": "run", "id": "r3", "state": "finished", "ok": False,
+                     "completion": completion}}]},
+            ]
+            with log.open("a") as out:
+                for record in records:
+                    print(json.dumps(record), file=out)
+            before = log.read_bytes()
+            with t.resume("-c") as r:
+                for label in ("Run · r3 failed", "a2 agent · failed", "b2 bash · completed · exit 0",
+                              "a10 agent · lost", "late error", "b1 echo previous · superseded by b2"):
+                    r.expect(label)
+                self.assertEqual(sum("r3" in line for line in r.rows()), 1)
+                for hidden in ("registration only", "summary only", "compiler error", "own result"):
+                    self.assertFalse(r.shown(hidden))
+                row = next(i for i, line in enumerate(r.rows()) if line.strip() == "Run")
+                r.send(mouse(0, 3, row) + mouse(0, 3, row, True))
+                r.expect("own result")
+                r.expect("await tools.write")
+                self.assertFalse(r.shown("folded context"))
+                row = next(i for i, line in enumerate(r.rows()) if "a2 agent" in line)
+                r.send(mouse(0, 3, row) + mouse(0, 3, row, True))
+                r.expect("compiler error")
+                r.send("\x1b[A")
+                r.wait(lambda: "remember only me" in r.rows()[-2], "no task in recall")
+                self.assertEqual(requests, [])
+                self.assertFalse((root / "reran").exists())
+                self.assertEqual(log.read_bytes(), before)
+
     def test_resume_notices_and_run_preview(self):
         with fixture([]) as (t, _, requests):
             log = next(Path(t.env["NIB_HOME"]).joinpath("sessions").glob("*.jsonl"))
