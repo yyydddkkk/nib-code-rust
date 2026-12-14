@@ -14,6 +14,8 @@ use std::{
 
 const MAX_LOG: usize = 64 * 1024 * 1024;
 const MAX_SCRIPT: usize = 64 * 1024;
+const MISSING_RECORDING: &str = "ReplayMetadataNotFound: No replay recording found for this Run; \
+    recording must be enabled when the original Run executes.";
 
 struct Options {
     id: String,
@@ -275,10 +277,17 @@ pub fn cli(args: &[String], home: &Path) -> Result<()> {
     let dir = home.join("sessions");
     let outputs = dir.join(format!("{}.outputs", opt.id));
     let runs = logs::load_main(&read_log(&dir.join(format!("{}.jsonl", opt.id)))?)?;
-    let records = logs::load_calls(
-        &read_log(&dir.join(format!("{}.calls.jsonl", opt.id)))
-            .context("ReplayMetadataNotFound")?,
-    )?;
+    let calls = read_log(&dir.join(format!("{}.calls.jsonl", opt.id))).map_err(|err| {
+        if err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            err.context(MISSING_RECORDING)
+        } else {
+            err
+        }
+    })?;
+    let records = logs::load_calls(&calls)?;
     let script = opt
         .script
         .as_deref()
@@ -291,7 +300,7 @@ pub fn cli(args: &[String], home: &Path) -> Result<()> {
         let rec = records
             .iter()
             .find(|r| r.key == key)
-            .context("ReplayMetadataNotFound")?;
+            .context(MISSING_RECORDING)?;
         let report = replay_one(Some(run), rec, script.as_deref(), &outputs);
         if opt.json {
             println!("{}", serde_json::to_string(&report)?);

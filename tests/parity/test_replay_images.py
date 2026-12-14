@@ -603,6 +603,29 @@ class Replay(unittest.TestCase):
         self.assertNotIn(token, report["output"])
         self.assertEqual(report["output"], preview[0])
 
+    def test_missing_recording_explains_opt_in(self):
+        mock = self.mock()
+        self.ask(mock, ["1+2"])
+        missing_file = self.native_replay("--all", ok=False)
+        self.ask(mock, ["2+3"], "on", resume=True)
+        missing_key = self.native_replay("--run", "1:0", ok=False)
+        for stderr in (missing_file, missing_key):
+            self.assertIn("ReplayMetadataNotFound", stderr)
+            self.assertIn("No replay recording", stderr)
+            self.assertIn("enabled when the original Run executes", stderr)
+
+        report = self.native_replay("--all")
+        self.assertEqual((report["total"], report["matched"]), (1, 1))
+        self.assertTrue(self.native_replay("--run", "3:0")["match"])
+
+    def test_invalid_recording_is_not_reported_as_missing(self):
+        self.fixture("1+2", "3", [{}])
+        for contents in (b"{}\n", b"\xff\n"):
+            self.calls.write_bytes(contents)
+            stderr = self.command("--all", ok=False).stderr
+            self.assertNotIn("ReplayMetadataNotFound", stderr)
+            self.assertNotIn("No replay recording", stderr)
+
     def test_record_opt_in_resume_and_orphan_recovery(self):
         mock = self.mock()
         self.ask(mock, ["1+2"])
