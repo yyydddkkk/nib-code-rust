@@ -104,8 +104,26 @@ pub fn prepare(provider: Option<&str>, args: &Value) -> Result<Request, PrepareE
 }
 
 impl Request {
+    /// Use normalize instead for HTTP errors and non-Responses providers.
+    pub fn responses_stream(&self, status: u16) -> Option<ResponsesStream> {
+        (matches!(self.route, Route::Responses) && (200..300).contains(&status)).then(|| {
+            ResponsesStream {
+                remaining: Some(MAX_RESPONSE_BYTES),
+                count: self.count,
+                line: Vec::new(),
+                data: Vec::new(),
+                collector: Collector::default(),
+                sources: Vec::new(),
+            }
+        })
+    }
+
     /// Normalize one complete HTTP reply, including provider errors, to a tool value.
     pub fn normalize(&self, status: u16, body: &[u8]) -> Value {
+        if let Some(mut stream) = self.responses_stream(status) {
+            let _ = stream.feed(body);
+            return stream.finish();
+        }
         if body.len() > MAX_RESPONSE_BYTES {
             return failure("ResponseTooLarge");
         }
@@ -115,9 +133,6 @@ impl Request {
                 "HTTP {status}: {}",
                 &text[..text.floor_char_boundary(300)]
             ));
-        }
-        if matches!(self.route, Route::Responses) {
-            return responses(body, self.count);
         }
         let root: Value = match serde_json::from_slice(body) {
             Ok(root) => root,
@@ -261,31 +276,60 @@ fn anthropic(root: &Value, count: usize) -> Value {
     c.finish()
 }
 
-fn responses(body: &[u8], count: usize) -> Value {
-    let mut c = Collector::default();
+/// Incremental normalizer for a successful Responses HTTP body.
+pub struct ResponsesStream {
+    remaining: Option<usize>,
+    count: usize,
+    line: Vec<u8>,
+    data: Vec<u8>,
+    collector: Collector,
     // Sources have no enrichment fields: the first count unique URLs suffice.
-    let mut sources = Vec::new();
-    let mut data = Vec::new();
-    for raw in body.split(|&b| b == b'\n').chain([&[][..]]) {
-        let mut line = raw;
+    sources: Vec<Item>,
+}
+
+impl ResponsesStream {
+    /// Feed raw bytes, including SSE framing. Stop reading on false: the cumulative
+    /// limit was exceeded and finish will return ResponseTooLarge.
+    #[must_use]
+    pub fn feed(&mut self, chunk: &[u8]) -> bool {
+        self.remaining = self.remaining.and_then(|n| n.checked_sub(chunk.len()));
+        if self.remaining.is_none() {
+            return false;
+        }
+        for part in chunk.split_inclusive(|&b| b == b'\n') {
+            if let Some(end) = part.strip_suffix(b"\n") {
+                self.line.extend_from_slice(end);
+                self.end_line();
+            } else {
+                self.line.extend_from_slice(part);
+            }
+        }
+        true
+    }
+
+    fn end_line(&mut self) {
+        let mut line = self.line.as_slice();
         while let Some(rest) = line.strip_suffix(b"\r") {
             line = rest;
         }
-        if !line.is_empty() {
-            if let Some(value) = line.strip_prefix(b"data:") {
-                data.extend_from_slice(value);
-                data.push(b'\n');
-            }
-            continue;
+        if line.is_empty() {
+            self.end_event();
+        } else if let Some(value) = line.strip_prefix(b"data:") {
+            self.data.extend_from_slice(value);
+            self.data.push(b'\n');
         }
-        if data.is_empty() {
-            continue;
+        self.line.clear();
+    }
+
+    fn end_event(&mut self) {
+        if self.data.is_empty() {
+            return;
         }
-        let parsed = serde_json::from_slice::<Value>(&data);
-        data.clear();
+        let parsed = serde_json::from_slice::<Value>(&self.data);
+        self.data.clear();
         // Non-JSON events (including [DONE]) do not terminate collection.
         let Ok(event) = parsed else {
-            continue;
+            return;
         };
         match event["type"].as_str() {
             Some("response.failed" | "error") => {
@@ -296,7 +340,7 @@ fn responses(body: &[u8], count: usize) -> Value {
                 } else {
                     &event
                 };
-                c.error = Some(
+                self.collector.error = Some(
                     error["message"]
                         .as_str()
                         .unwrap_or("search request failed")
@@ -306,21 +350,23 @@ fn responses(body: &[u8], count: usize) -> Value {
             Some("response.output_item.done") => {
                 let item = &event["item"];
                 if item["type"] == "web_search_call" {
-                    c.searched = true;
+                    self.collector.searched = true;
                     for source in items(&item["action"]["sources"])
                         .iter()
                         .filter_map(Item::new)
                     {
-                        insert(&mut sources, source, count);
+                        insert(&mut self.sources, source, self.count);
                     }
                 } else if item["type"] == "message" {
                     for part in items(&item["content"]) {
-                        c.answer.push_str(part["text"].as_str().unwrap_or_default());
+                        self.collector
+                            .answer
+                            .push_str(part["text"].as_str().unwrap_or_default());
                         for note in items(&part["annotations"]) {
                             if note["type"] == "url_citation"
                                 && let Some(hit) = Item::new(note)
                             {
-                                insert(&mut c.results, hit, count);
+                                insert(&mut self.collector.results, hit, self.count);
                             }
                         }
                     }
@@ -329,10 +375,19 @@ fn responses(body: &[u8], count: usize) -> Value {
             _ => {}
         }
     }
-    for source in sources {
-        insert(&mut c.results, source, count);
+
+    /// Flush an unterminated final event before ranking citations ahead of sources.
+    pub fn finish(mut self) -> Value {
+        if self.remaining.is_none() {
+            return failure("ResponseTooLarge");
+        }
+        self.end_line();
+        self.end_event();
+        for source in self.sources {
+            insert(&mut self.collector.results, source, self.count);
+        }
+        self.collector.finish()
     }
-    c.finish()
 }
 
 #[cfg(test)]
@@ -398,6 +453,84 @@ data: [DONE]"#;
                 req.normalize(200, body.as_bytes()),
                 json!({"ok":false,"error":"quota"})
             );
+        }
+    }
+
+    fn check_splits(req: &Request, body: &[u8], expected: Value) {
+        let whole = req.normalize(200, body);
+        assert_eq!(whole, expected);
+        for split in 0..=body.len() {
+            let mut stream = req.responses_stream(200).unwrap();
+            assert!(stream.feed(&body[..split]));
+            assert!(stream.feed(&[]));
+            assert!(stream.feed(&body[split..]));
+            assert_eq!(stream.finish(), whole, "split at byte {split}");
+        }
+        let mut stream = req.responses_stream(200).unwrap();
+        for byte in body.chunks(1) {
+            assert!(stream.feed(byte));
+        }
+        assert_eq!(stream.finish(), whole);
+    }
+
+    #[test]
+    fn responses_stream_citations_and_terminal_events() {
+        let body = r#": keep-alive
+data: malformed
+
+data: {"type":"response.output_item.done",
+data: "item":{"type":"web_search_call","action":{"sources":[{"url":"a"},{"url":"b"},{"url":"c"}]}}}
+
+data: {"type":"response.output_item.done","item":{"type":"message","content":[{"text":"東京 🌐","annotations":[{"type":"url_citation","title":"Café","url":"c"}]}]}}
+
+data: {"type":"response.completed"}"#
+            .replace('\n', "\r\n");
+        check_splits(
+            &request("codex"),
+            body.as_bytes(),
+            json!({"ok":true,"answer":"東京 🌐","results":[
+                {"url":"c","title":"Café","summary":""},
+                {"url":"a","title":"a","summary":""}
+            ]}),
+        );
+        for event in [
+            r#"{"type":"response.failed","response":{"error":{"message":"limité"}}}"#,
+            r#"{"type":"error","error":{"message":"limité"}}"#,
+            r#"{"type":"error","message":"limité"}"#,
+        ] {
+            let failed = format!("{body}\r\n\r\ndata: [DONE]\r\n\r\ndata:{event}");
+            check_splits(&request("openai"), failed.as_bytes(), failure("limité"));
+        }
+    }
+
+    #[test]
+    fn responses_stream_cumulative_limit_is_sticky() {
+        let req = request("openai");
+        let search = b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\"}}\n\n";
+        let mut stream = req.responses_stream(200).unwrap();
+        assert!(stream.feed(search));
+        assert!(stream.collector.searched);
+        assert!(stream.line.is_empty() && stream.data.is_empty());
+        let padding = vec![b':'; MAX_RESPONSE_BYTES - search.len()];
+        for part in padding.chunks(8192) {
+            assert!(stream.feed(part));
+        }
+        assert!(stream.feed(&[]));
+        assert!(!stream.feed(b"\n"));
+        assert!(!stream.feed(&[]));
+        assert_eq!(stream.finish(), failure("ResponseTooLarge"));
+
+        let mut exact = req.responses_stream(200).unwrap();
+        assert!(exact.feed(search));
+        assert!(exact.feed(&padding));
+        assert_eq!(exact.finish(), json!({"ok":true,"results":[]}));
+    }
+
+    #[test]
+    fn responses_stream_only_for_successful_responses_routes() {
+        assert!(request("codex").responses_stream(429).is_none());
+        for name in ["anthropic", "deepseek"] {
+            assert!(request(name).responses_stream(200).is_none());
         }
     }
 
