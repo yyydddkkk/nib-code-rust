@@ -1,4 +1,4 @@
-//! Offline Lite: a snapshot, not a resumed Session. Never open a writer,
+//! Offline Lite: per-command snapshots, not a resumed Session. Never open a writer,
 //! resolve credentials, evaluate a Run or start a Turn worker.
 use super::Resume;
 use crate::session::log::{self, Log};
@@ -14,13 +14,17 @@ use std::{
 };
 
 const HELP: &str = "/help       List commands
-/status     Show saved Session settings and Run status
-/run N      Show saved output for Run N
+/status     Read current saved Session settings and Run status
+/run N      Read current saved output for Run N
 /quit       Exit
 Offline only: select a saved Session with -c or --resume ID. Live Turns are unavailable.";
 
 pub fn run(selection: Option<Resume>) -> Result<()> {
-    let saved = selection.map(Snapshot::load).transpose()?;
+    // Preserve startup validation, but never serve this potentially stale view.
+    // Like Lite's showRun, retain the selector: -c means latest at lookup time.
+    if let Some(selected) = &selection {
+        Snapshot::load(selected)?;
+    }
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
     const LIMIT: usize = 16 * 1024;
@@ -54,8 +58,12 @@ pub fn run(selection: Option<Resume>) -> Result<()> {
             "/quit" if arg.is_empty() => return Ok(()),
             "/help" => writeln!(out, "{HELP}")?,
             "/status" if !arg.is_empty() => writeln!(out, "nib: Use /status")?,
-            "/status" => match &saved {
-                Some(s) => s.status(&mut out)?,
+            "/status" => match &selection {
+                Some(selected) => {
+                    if let Some(s) = Snapshot::refresh(selected, &mut out)? {
+                        s.status(&mut out)?;
+                    }
+                }
                 None => writeln!(out, "nib: No saved Session selected; use -c or --resume ID")?,
             },
             "/run" => {
@@ -65,7 +73,10 @@ pub fn run(selection: Option<Resume>) -> Result<()> {
                     || number.bytes().all(|b| b == b'0')
                 {
                     writeln!(out, "nib: Use /run N (for example, /run 1)")?;
-                } else if let Some(s) = &saved {
+                } else if let Some(selected) = &selection {
+                    let Some(s) = Snapshot::refresh(selected, &mut out)? else {
+                        continue;
+                    };
                     let n = number.parse::<usize>().unwrap_or(usize::MAX);
                     match s.runs.get(n - 1) {
                         None => writeln!(out, "nib: No such Run in this session")?,
@@ -123,7 +134,18 @@ struct SavedRun {
 }
 
 impl Snapshot {
-    fn load(selection: Resume) -> Result<Self> {
+    // A failed lookup must neither expose stale output nor end navigation.
+    fn refresh(selection: &Resume, out: &mut impl Write) -> Result<Option<Self>> {
+        match Self::load(selection) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) => {
+                writeln!(out, "nib: Cannot refresh saved Session: {e}")?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn load(selection: &Resume) -> Result<Self> {
         let home = env::var_os("NIB_HOME")
             .filter(|v| !v.is_empty())
             .context("Offline Lite requires explicit NIB_HOME")?;
@@ -133,11 +155,15 @@ impl Snapshot {
             "Invalid sessions directory"
         );
         let id = match selection {
-            Resume::Id(id) => id,
+            Resume::Id(id) => id.clone(),
             Resume::Latest => Log::latest(&dir, &env::current_dir()?)?,
         };
         let file =
             open_regular(&dir.join(format!("{id}.jsonl"))).context("Cannot read saved Session")?;
+        ensure!(
+            file.metadata()?.len() <= log::RECORD_LIMIT as u64,
+            "Offline Lite Session exceeds 64 MiB"
+        );
         let mut snapshot = Self {
             outputs: dir.join(format!("{id}.outputs")),
             id,

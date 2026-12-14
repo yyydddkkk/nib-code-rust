@@ -11,6 +11,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import contextmanager
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -270,6 +272,107 @@ class CliTest(unittest.TestCase):
                 for text in ("private", "wrong directory", "placeholder", "tools.write", "\x1b"):
                     self.assertNotIn(text, shown)
         self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    @contextmanager
+    def lite_navigation(self, *selection):
+        # Synchronize mutations with the flushed prompt, not process startup.
+        transcript = self.root / "transcript"
+        with transcript.open("wb") as output, subprocess.Popen(
+                [str(BIN), "--lite", *selection], cwd=self.root, env=self.env,
+                stdin=subprocess.PIPE, stdout=output, stderr=subprocess.PIPE) as proc:
+            offset = 0
+
+            def command(line=None):
+                nonlocal offset
+                if line is not None:
+                    proc.stdin.write(line.encode() + b"\n")
+                    proc.stdin.flush()
+                deadline = time.monotonic() + 5
+                while True:
+                    chunk = transcript.read_bytes()[offset:]
+                    if chunk.endswith(b"nib > "):
+                        offset += len(chunk)
+                        return chunk[:-6].decode()
+                    if proc.poll() is not None or time.monotonic() >= deadline:
+                        self.fail(f"Missing Lite prompt after {line!r}: {chunk!r}")
+                    time.sleep(0.01)
+
+            try:
+                self.assertEqual(command(), "")
+                yield command
+                _, errors = proc.communicate(b"/quit\n", timeout=5)
+                self.assertEqual(proc.returncode, 0, errors)
+                self.assertEqual(errors, b"")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    def test_lite_refresh_appends_and_completion(self):
+        sid = "a" * 32
+        log = self.lite_fixture(sid, "original")
+        # The fixture ends with a history replacement, not another Run.
+        row = {"from": 1, "model": "updated", "messages": [
+            {"role": "assistant", "tool_calls": [
+                {"id": "d", "function": {"name": "run", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "d", "content": "appended"}]}
+        with self.lite_navigation("--resume", sid) as command:
+            self.assertIn("No such Run", command("/run 4"))
+            with log.open("ab") as f:
+                f.write(json.dumps(row).encode())
+            partial = log.read_bytes()
+            self.assertIn("Runs: 3", command("/status"))
+            self.assertIn("No such Run", command("/run 4"))
+            self.assertEqual(log.read_bytes(), partial)
+            with log.open("ab") as f:
+                f.write(b"\n")
+            self.assertEqual(command("/run 4"), "Run 4 output\nappended\n")
+            self.assertIn("Model: updated", command("/status"))
+            self.assertIn("No saved output", command("/run 3"))
+            event = {"id": "task-1", "state": "finished",
+                     "completion": {"step": 1, "run_index": 3, "ok": True, "output": "done"}}
+            with log.open("a") as f:
+                f.write(json.dumps({"background": event}) + "\n")
+                f.write('{"from":3,"messages":[')
+            saved = log.read_bytes()
+            status = command("/status")
+            self.assertIn("Runs: 4", status)
+            self.assertIn("Run 3 · completed", status)
+            self.assertEqual(command("/run 3"), "Run 3 output\ndone\n")
+            self.assertEqual(command("/run 1"), "Run 1 output\noriginal\n")
+            self.assertEqual(log.read_bytes(), saved)
+        self.assertFalse((self.root / "proof").exists())
+
+    def test_lite_refresh_replacement_and_recovery(self):
+        sid = "a" * 32
+        log = self.lite_fixture(sid, "before")
+        with self.lite_navigation("--resume", sid) as command:
+            self.assertIn("before", command("/run 1"))
+            replacement = self.root / "replacement"
+            updated = log.read_bytes().replace(b"before", b"after!")
+            replacement.write_bytes(updated)
+            replacement.replace(log)
+            other = self.lite_fixture("b" * 32, "other session")
+            os.utime(other, (log.stat().st_mtime + 10,) * 2)
+            self.assertEqual(command("/run 1"), "Run 1 output\nafter!\n")
+            log.write_bytes(b"not json\n")
+            self.assertIn("Cannot refresh", command("/status"))
+            self.assertEqual(log.read_bytes(), b"not json\n")
+            with log.open("wb") as f:
+                f.truncate(64 * 1024 * 1024 + 1)
+            self.assertIn("exceeds 64 MiB", command("/run 1"))
+            log.unlink()
+            if os.name == "posix":
+                log.symlink_to(other)
+                self.assertIn("Cannot refresh", command("/run 1"))
+                log.unlink()
+            self.assertIn("Cannot refresh", command("/run 1"))
+            log.write_bytes(updated)
+            self.assertEqual(command("/run 1"), "Run 1 output\nafter!\n")
+        with self.lite_navigation("-c") as command:
+            self.assertIn("other session", command("/run 1"))
+            os.utime(log, (other.stat().st_mtime + 10,) * 2)
+            self.assertIn("after!", command("/run 1"))
+            self.assertIn(f"Saved Session: {sid}", command("/status"))
 
     def test_lite_background_and_verified_output(self):
         sid = "d" * 32

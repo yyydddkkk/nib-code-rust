@@ -46,6 +46,7 @@ Development isolation: NIB_HOME defaults to ~/.nib-rust, not ~/.nib.
 CODEX_HOME defaults to $NIB_HOME/codex; set it explicitly to use another store.
 
 Lite is read-only: /help, /status (saved settings), /run N, /quit. No live Turns.
+  /status and /run reread saved history (--resume fixes the ID; -c finds latest).
 Plugin execution and in-place updates require further integration.
 ";
 
