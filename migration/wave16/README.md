@@ -69,6 +69,30 @@ Do not change the acceptance ledger or remove exclusions to make a gate pass.
 | EX-04 | `f948afa`: explicit expansion and authorized read guidance. `test_indexed_skill_reads_obey_workspace_roots` covers both permitted and denied reads. | No additional workspace rights or plugin execution. |
 | REL-19 | `698b8d6`: `scripts/bench_record.py` pairs isolated Rust Sessions, validates output and sidecars, and omits warmups. | Instrumentation only, not a matched Zig/Release performance comparison. |
 
+## Waves 19–20: offline components and Session image handoff
+
+- EX-11 (`cd25f55`) and EX-12 (`70068c4`) have offline MCP catalog and
+  bounded HTML rendering primitives. Neither exposes live network access
+  or starts an MCP server. Transport and explicit Session binding are open.
+- PRES-08/09 (`1e72d8c`, `89c075a`): explicit workspace view stores bounded
+  images, reports metadata, and hands owned references to Session. Chat
+  groups sibling tool results before a user image follow-up. Responses uses
+  multipart tool output for OpenAI and Codex and a follow-up for other hosts.
+  Anthropic nests the attachment. The budget spans user and tool images;
+  child snapshots and summaries omit pixels. Offline replay uses metadata
+  only, with separate flags to preserve old capability lists.
+- Evidence: `tests/parity/test_user_images.py` covers the four-image
+  concurrent cap, provider placement, no-vision refusal, resume after file
+  removal and replay without pixels. `test_websocket_view_incremental_and_full_replay`
+  checks Codex reuse and fallback. This does not verify clipboard acquisition,
+  background Run adoption, MCP image results or Windows storage.
+- Local cumulative migration check at the integrated code: 282 Rust tests
+  passed / 2 ignored, 329 Python tests passed / 26 skipped. Additional suites:
+  extensions 22, replay_images 34, user_images 17, tui 38, cli_release 40,
+  bench_record 6, ci 9. The initial additional TUI run hit a selection
+  timing failure; after `42d45c0` waited for idle before model/effort changes,
+  the full TUI suite passed. No acceptance, publishing or cutover.
+
 ## Remaining work, in dependency order
 
 1. **Session boundaries** (BG16-05/07/08/11/12, PRES-17). Align reuse
@@ -80,9 +104,9 @@ Do not change the acceptance ledger or remove exclusions to make a gate pass.
    MCP discovery, schema/call dispatch, fetch and provider search require
    explicit capability contracts and isolated fixtures. Do not enable child
    host access, arbitrary plugin execution or detached processes as a shortcut.
-3. **Images and presentation** (PRES-08/09/12–22). Establish owned tool-image
-   handoff with byte limits before provider-specific placement and replay.
-   User-selected images are not equivalent. Verify PTY behavior on native hosts.
+3. **Images and presentation** (PRES-08/09/12–22). Extend the foreground
+   image path to future background and MCP handoffs. Keep clipboard and
+   native PTY evidence distinct from explicit workspace view.
 4. **Release blockers** (REL-06/07/08/10/12/14/16/17/21). Live Lite, update
    and install transactions, Windows terminal behavior, CI orchestration,
    platform isolation, native memory evidence and a real final gate remain.
