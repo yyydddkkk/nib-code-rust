@@ -1,4 +1,6 @@
 //! Deterministic ignore-aware search over explicitly authorized workspaces.
+pub mod web;
+
 use super::files::{FILE_LIMIT, RunFiles, bounded_read, check_cancel};
 use anyhow::{Result, anyhow};
 use globset::{GlobBuilder, GlobMatcher};
