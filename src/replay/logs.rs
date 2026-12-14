@@ -17,6 +17,7 @@ impl fmt::Display for Key {
 pub(super) struct Run {
     pub code: String,
     pub expected: Option<String>,
+    pub completion_ok: Option<bool>,
     pub summary: Option<String>,
     pub hook_payload: Option<String>,
     pub source_reference: bool,
@@ -36,6 +37,16 @@ enum Origin {
 
 fn string(v: &Value, k: &str) -> Option<String> {
     v[k].as_str().map(str::to_owned)
+}
+fn identity(v: &Value, k: &str) -> Result<Option<String>> {
+    if v[k].is_null() {
+        return Ok(None);
+    }
+    Ok(Some(
+        string(v, k)
+            .filter(|id| !id.is_empty())
+            .context("InvalidReplayLog: invalid identity")?,
+    ))
 }
 fn nat(v: &Value) -> Result<usize> {
     Ok(v.as_u64().context("InvalidReplayLog")?.try_into()?)
@@ -60,9 +71,17 @@ fn completion(runs: &mut BTreeMap<Key, Run>, id: Option<&str>, c: &Value) -> Res
     // next registration with the same ID.
     match &run.origin {
         Origin::Foreground => return Ok(()),
-        Origin::Background(want) if id.is_some_and(|actual| actual != want) => return Ok(()),
+        Origin::Background(want) if id != Some(want.as_str()) => return Ok(()),
         _ => {}
     }
+    if let Some(actual) = identity(c, "rust_recording_id")?
+        && run.recording_id.as_ref() != Some(&actual)
+    {
+        return Ok(());
+    }
+    run.completion_ok = c["ok"].as_bool();
+    run.full_output = string(c, "full_output");
+    run.hook_payload = string(c, "hook_payload");
     run.expected = Some(string(c, "output").context("InvalidReplayLog")?);
     run.summary = string(c, "completion_summary");
     run.remaining_steps = None;
@@ -105,7 +124,9 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
         ensure!(!torn, "InvalidReplayLog");
         if !row["background"].is_null() {
             let event = &row["background"];
-            if event["state"].is_null() || event["state"] == "finished" {
+            if (event["kind"].is_null() || event["kind"] == "run")
+                && (event["state"].is_null() || event["state"] == "finished")
+            {
                 completion(&mut runs, event["id"].as_str(), &event["completion"])?;
             }
             continue;
@@ -149,8 +170,20 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
         if !appended || !row["forked_from"].is_null() {
             continue;
         }
+        // Tool call IDs are local to their assistant message. Consume each
+        // result once even when multiple Steps were appended in one record.
+        let mut results = HashMap::<&str, Vec<&Value>>::new();
+        if let Some(items) = row["run_results"].as_array() {
+            for result in items.iter().rev() {
+                if let Some(id) = result["tool_call_id"].as_str() {
+                    results.entry(id).or_default().push(result);
+                }
+            }
+        }
         for (m, msg) in messages.iter().enumerate() {
-            if row["deliveries"].is_null() {
+            if row["deliveries"].is_null()
+                && (msg["background_kind"].is_null() || msg["background_kind"] == "run")
+            {
                 completion(
                     &mut runs,
                     msg["background_id"].as_str(),
@@ -194,6 +227,7 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
                 let mut run = Run {
                     code,
                     expected: None,
+                    completion_ok: None,
                     summary: None,
                     hook_payload: None,
                     source_reference: source.is_some_and(|s| s.1),
@@ -202,17 +236,14 @@ pub(super) fn load_main(data: &str) -> Result<BTreeMap<Key, Run>> {
                     full_output: None,
                     origin: Origin::Legacy,
                 };
-                if let Some(result) = row["run_results"]
-                    .as_array()
-                    .and_then(|a| a.iter().find(|r| r["tool_call_id"] == id))
-                {
+                if let Some(result) = results.get_mut(id).and_then(Vec::pop) {
                     run.summary = string(result, "completion_summary");
                     run.hook_payload = string(result, "hook_payload");
                     run.remaining_steps = result["remaining_steps"].as_u64();
-                    run.recording_id = string(result, "rust_recording_id");
+                    run.recording_id = identity(result, "rust_recording_id")?;
                     run.full_output = string(result, "full_output");
                     run.origin = Origin::Foreground;
-                    if let Some(id) = string(result, "background_id") {
+                    if let Some(id) = identity(result, "background_id")? {
                         run.origin = Origin::Background(id);
                         expected = None;
                     } else if let Some(own) = string(result, "output") {
@@ -282,11 +313,11 @@ pub(super) struct Recording {
     pub mcp_tools: bool,
     pub search_tools: bool,
 }
-pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
+pub(super) fn load_calls(data: &str, runs: &BTreeMap<Key, Run>) -> Result<Vec<Recording>> {
     let mut records = Vec::<Recording>::new();
     let mut by_key = HashMap::new();
-    let mut resolved = HashMap::<String, (Value, bool)>::new();
-    let mut expanded_bytes = 0usize;
+    let mut literals = Vec::new();
+    let mut aliases = Vec::new();
     for row in rows(data) {
         let row = row?;
         let key = Key(nat(&row["step"])?, nat(&row["run"])?);
@@ -327,7 +358,7 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
                 "InvalidReplayLog"
             );
             r.end = Some(end.into());
-            r.recording_id = string(meta, "rust_recording_id");
+            r.recording_id = identity(meta, "rust_recording_id")?;
             r.process_tools = meta["rust_process_tools"] == true;
             r.background_tools = meta["rust_background_tools"] == true;
             r.llm_tools = meta["rust_llm_tools"] == true;
@@ -354,8 +385,8 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
                 );
                 let pure: PureRecording = serde_json::from_value(pure.clone())?;
                 ensure!(
-                    !pure.id.is_empty(),
-                    "InvalidReplayLog: missing recording ID"
+                    !pure.id.is_empty() && r.recording_id.as_ref().is_none_or(|id| *id == pure.id),
+                    "InvalidReplayLog: inconsistent recording ID"
                 );
                 r.incomplete |= pure.result.console.len() != pure.result.console_bytes
                     || pure.result.source_bytes > super::MAX_SCRIPT;
@@ -366,33 +397,21 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
         ensure!(row.get("args").is_some(), "InvalidReplayLog");
         let mut e: Entry = serde_json::from_value(row.clone())?;
         if e.ok {
+            let position = (i, r.entries.len());
             if let Some(hash) = e.result.get("same_as").and_then(Value::as_str) {
-                if let Some((result, truncated)) = resolved.get(hash) {
-                    expanded_bytes =
-                        expanded_bytes.saturating_add(result.as_str().map_or(0, str::len));
-                    ensure!(
-                        expanded_bytes <= super::MAX_LOG,
-                        "replay alias expansion exceeds byte limit"
-                    );
-                    e.result = result.clone();
-                    e.truncated |= truncated;
-                } else {
-                    e.result = Value::Null;
-                }
-            }
-            if e.result.is_null() {
+                aliases.push((position, hash.to_owned(), literals.len()));
+            } else if e.result.is_null() {
                 // Missing data must reject, unlike a recorded JSON "null".
                 r.incomplete = true;
-                r.entries.push(e);
-                continue;
-            }
-            ensure!(e.result.is_string(), "InvalidReplayLog");
-            ensure!(
-                e.result.as_str().is_some_and(|s| s.len() <= 1024 * 1024),
-                "replay result exceeds record byte limit"
-            );
-            if let Some(hash) = row["sha256"].as_str().filter(|h| !h.is_empty()) {
-                resolved.insert(hash.into(), (e.result.clone(), e.truncated));
+            } else {
+                let text = e.result.as_str().context("InvalidReplayLog")?;
+                ensure!(
+                    text.len() <= 1024 * 1024,
+                    "replay result exceeds record byte limit"
+                );
+                if let Some(hash) = row["sha256"].as_str().filter(|h| !h.is_empty()) {
+                    literals.push((hash.to_owned(), position));
+                }
             }
         } else {
             ensure!(row.get("result").is_none(), "InvalidReplayLog");
@@ -414,6 +433,58 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
         }
         r.incomplete |= r.end.is_none()
             || (0..r.entries.len()).any(|i| !indices.contains(&i) || !seq.contains(&i));
+    }
+    // Native groups can reach disk in either order. Only a verified literal
+    // from a committed group may supply another Run's virtual tool result.
+    let mut verified = HashMap::new();
+    if !aliases.is_empty() {
+        use sha2::{Digest, Sha256};
+        for (hash, (i, j)) in &literals {
+            let source = &records[*i];
+            if !source.incomplete
+                && source.recording_id.is_some()
+                && runs
+                    .get(&source.key)
+                    .is_some_and(|run| run.recording_id == source.recording_id)
+            {
+                let text = source.entries[*j].result.as_str().unwrap();
+                if format!("{:x}", Sha256::digest(text)) == *hash {
+                    verified.insert(hash.as_str(), (*i, *j));
+                }
+            }
+        }
+    }
+    // Pinned logs use backward references, including truncated prefixes.
+    let mut prior = HashMap::new();
+    let mut cursor = 0;
+    let mut expanded_bytes = 0usize;
+    for ((i, j), hash, count) in aliases {
+        for (key, pos) in &literals[cursor..count] {
+            prior.insert(key.as_str(), *pos);
+        }
+        cursor = count;
+        let lookup = if records[i].recording_id.is_some() {
+            &verified
+        } else {
+            &prior
+        };
+        let Some(&(src, entry)) = lookup.get(hash.as_str()) else {
+            records[i].entries[j].result = Value::Null;
+            records[i].incomplete = true;
+            continue;
+        };
+        let source = &records[src].entries[entry];
+        expanded_bytes = expanded_bytes.saturating_add(source.result.as_str().unwrap().len());
+        ensure!(
+            expanded_bytes <= super::MAX_LOG,
+            "replay alias expansion exceeds byte limit"
+        );
+        let (result, truncated) = (source.result.clone(), source.truncated);
+        records[i].entries[j].result = result;
+        records[i].entries[j].truncated |= truncated;
+        records[i].incomplete |= truncated;
+    }
+    for r in &mut records {
         r.entries.sort_by_key(|e| e.index);
     }
     Ok(records)

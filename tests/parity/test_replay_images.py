@@ -161,6 +161,112 @@ class Replay(unittest.TestCase):
             log.write(b'"}\n')
         self.command("--all", ok=False)
 
+    def test_native_background_interleaving_and_interrupted_footer(self):
+        # Reuse both public IDs; only the Step, Run index and native identity
+        # together identify the completion and recording.
+        code = 'await tools.write({path:"proof",content:"never"}); console.log("done")'
+        rows = [{"from": 2 * i, "messages": [assistant(code), tool("registered")],
+                 "run_results": [{"tool_call_id": "r", "background_id": "r1",
+                                  "rust_recording_id": str(i + 1), "remaining_steps": 1}]}
+                for i in range(5)]
+        rows.extend({"background": finished(i, "done")} for i in (5, 4, 3, 1))
+        for invalid in (dict(finished(2, "done"), kind="bash"),
+                        dict(finished(2, "done"), id=None),
+                        dict(finished(2, "done"), state="lost"),
+                        finished(2, "done", rust_recording_id="1")):
+            rows.append({"background": invalid})
+        entries = [call(0, 0, "write", {"path": "proof", "content": "never"}, {}, step=i)
+                   for i in range(1, 6)]
+
+        def footer(step, **extra):
+            return meta(step, output_policy=3, rust_recording_id=str(step), **extra)
+
+        self.write(rows, [entries[2], entries[1], footer(2), entries[4], entries[0],
+                          footer(3, end="cancelled"), entries[3], footer(1),
+                          meta(4, output_policy=3, rust_recording_id="1")])
+        with self.calls.open("ab") as f:
+            f.write(json.dumps(footer(5)).encode())  # Valid JSON, not committed.
+        report = self.replay("--all")
+        self.assertEqual((report["matched"], report["undetermined"], report["divergences"]),
+                         (1, 4, 0), report)
+        self.assertEqual([(r["run"], r["end"]) for r in report["reports"]],
+                         [("3:0", "cancelled"), ("2:0", "ok"), ("5:0", None),
+                          ("1:0", "ok"), ("4:0", "ok")])
+        for r in report["reports"]:
+            self.assertEqual(self.replay("--run", r["run"]), r)
+            self.assertEqual(r["incomplete"], r["run"] != "1:0")
+        self.assertEqual(report["reports"][-1]["output"], "")
+        with self.calls.open("ab") as f:
+            f.write(b"\n")
+        self.assertTrue(self.replay("--run", "5:0")["match"])
+        with self.main.open("a") as f:
+            f.write(json.dumps({"background": finished(2, "done\n")}) + "\n")
+        changed = self.replay("--run", "2:0")
+        self.assertIs(changed["match"], False)
+        self.assertEqual(changed["divergence"], "output differs")
+        self.assertFalse((self.root / "proof").exists())
+
+    def test_reused_call_id_in_one_append_keeps_each_runs_output(self):
+        messages = [assistant('console.log("late")'), tool("registered"),
+                    assistant('console.log("own")'), tool("own\nInbox: late")]
+        results = [{"tool_call_id": "r", "background_id": "r1", "rust_recording_id": "a"},
+                   {"tool_call_id": "r", "output": "own", "rust_recording_id": "b"}]
+        rows = [{"messages": messages, "run_results": results,
+                 "deliveries": [receipt(finished(1, "late"), "fold")]},
+                {"background": finished(2, "late")}]
+        calls = [meta(2, output_policy=3, rust_recording_id="b"),
+                 meta(1, output_policy=3, rust_recording_id="a")]
+        self.write(rows, calls)
+        result = self.replay("--all")
+        self.assertEqual(result["matched"], 2, result)
+        self.assertEqual([r["output"] for r in result["reports"]], ["own", "late"])
+        # A native footer must not silently become an unkeyed legacy one.
+        del results[1]["rust_recording_id"], calls[0]["meta"]["rust_recording_id"]
+        self.write(rows, calls)
+        self.assertTrue(self.replay("--run", "2:0")["incomplete"])
+
+    def test_native_background_alias_needs_verified_committed_literal(self):
+        code = 'console.log((await tools.read({path:"missing"})).text)'
+        rows = [{"from": 2 * i, "messages": [assistant(code), tool("registered")],
+                 "run_results": [{"tool_call_id": "r", "background_id": "r1",
+                                  "rust_recording_id": name}]}
+                for i, name in enumerate(("early", "late"))]
+        rows.extend({"background": finished(i, "saved")} for i in (2, 1))
+        literal = call(0, 0, "read", {"path": "missing"}, {"text": "saved"})
+        digest = hashlib.sha256(literal["result"].encode()).hexdigest()
+        literal["sha256"] = digest
+        alias = dict(literal, step=2, result={"same_as": digest})
+        early = meta(1, output_policy=3, rust_recording_id="early")
+        late = meta(2, output_policy=3, rust_recording_id="late")
+        self.write(rows, [alias, late, literal, early])
+        self.assertEqual(self.replay("--all")["matched"], 2)
+        for source in ([literal], [literal, meta(1, rust_recording_id="late")],
+                       [literal, meta(1, rust_recording_id="early", incomplete=True)],
+                       [dict(literal, result='{"text":"tampered"}'), early]):
+            with self.subTest(source=source):
+                self.write(rows, [*source, alias, late])
+                result = self.replay("--run", "2:0")
+                self.assertTrue(result["incomplete"], result)
+                self.assertIsNone(result["match"])
+                self.assertNotIn("tampered", result["output"])
+
+    def test_native_pure_undelivered_background_completion(self):
+        self.ask(self.mock(), ['console.log("actual")'], "on")
+        rows = list(map(json.loads, self.main.read_text().splitlines()))
+        step = next(row for row in rows if row.get("run_results"))
+        step["run_results"][0].update(background_id="r1", remaining_steps=2)
+        next(m for m in step["messages"] if m["role"] == "tool")["content"] = "registered"
+        event = finished(1, "summary\nactual", completion_summary="summary")
+        rows.append({"background": event})
+        self.main.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        result = self.native_replay("--run", "1:0")
+        self.assertTrue(result["match"], result)
+        self.assertEqual(result["output"], "summary\nactual")
+        event["ok"] = event["completion"]["ok"] = False
+        with self.main.open("a") as f:
+            f.write(json.dumps({"background": event}) + "\n")
+        self.assertIs(self.native_replay("--run", "1:0")["match"], False)
+
     def native_host_fixture(self, code, expected, calls, **flags):
         self.write([{"messages": [assistant(code), tool(expected)],
                      "run_results": [{"tool_call_id": "r", "rust_recording_id": "host"}]}],

@@ -121,6 +121,37 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>, outputs:
         end: rec.end.clone(),
     };
     let Some(run) = run else { return report };
+    let summary = run
+        .summary
+        .as_deref()
+        .filter(|s| script.is_none() && s.len() <= rec.budget / 3);
+    let payload = run.hook_payload.as_deref().filter(|_| script.is_none());
+    let budget = rec
+        .budget
+        .saturating_sub(summary.map_or(0, |s| s.len() + 1))
+        .saturating_sub(payload.map_or(0, |s| s.len() + 1));
+    let decorate = |mut text: String| {
+        if let Some(summary) = summary {
+            text = format!("{summary}\n{text}");
+        }
+        if let Some(payload) = payload {
+            text.push('\n');
+            text.push_str(payload);
+        }
+        if run.source_reference && (rec.pure.is_none() || script.is_none()) {
+            text.push_str(&format!(
+                "\nSource: {} (rerun executes from the beginning; prior effects may repeat)",
+                rec.key
+            ));
+        }
+        if let Some(left) = run.remaining_steps.filter(|n| *n <= 3) {
+            text.push_str(&format!("\n[{left} Steps left in this Turn]"));
+        }
+        text
+    };
+    let status_matches = run
+        .completion_ok
+        .is_none_or(|ok| ok == (rec.end.as_deref() == Some("ok")));
     if let Some(pure) = &rec.pure {
         // A native sidecar is evidence only for its exact committed Run.
         if run.recording_id.as_ref() != Some(&pure.id) {
@@ -141,7 +172,7 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>, outputs:
             .map(|_| output::native_footer(outputs, &record));
         let reference = saved.as_deref();
         let preview = if rec.policy == 3 {
-            let Some(preview) = record.session_preview(rec.budget, reference) else {
+            let Some(preview) = record.session_preview(budget, reference) else {
                 return report;
             };
             preview
@@ -159,29 +190,26 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>, outputs:
         } else {
             preview
         };
-        let mut content = if rec.policy == 3 {
-            comparison.session_display(*record.end() != crate::sandbox::End::Ok)
-        } else {
-            serde_json::to_string(&comparison).expect("serialize Run preview")
-        };
-        if rec.policy == 3 && run.source_reference && script.is_none() {
-            content.push_str(&format!(
-                "\nSource: {} (rerun executes from the beginning; prior effects may repeat)",
-                rec.key
-            ));
-        }
-        if let Some(left) = run.remaining_steps.filter(|n| *n <= 3) {
-            content.push_str(&format!("\n[{left} Steps left in this Turn]"));
-        }
-        if rec.policy == 3 {
+        let content = if rec.policy == 3 {
+            let content =
+                decorate(comparison.session_display(*record.end() != crate::sandbox::End::Ok));
             report.output = engine::mask(&content);
-        }
+            content
+        } else {
+            let mut content = serde_json::to_string(&comparison).expect("serialize Run preview");
+            if let Some(left) = run.remaining_steps.filter(|n| *n <= 3) {
+                content.push_str(&format!("\n[{left} Steps left in this Turn]"));
+            }
+            content
+        };
         report.incomplete = rec.incomplete || record.incomplete() || run.expected.is_none();
         let end_equal = Some(record.end().as_str()) == rec.end.as_deref();
         if let Some(result) = record.into_pure_result() {
             if script.is_none() && !report.incomplete {
-                let equal =
-                    result == pure.result && end_equal && run.expected.as_ref() == Some(&content);
+                let equal = result == pure.result
+                    && end_equal
+                    && status_matches
+                    && run.expected.as_ref() == Some(&content);
                 report.r#match = Some(equal);
                 if !equal {
                     report.divergence = Some("output differs".into());
@@ -193,43 +221,15 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>, outputs:
         return report;
     }
     // A native host recording has to belong to the exact committed Run.
-    if run.recording_id != rec.recording_id {
+    if run.recording_id != rec.recording_id || (rec.policy == 3 && rec.recording_id.is_none()) {
         return report;
     }
     let eval = engine::evaluate(script.unwrap_or(&run.code), rec, script.is_some());
-    let summary = run
-        .summary
-        .as_deref()
-        .filter(|s| script.is_none() && s.len() <= rec.budget / 3);
-    let payload = run.hook_payload.as_deref().filter(|_| script.is_none());
-    let budget = rec
-        .budget
-        .saturating_sub(summary.map_or(0, |s| s.len() + 1))
-        .saturating_sub(payload.map_or(0, |s| s.len() + 1));
     let save = run
         .expected
         .as_deref()
         .filter(|s| s.contains("[full output"))
         .map(|_| outputs);
-    let decorate = |mut text: String| {
-        if let Some(summary) = summary {
-            text = format!("{summary}\n{text}");
-        }
-        if let Some(payload) = payload {
-            text.push('\n');
-            text.push_str(payload);
-        }
-        if run.source_reference {
-            text.push_str(&format!(
-                "\nSource: {} (rerun executes from the beginning; prior effects may repeat)",
-                rec.key
-            ));
-        }
-        if let Some(left) = run.remaining_steps.filter(|n| *n <= 3) {
-            text.push_str(&format!("\n[{left} Steps left in this Turn]"));
-        }
-        text
-    };
     let text = if let Some(record) = eval.record.as_ref() {
         let saved = run
             .full_output
@@ -259,7 +259,14 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>, outputs:
         } else {
             &report.output
         };
-        let equal = report.divergence.is_none() && run.expected.as_ref() == Some(comparison);
+        let end_equal = eval
+            .record
+            .as_ref()
+            .is_none_or(|record| Some(record.end().as_str()) == rec.end.as_deref());
+        let equal = report.divergence.is_none()
+            && end_equal
+            && status_matches
+            && run.expected.as_ref() == Some(comparison);
         report.r#match = Some(equal);
         if !equal && report.divergence.is_none() {
             report.divergence = Some("output differs".into());
@@ -284,7 +291,7 @@ pub fn cli(args: &[String], home: &Path) -> Result<()> {
             err
         }
     })?;
-    let records = logs::load_calls(&calls)?;
+    let records = logs::load_calls(&calls, &runs)?;
     let script = opt
         .script
         .as_deref()
