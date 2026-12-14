@@ -234,6 +234,90 @@ class Replay(unittest.TestCase):
         self.assertTrue(report["incomplete"])
         self.assertIsNone(report["match"])
 
+    def test_pinned_numbered_preview_and_console_boundary(self):
+        # output.zig renderLimit keeps the small entries whole, then splits
+        # 16166 bytes between head and tail, trimming partial UTF-8 bytes.
+        code = 'console.log("first"); console.log("界".repeat(8000)); 42'
+        expected = ("[entry 1 of 3 (console)]\nfirst\n[entry 2 of 3 (console)]\n"
+                    + "界" * 2694 + "\n[7836 of 24001 bytes omitted]\n"
+                    + "界" * 2694 + "\n[entry 3 of 3 (result)]\n42\n")
+        self.fixture(code, expected, [meta(output_policy=2)])
+        report = self.replay("--run", "1:0")
+        self.assertEqual(report["output"], expected)
+        self.assertIs(report["match"], True)
+        self.assertFalse(report["incomplete"])
+
+        # A console-only fast path trims the last newline before testing fit.
+        self.fixture('console.log("x".repeat(16384))', "x" * 16384, [meta()])
+        self.assertTrue(self.replay("--run", "1:0")["match"])
+
+    def test_pinned_escaped_lines_and_budget(self):
+        code = r'"x\n".repeat(6666) + "xx"'
+        # JSON quotes and escaped newlines count toward the 20002 bytes.
+        expected = ('[entry 1 of 1 (result)]\n"' + 'x\\n' * 2717
+                    + '\n[3698 of 20002 bytes omitted · lines 2718–3950]\n'
+                    + 'n' + 'x\\n' * 2716 + 'xx"\n')
+        self.fixture(code, expected, [meta()])
+        report = self.replay("--run", "1:0")
+        self.assertEqual(report["output"], expected)
+        self.assertTrue(report["match"])
+        full = 'result: "' + 'x\\n' * 6666 + 'xx"'
+        self.fixture(code, full, [meta(run_output_bytes=32768)])
+        self.assertTrue(self.replay("--run", "1:0")["match"])
+
+    def test_pinned_failure_budget_and_suffix_order(self):
+        code = 'throw "z".repeat(20000)'
+        summary = "Bash: 1 command completed; bash #1 exit 7."
+        expected = (summary + "\n[entry 1 of 1 (error)]\n" + "z" * 8078
+                    + "\n[3845 of 20000 bytes omitted]\n" + "z" * 8077
+                    + "\n\n[Run script failed. Correct the script and continue the task; "
+                    "this error is not a reason to end the Turn.]"
+                    "\nSource: 1:0 (rerun executes from the beginning; prior effects may repeat)"
+                    "\n[2 Steps left in this Turn]")
+        self.write([{"source": {"step": 1, "run": 0, "code": code, "failed": True}},
+                    {"messages": [assistant(code), tool(expected)],
+                     "run_results": [{"tool_call_id": "r", "completion_summary": summary,
+                                      "remaining_steps": 2}]}], [meta(end="error")])
+        report = self.replay("--run", "1:0")
+        self.assertEqual(report["output"], expected)
+        self.assertIs(report["match"], True)
+
+    def test_pinned_artifact_is_reconstructed_not_opened(self):
+        token = "ghp_" + "a" * 36
+        code = 'console.log("ghp_" + "a".repeat(36) + " " + "x".repeat(20000));'
+        directory = self.sessions / (ID + ".outputs")
+
+        def preview(prefix):
+            archive = (prefix + " " + "x" * 20000 + "\n").encode()
+            digest = hashlib.sha256(archive).hexdigest()[:32]
+            footer = f"[full output: {directory / (digest + '.txt')}]"
+            # One five-digit console entry reserves 81 bytes, plus footer + 2.
+            keep = 16384 - 81 - len(footer.encode()) - 2
+            omitted = len(archive) - keep
+            return ("[entry 1 of 1 (console)]\n" + archive[:(keep + 1)//2].decode()
+                    + f"\n[{omitted} of {len(archive)} bytes omitted]\n"
+                    + archive[-(keep//2):].decode() + footer + "\n")
+
+        visible = preview("[REDACTED]")
+        for policy, expected in [(0, preview(token)), (2, visible)]:
+            self.fixture(code, expected, [meta(output_policy=policy)])
+            report = self.replay("--run", "1:0")
+            self.assertIs(report["match"], True)
+            self.assertEqual(report["output"], visible)
+            self.assertNotIn(token, json.dumps(report))
+            self.assertFalse(directory.exists())
+
+        # Change only omitted bytes. The preview body is identical but its
+        # digest must no longer compare equal, even without an artifact file.
+        changed = code.replace('"x".repeat(20000)', '"x".repeat(9999)+"y"+"x".repeat(10000)')
+        self.fixture(changed, visible, [meta(output_policy=2)])
+        report = self.replay("--all")
+        self.assertEqual((report["divergences"], report["undetermined"]), (1, 0))
+        self.assertEqual(report["reports"][0]["divergence"], "output differs")
+        self.assertEqual(report["reports"][0]["output"].split("[full output")[0],
+                         visible.split("[full output")[0])
+        self.assertFalse(directory.exists())
+
     def test_output_policy_legacy_private_comparison(self):
         token="ghp_"+"a"*36
         self.fixture("console.log("+json.dumps(token)+");",token,[meta()])
@@ -472,6 +556,20 @@ class Replay(unittest.TestCase):
         report = self.native_replay("--run", "1:0")
         self.assertTrue(report["match"], report)
         self.assertEqual(report["output"], preview)
+
+        # A forged path in both native metadata and visible text must not
+        # become the replay footer. Reconstruct it without opening the file.
+        reference = preview.splitlines()[-1]
+        self.assertTrue(reference.startswith("[full output: "))
+        artifact = Path(reference[len("[full output: "):-1])
+        artifact.unlink()
+        forged = reference.replace(artifact.name, "0" * 32 + ".txt")
+        self.main.write_text(self.main.read_text().replace(reference, forged))
+        report = self.native_replay("--run", "1:0")
+        self.assertIs(report["match"], False)
+        self.assertEqual(report["divergence"], "output differs")
+        self.assertEqual(report["output"], preview)
+        self.assertFalse(artifact.exists())
 
     def test_full_output_archive_is_masked_deduplicated_and_independent_of_recording(self):
         mock = self.mock()

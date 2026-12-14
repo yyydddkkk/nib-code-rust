@@ -1,6 +1,7 @@
 //! Offline compatibility reader. No Session/Provider initialization or real tool dispatch.
 mod engine;
 mod logs;
+mod output;
 
 use anyhow::{Context, Result, bail, ensure};
 use logs::{Key, Recording, Run};
@@ -97,7 +98,7 @@ struct Report {
     end: Option<String>,
 }
 
-fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Report {
+fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>, outputs: &Path) -> Report {
     let mut report = Report {
         run: rec.key.to_string(),
         r#match: None,
@@ -125,7 +126,12 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
         );
         report.uses_time = time;
         report.uses_random = random;
-        let reference = run.full_output.as_deref().filter(|_| script.is_none());
+        let saved = run
+            .full_output
+            .as_ref()
+            .filter(|_| script.is_none())
+            .map(|_| output::native_footer(outputs, &record));
+        let reference = saved.as_deref();
         let preview = if rec.policy == 3 {
             let Some(preview) = record.session_preview(rec.budget, reference) else {
                 return report;
@@ -183,77 +189,74 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
         return report;
     }
     let eval = engine::evaluate(script.unwrap_or(&run.code), rec, script.is_some());
-    let canonical = eval.record.is_some();
     let summary = run
         .summary
         .as_deref()
         .filter(|s| script.is_none() && s.len() <= rec.budget / 3);
-    let mut text = if let Some(record) = eval.record.as_ref() {
-        let budget = rec
-            .budget
-            .saturating_sub(summary.map_or(0, |s| s.len() + 1))
-            .saturating_sub(
-                run.hook_payload
-                    .as_ref()
-                    .filter(|_| script.is_none())
-                    .map_or(0, |s| s.len() + 1),
-            );
-        let reference = run.full_output.as_deref().filter(|_| script.is_none());
+    let payload = run.hook_payload.as_deref().filter(|_| script.is_none());
+    let budget = rec
+        .budget
+        .saturating_sub(summary.map_or(0, |s| s.len() + 1))
+        .saturating_sub(payload.map_or(0, |s| s.len() + 1));
+    let save = run
+        .expected
+        .as_deref()
+        .filter(|s| s.contains("[full output"))
+        .map(|_| outputs);
+    let decorate = |mut text: String| {
+        if let Some(summary) = summary {
+            text = format!("{summary}\n{text}");
+        }
+        if let Some(payload) = payload {
+            text.push('\n');
+            text.push_str(payload);
+        }
+        if run.source_reference {
+            text.push_str(&format!(
+                "\nSource: {} (rerun executes from the beginning; prior effects may repeat)",
+                rec.key
+            ));
+        }
+        if let Some(left) = run.remaining_steps.filter(|n| *n <= 3) {
+            text.push_str(&format!("\n[{left} Steps left in this Turn]"));
+        }
+        text
+    };
+    let text = if let Some(record) = eval.record.as_ref() {
+        let saved = run
+            .full_output
+            .as_ref()
+            .filter(|_| script.is_none())
+            .map(|_| output::native_footer(outputs, record));
+        let reference = saved.as_deref();
         let Some(preview) = record.session_preview(budget, reference) else {
             return report;
         };
         preview.session_display(*record.end() != crate::sandbox::End::Ok)
     } else {
-        eval.output
+        eval.outcome.render(budget, save, true)
     };
-    if script.is_none()
-        && let Some(summary) = &run.summary
-        && summary.len() <= rec.budget / 3
-    {
-        text = format!("{summary}\n{text}");
-    }
-    if script.is_none()
-        && let Some(payload) = &run.hook_payload
-    {
-        text.push('\n');
-        text.push_str(payload);
-    }
-    if run.source_reference {
-        text.push_str(&format!(
-            "\nSource: {} (rerun executes from the beginning; prior effects may repeat)",
-            rec.key
-        ));
-    }
-    if let Some(left) = run.remaining_steps.filter(|n| *n <= 3) {
-        text.push_str(&format!("\n[{left} Steps left in this Turn]"));
-    }
-    // The full pinned numbered-entry/artifact renderer is not yet integrated.
-    let oversized = !canonical
-        && (text.len() > rec.budget
-            || run
-                .expected
-                .as_deref()
-                .is_some_and(|s| s.contains("[full output")));
-    report.incomplete = rec.incomplete || eval.incomplete || run.expected.is_none() || oversized;
+    report.output = engine::mask(&decorate(text));
+    report.incomplete = rec.incomplete || eval.incomplete || run.expected.is_none();
     report.divergence = eval.divergence;
     report.uses_time = eval.uses_time;
     report.uses_random = eval.uses_random;
-    // Legacy comparison takes place on raw text, but reports use masking.
-    let mut masked = engine::mask(&text);
-    if !canonical && masked.len() > rec.budget {
-        let marker = "\n[bytes omitted]";
-        masked.truncate(masked.floor_char_boundary(rec.budget - marker.len()));
-        masked.push_str(marker);
-    }
     if script.is_none() && !report.incomplete {
-        let comparison = if rec.policy == 0 { &text } else { &masked };
+        // Historic recordings compare privately before redaction, including
+        // their original byte allocation and content-addressed footer.
+        let raw;
+        let comparison = if rec.policy == 0 && eval.record.is_none() {
+            raw = decorate(eval.outcome.render(budget, save, false));
+            &raw
+        } else {
+            &report.output
+        };
         let equal = report.divergence.is_none() && run.expected.as_ref() == Some(comparison);
         report.r#match = Some(equal);
         if !equal && report.divergence.is_none() {
             report.divergence = Some("output differs".into());
         }
     }
-    report.output = masked;
     report.divergence = report.divergence.map(|s| engine::mask(&s));
     report
 }
@@ -261,6 +264,7 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>) -> Repor
 pub fn cli(args: &[String], home: &Path) -> Result<()> {
     let opt = Options::parse(args)?;
     let dir = home.join("sessions");
+    let outputs = dir.join(format!("{}.outputs", opt.id));
     let runs = logs::load_main(&read(&dir.join(format!("{}.jsonl", opt.id)), MAX_LOG)?)?;
     let records = logs::load_calls(
         &read(&dir.join(format!("{}.calls.jsonl", opt.id)), MAX_LOG)
@@ -277,7 +281,7 @@ pub fn cli(args: &[String], home: &Path) -> Result<()> {
             .iter()
             .find(|r| r.key == key)
             .context("ReplayMetadataNotFound")?;
-        let report = replay_one(Some(run), rec, script.as_deref());
+        let report = replay_one(Some(run), rec, script.as_deref(), &outputs);
         if opt.json {
             println!("{}", serde_json::to_string(&report)?);
         } else {
@@ -307,7 +311,7 @@ pub fn cli(args: &[String], home: &Path) -> Result<()> {
         let mut reports = Vec::new();
         let mut report_bytes = 0usize;
         for r in &records {
-            let report = replay_one(runs.get(&r.key), r, None);
+            let report = replay_one(runs.get(&r.key), r, None, &outputs);
             report_bytes = report_bytes.saturating_add(
                 report.output.len() + report.divergence.as_ref().map_or(0, String::len),
             );

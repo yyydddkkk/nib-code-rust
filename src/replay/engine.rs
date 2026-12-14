@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(super) struct Evaluation {
-    pub output: String,
+    pub outcome: super::output::Outcome,
     pub record: Option<RunRecord>,
     pub divergence: Option<String>,
     pub incomplete: bool,
@@ -22,7 +22,7 @@ const PRELUDE: &str = include_str!("virtual.js");
 
 pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation {
     let mut result = Evaluation {
-        output: String::new(),
+        outcome: Default::default(),
         record: None,
         divergence: None,
         incomplete: false,
@@ -31,7 +31,10 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
     };
     if code.len() > super::MAX_SCRIPT {
         result.incomplete = true;
-        result.output = "Replay source exceeds byte limit".into();
+        result
+            .outcome
+            .logs
+            .append("Replay source exceeds byte limit");
         return result;
     }
     let logs = Rc::new(RefCell::new(Capture::default()));
@@ -47,17 +50,23 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
         let ctx = Context::full(&rt)?;
         ctx.with(|ctx| {
             let capture = logs.clone();
-            ctx.globals().set("__log", Function::new(ctx.clone(), move |line: String| {
-                capture.borrow_mut().append(&line);
-            })?)?;
-            let entries = serde_json::to_string(&rec.entries).map_err(|_| rquickjs::Error::Unknown)?;
+            ctx.globals().set(
+                "__log",
+                Function::new(ctx.clone(), move |line: String| {
+                    capture.borrow_mut().append(&line);
+                })?,
+            )?;
+            let entries =
+                serde_json::to_string(&rec.entries).map_err(|_| rquickjs::Error::Unknown)?;
             ctx.globals().set("__entries", entries)?;
             ctx.globals().set("__start", rec.start as f64)?;
             ctx.globals().set("__script", script)?;
-            ctx.globals().set("__nativeFileTools",canonical)?;
-            ctx.globals().set("__nativeProcessTools",rec.process_tools)?;
-            ctx.globals().set("__nativeBackgroundTools",rec.background_tools)?;
-            ctx.globals().set("__nativeLlmTools",rec.llm_tools)?;
+            ctx.globals().set("__nativeFileTools", canonical)?;
+            ctx.globals()
+                .set("__nativeProcessTools", rec.process_tools)?;
+            ctx.globals()
+                .set("__nativeBackgroundTools", rec.background_tools)?;
+            ctx.globals().set("__nativeLlmTools", rec.llm_tools)?;
             let driver: Object = ctx.eval(PRELUDE)?;
             let settle: Function = driver.get("settle")?;
             let status: Function = driver.get("status")?;
@@ -82,12 +91,19 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
                 let promise = completion?;
                 let object: Object = promise.result().ok_or(rquickjs::Error::WouldBlock)??;
                 let mut value: Value = object.get("value")?;
-                if let Some(p) = value.as_promise() { value = p.result().ok_or(rquickjs::Error::WouldBlock)??; }
-                if value.is_undefined() { return Ok(None); }
+                if let Some(p) = value.as_promise() {
+                    value = p.result().ok_or(rquickjs::Error::WouldBlock)??;
+                }
+                if value.is_undefined() {
+                    return Ok(None);
+                }
                 match ctx.json_stringify(value.clone()) {
                     Ok(Some(s)) => Ok(Some(s.to_string()?)),
                     Ok(None) => Ok(Some(Coerced::<String>::from_js(&ctx, value)?.0)),
-                    Err(rquickjs::Error::Exception) => { ctx.catch(); Ok(Some(Coerced::<String>::from_js(&ctx,value)?.0)) },
+                    Err(rquickjs::Error::Exception) => {
+                        ctx.catch();
+                        Ok(Some(Coerced::<String>::from_js(&ctx, value)?.0))
+                    }
                     Err(e) => Err(e),
                 }
             })();
@@ -116,34 +132,18 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
                 }
                 return Ok(());
             }
-            let mut text = logs.borrow().full.trim_end_matches('\n').to_owned();
-            if let Some(value) = value {
-                append(&mut text, &format!("result: {value}"));
-            }
-            if let Some(message) = error {
-                append(&mut text, &message);
-                append(&mut text, "[Run script failed. Correct the script and continue the task; this error is not a reason to end the Turn.]");
-            }
-            if text.is_empty() { text = "(no output)".into(); }
-            result.output = text;
+            result.outcome.value = value;
+            result.outcome.error = error;
             Ok(())
         })
     })();
-    if run.is_err() || start.elapsed() >= Duration::from_secs(1) || logs.borrow().full_truncated {
+    result.outcome.logs = std::mem::take(&mut *logs.borrow_mut());
+    if run.is_err() || start.elapsed() >= Duration::from_secs(1) {
         result.incomplete = true;
-        if result.output.is_empty() {
-            result.output = logs.borrow().full.clone();
-        }
     }
     result
 }
 
-fn append(text: &mut String, line: &str) {
-    if !text.is_empty() {
-        text.push('\n');
-    }
-    text.push_str(line);
-}
 fn describe(ctx: &Ctx<'_>, e: rquickjs::Error) -> String {
     if matches!(e, rquickjs::Error::Exception) {
         let value = ctx.catch();
