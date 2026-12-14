@@ -66,14 +66,18 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
             options.filename = Some("<run>".into());
             let completion = ctx.eval_with_options::<Promise, _>(code, options);
             // Each recorded delivery is separated by a complete microtask drain.
-            loop {
-                ctx.drain_jobs().map_err(|e| match e.into_value(&ctx) { Ok(v) => ctx.throw(v), Err(e) => e })?;
-                if !settle.call::<_, bool>(())? { break; }
-            }
-            let state: Object = status.call(())?;
-            result.divergence = state.get("divergence")?;
-            result.uses_time = state.get("uses_time")?;
-            result.uses_random = state.get("uses_random")?;
+            let drain = || -> rquickjs::Result<()> {
+                loop {
+                    ctx.drain_jobs().map_err(|e| match e.into_value(&ctx) {
+                        Ok(v) => ctx.throw(v),
+                        Err(e) => e,
+                    })?;
+                    if !settle.call::<_, bool>(())? {
+                        return Ok(());
+                    }
+                }
+            };
+            drain()?;
             let answer: rquickjs::Result<Option<String>> = (|| {
                 let promise = completion?;
                 let object: Object = promise.result().ok_or(rquickjs::Error::WouldBlock)??;
@@ -87,33 +91,38 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
                     Err(e) => Err(e),
                 }
             })();
+            let blocked = matches!(answer, Err(rquickjs::Error::WouldBlock));
+            let (value, error) = match answer {
+                Ok(value) => (value, None),
+                Err(rquickjs::Error::WouldBlock) => (None, None),
+                Err(e) if canonical => (None, Some(sandbox::describe_error(&ctx, e))),
+                Err(e) => (None, Some(describe(&ctx, e))),
+            };
+            // toJSON, toString and error conversion may enqueue more calls.
+            // Take the final status only after those continuations have run.
+            drain()?;
+            let state: Object = status.call(())?;
+            result.divergence = state.get("divergence")?;
+            result.uses_time = state.get("uses_time")?;
+            result.uses_random = state.get("uses_random")?;
+            if blocked && (canonical || result.divergence.is_none()) {
+                result.incomplete = true;
+            }
             if canonical {
-                let (value,error)=match answer {
-                    Ok(value)=>(value,None),
-                    Err(rquickjs::Error::WouldBlock)=>{
-                        result.incomplete=true;
-                        return Ok(());
-                    }
-                    Err(e)=>(None,Some(sandbox::describe_error(&ctx,e))),
-                };
-                let capture=std::mem::take(&mut *logs.borrow_mut());
-                result.incomplete|=capture.full_truncated;
-                result.record=Some(RunRecord::from_virtual(code,capture,value,error));
+                if !blocked {
+                    let capture = std::mem::take(&mut *logs.borrow_mut());
+                    result.incomplete |= capture.full_truncated;
+                    result.record = Some(RunRecord::from_virtual(code, capture, value, error));
+                }
                 return Ok(());
             }
             let mut text = logs.borrow().full.trim_end_matches('\n').to_owned();
-            match answer {
-                Ok(Some(value)) => append(&mut text, &format!("result: {value}")),
-                Ok(None) => {}
-                Err(e) => {
-                    if matches!(e, rquickjs::Error::WouldBlock) {
-                        if result.divergence.is_none() { result.incomplete = true; }
-                    } else {
-                        let message = describe(&ctx, e);
-                        append(&mut text, &message);
-                        append(&mut text, "[Run script failed. Correct the script and continue the task; this error is not a reason to end the Turn.]");
-                    }
-                }
+            if let Some(value) = value {
+                append(&mut text, &format!("result: {value}"));
+            }
+            if let Some(message) = error {
+                append(&mut text, &message);
+                append(&mut text, "[Run script failed. Correct the script and continue the task; this error is not a reason to end the Turn.]");
             }
             if text.is_empty() { text = "(no output)".into(); }
             result.output = text;

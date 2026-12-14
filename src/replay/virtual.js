@@ -1,7 +1,7 @@
 (() => {
     const entries = JSON.parse(__entries), start = __start, script = __script, log = __log, native = __nativeFileTools, processTools = __nativeProcessTools, backgroundTools=__nativeBackgroundTools,llmTools=__nativeLlmTools;
     delete globalThis.__entries; delete globalThis.__start; delete globalThis.__script; delete globalThis.__log; delete globalThis.__nativeFileTools; delete globalThis.__nativeProcessTools; delete globalThis.__nativeBackgroundTools; delete globalThis.__nativeLlmTools;
-    const stringify = JSON.stringify, parse = JSON.parse, str = String, NativeDate = Date;
+    const stringify = JSON.stringify, parse = JSON.parse, str = String, integer = Number.isInteger, NativeDate = Date;
     const equal = (a,b) => {
         if (a === b) return true;
         if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
@@ -33,10 +33,8 @@
     let index = 0, seq = 0, divergence = null;
     const expected = e => e ? 'name='+e.name+' args='+stringify(e.args) : 'no call';
     const names = new Set([...(native ? ['read','write','edit','glob','grep','sleep',...(processTools?['bash']:[]),...(llmTools?['llm','agent']:[]),...(backgroundTools?['wait','stop']:[])] : ['mcp','mcp_schema','sleep','read','view','edit','write','grep','glob','fetch','search','bash','stop','llm','agent']), ...entries.map(e=>e.name)]);
-    const invoke = (name,args={}) => new Promise((resolve,reject) => {
-        if (native && name==='grep' && args?.pattern instanceof RegExp)
-            args={...args,pattern:args.pattern.source,ignore_case:args.ignore_case??args.pattern.ignoreCase};
-        const i = index++, actual = parse(stringify(args ?? {}));
+    const invoke = (name,json) => new Promise((resolve,reject) => {
+        const i = index++, actual = parse(json);
         const e = script ? entries.find(e=>e.name===name && equal(e.args,actual)) : entries.find(e=>e.index===i);
         if (!e || e.name!==name || !equal(e.args,actual)) {
             if (!script) divergence ??= 'index '+i+': expected '+expected(e)+'; actual name='+name+' args='+stringify(actual);
@@ -45,7 +43,16 @@
         }
         pending.push({e,resolve,reject,name});
     });
-    globalThis.tools = Object.freeze(Object.fromEntries([...names].map(name=>[name,args=>invoke(name,args)])));
+    // Keep the async bridge: host settlement resumes this wrapper before
+    // the caller's continuation. Invalid sleeps never acquire a call index.
+    const call = async (name,args) => {
+        if (name==='sleep' && (!integer(args) || args<0 || args>2147483647))
+            throw new Error('sleep: ms must be an integer in 0..2147483647');
+        if (native && name==='grep' && args?.pattern instanceof RegExp)
+            args={...args,pattern:args.pattern.source,ignore_case:args.ignore_case??args.pattern.ignoreCase};
+        return await invoke(name,stringify(args ?? {}));
+    };
+    globalThis.tools = Object.freeze(Object.fromEntries([...names].map(name=>[name,args=>call(name,args)])));
     return Object.freeze({
         settle() {
             if ((!script && divergence) || !pending.length) return false;
@@ -57,11 +64,19 @@
             const {e,resolve,reject,name} = pending.splice(i,1)[0];
             seq++;
             if (!e) reject(new Error('not recorded: '+name));
-            else if (!e.ok) reject(new Error(native && name!=="sleep" ? name+": "+e.error : e.error));
             else {
-                let value;
-                try { value = parse(e.result); } catch { value = e.result; }
-                resolve(value);
+                const fail = message => reject(new Error(native && name==='sleep' ? message : name+': '+message));
+                const payload = e.ok ? e.result : e.error;
+                if (payload == null) fail('recorded result unavailable');
+                else if (!e.ok) fail(payload);
+                else {
+                    try { resolve(parse(payload)); }
+                    catch (error) {
+                        // Only a truncated JSON prefix is a raw string result.
+                        if (e.truncated) resolve(payload);
+                        else fail(error.message);
+                    }
+                }
             }
             return true;
         },

@@ -88,6 +88,104 @@ class Replay(unittest.TestCase):
         self.assertEqual(report["output"],"alpha\nalpha\nnot recorded: read")
         self.assertFalse(report["incomplete"])
 
+    def test_sleep_validation_precedes_record_binding(self):
+        code = """
+            const bad = [undefined,null,true,'1',{},[],NaN,Infinity,-Infinity,-1,.5,2147483648];
+            const errors = await Promise.all(bad.map(ms =>
+                tools.sleep(ms).then(() => 'accepted', e => e.message)));
+            console.log(errors.length, errors.every(s =>
+                s === 'sleep: ms must be an integer in 0..2147483647'));
+            [await tools.sleep(-0), await tools.sleep(2147483647)]
+        """
+        self.fixture(code, "12 true\nresult: [null,null]",
+                     [call(0, 0, "sleep", 0), call(1, 1, "sleep", 2147483647), meta()])
+        report = self.replay("--run", "1:0")
+        self.assertTrue(report["match"], report)
+        self.assertFalse(report["uses_time"])
+        script = self.root / "sleep.js"
+        script.write_text("await tools.sleep(2147483647); await tools.sleep(2147483647)")
+        diagnostic = self.replay("--run", "1:0", "--script", str(script))
+        self.assertEqual(diagnostic["output"], "result: null")
+        self.assertFalse(diagnostic["incomplete"])
+
+    def test_worker_timer_microtask_checkpoints(self):
+        code = """
+            const worker = tools.read({path:'virtual'});
+            await tools.sleep(0);
+            const timer = tools.sleep(0);
+            const chain = worker.then(r => r.text).then(x => x).then(x => x);
+            console.log(await Promise.race([chain, timer.then(() => 'timer')]));
+        """
+        for worker_seq, winner in [(1, "worker"), (2, "timer")]:
+            with self.subTest(winner=winner):
+                self.fixture(code, winner, [
+                    call(1, 0, "sleep", 0),
+                    call(0, worker_seq, "read", {"path": "virtual"}, {"text": "worker"}),
+                    call(2, 3 - worker_seq, "sleep", 0), meta()])
+                report = self.replay("--run", "1:0")
+                self.assertTrue(report["match"], report)
+                self.assertFalse(report["incomplete"])
+
+    def test_conversion_callbacks_drain_before_comparison(self):
+        callback = """Promise.resolve().then(() => tools.sleep(0))
+            .then(() => tools.read()).then(r => console.log(r.text, Date.now()));"""
+        for code, end, output in [
+            ("({toJSON() {" + callback + "return 7;}})", "ok", "result: 7"),
+            ("throw {toString() {" + callback + "return 'original';}}", "error",
+             "original\n[Run script failed. Correct the script and continue the task; "
+             "this error is not a reason to end the Turn.]"),
+        ]:
+            with self.subTest(end=end):
+                self.fixture(code, "converted 1700000000123\n" + output, [
+                    call(0, 0, "sleep", 0), call(1, 1, "read", {}, {"text": "converted"}),
+                    meta(end=end)])
+                report = self.replay("--run", "1:0")
+                self.assertTrue(report["match"], report)
+                self.assertTrue(report["uses_time"])
+
+    def test_escaped_read_and_repeated_recorded_failures(self):
+        text = '你😀"\\\\\t\x00\r\n' + r'\n\u0000'
+        page = {"text": text, "next_offset": None}
+        message = "denied: " + text
+        code = """
+            const page = await tools.read();
+            const errors = [];
+            for (let i=0; i<2; i++) {
+                try { await tools.read({path:'missing'}); }
+                catch (e) { errors.push(e.message); }
+            }
+            [page, errors]
+        """
+        failed = [dict(step=1, run=0, index=i, seq=i, name="read", args={"path": "missing"},
+                       ok=False, error=message) for i in (1, 2)]
+        expected = json.dumps([page, ["read: " + message] * 2],
+                              ensure_ascii=False, separators=(",", ":"))
+        self.fixture(code, "result: " + expected, [call(0, 0, "read", {}, page), *failed, meta()])
+        report = self.replay("--run", "1:0")
+        self.assertTrue(report["match"], report)
+        self.assertEqual(report["output"], "result: " + expected)
+
+    def test_truncated_prefix_vs_missing_and_invalid_result(self):
+        code = """try { const x = await tools.read(); console.log(typeof x, x.length); }
+                  catch (e) { console.log(e.message); }"""
+        row = call(0, 0, "read", {})
+        row["result"] = '{"text":"' + 'x' * (1024 * 1024 - 9)
+        self.fixture(code, "unused", [dict(row, truncated=True), meta()])
+        report = self.replay("--run", "1:0")
+        self.assertTrue(report["incomplete"])
+        self.assertIsNone(report["match"])
+        self.assertEqual(report["output"], "string 1048576")
+        row["result"] = '{"text":'
+        self.fixture(code, "unused", [row, meta()])
+        self.assertTrue(self.replay("--run", "1:0")["output"].startswith("read: "))
+        del row["result"]
+        for ok in (True, False):
+            self.fixture(code, "unused", [dict(row, ok=ok), meta()])
+            report = self.replay("--run", "1:0")
+            self.assertTrue(report["incomplete"])
+            self.assertIsNone(report["match"])
+            self.assertEqual(report["output"], "read: recorded result unavailable")
+
     def test_first_argument_divergence(self):
         self.fixture('await tools.read({path:"actual"});',"not relevant",
                      [call(0,0,"read",{"path":"expected"},{}),meta()])

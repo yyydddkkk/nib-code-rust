@@ -346,13 +346,14 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
                     e.result = result.clone();
                     e.truncated |= truncated;
                 } else {
-                    e.result = Value::String(String::new());
-                    e.truncated = true;
+                    e.result = Value::Null;
                 }
             }
             if e.result.is_null() {
-                e.result = Value::String(String::new());
-                e.truncated = true;
+                // Missing data must reject, unlike a recorded JSON "null".
+                r.incomplete = true;
+                r.entries.push(e);
+                continue;
             }
             ensure!(e.result.is_string(), "InvalidReplayLog");
             ensure!(
@@ -365,7 +366,6 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
         } else {
             ensure!(row.get("result").is_none(), "InvalidReplayLog");
             if e.error.is_none() {
-                e.error = Some(String::new());
                 e.truncated = true;
             }
         }
