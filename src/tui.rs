@@ -7,6 +7,7 @@ mod markdown;
 mod model;
 mod paths;
 mod selection;
+mod switches;
 
 use crate::session::log::SessionChoice;
 use anyhow::Result;
@@ -148,6 +149,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Keyboard shortcuts"),
     ("/status", "Turn details"),
     ("/model", "Choose model"),
+    ("/mcp", "List or enable MCP servers for new sessions"),
+    ("/plugins", "List or enable plugins for new sessions"),
     ("/effort", "Choose reasoning effort"),
     ("/image", "Select an image path for next message"),
     ("/image-clear", "Remove all selected images"),
@@ -162,6 +165,7 @@ enum Menu {
     Models(Vec<catalog::Choice>),
     Sessions(Vec<SessionChoice>),
     Efforts,
+    Switches(switches::Switches),
     Panel(Vec<String>),
     ModelDetails {
         qualified: String,
@@ -176,6 +180,7 @@ impl Menu {
             Self::Models(h) => h.len(),
             Self::Sessions(h) => h.len(),
             Self::Efforts => EFFORTS.len(),
+            Self::Switches(s) => s.len(),
             Self::Panel(h) | Self::ModelDetails { lines: h, .. } => h.len(),
         }
     }
@@ -192,6 +197,7 @@ impl Menu {
                 .map_or_else(|| "No matching catalog models".into(), |c| c.qualified()),
             Self::Sessions(h) => format!("{} · {}", &h[i].id[..8], model::safe_name(&h[i].preview)),
             Self::Efforts => format!("/effort {}", EFFORTS[i]),
+            Self::Switches(s) => s.label(i),
             Self::Panel(h) | Self::ModelDetails { lines: h, .. } => h[i].clone(),
         }
     }
@@ -490,6 +496,12 @@ impl Ui {
             return true; // keep the draft; never send it with an uncertain identity
         }
         let text = self.editor.text.trim();
+        if let Some(menu) = switches::command(text) {
+            self.editor.clear();
+            self.selected = 0;
+            self.menu = Some(menu);
+            return true;
+        }
         // A catalog command is always local, even with no matches, after Esc,
         // after bracketed paste, or while a Turn is active.
         if let Some(query) = catalog::argument(text) {
@@ -608,6 +620,7 @@ impl Ui {
                 "Enter send · Shift+Enter newline".into(),
                 "Ctrl+O toggle Run · Ctrl+S toggle Simple mode".into(),
                 "PgUp/PgDn scroll · Esc cancel".into(),
+                "/mcp · /plugins · Space toggle for new sessions".into(),
                 "/image <path> select · /image-clear remove selections".into(),
                 "/resume <id or prefix> · /resume opens the Session picker".into(),
             ]),
@@ -714,6 +727,12 @@ impl Ui {
             }
             _ => {}
         }
+        if let Some(Menu::Switches(menu)) = &mut self.menu {
+            if !ctrl {
+                menu.key(k.code, &mut self.selected);
+            }
+            return true;
+        }
         if k.code == KeyCode::Enter
             && !shift
             && matches!(self.menu, Some(Menu::ModelDetails { .. }))
@@ -783,7 +802,9 @@ impl Ui {
                         }
                         return true;
                     }
-                    Menu::Panel(_) | Menu::ModelDetails { .. } => unreachable!(),
+                    Menu::Switches(_) | Menu::Panel(_) | Menu::ModelDetails { .. } => {
+                        unreachable!()
+                    }
                 },
                 _ => {}
             }
@@ -930,7 +951,7 @@ impl Ui {
                 let editor_rows = wrap(&self.editor.text, self.width);
                 let (cy, cx) = self.editor.position(&editor_rows);
                 let panel_h = self.menu.as_ref().map_or(0, |m| {
-                    let len = if matches!(m, Menu::Models(_)) {
+                    let len = if matches!(m, Menu::Models(_) | Menu::Switches(_)) {
                         m.len().max(1)
                     } else {
                         m.len()
@@ -1010,7 +1031,9 @@ impl Ui {
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(dim());
-                if matches!(self.menu, Some(Menu::Models(_))) {
+                if let Some(Menu::Switches(menu)) = &self.menu {
+                    frame = frame.title_top(Line::styled(fit(&menu.hint(), w - 2), dim()));
+                } else if matches!(self.menu, Some(Menu::Models(_))) {
                     frame = frame.title_top(Line::styled(
                         fit(" Local catalog · Enter for details ", w - 2),
                         dim(),
@@ -1040,13 +1063,15 @@ impl Ui {
                     Rect::new(0, box_y as u16, a.width, (edit_h + 2) as u16),
                 );
                 let y = box_y + 1;
-                if self.editor.text.is_empty() && (self.ghost.is_some() || !simple) {
+                let suggestion = match &self.menu {
+                    Some(Menu::Switches(menu)) => menu.notice(),
+                    _ => self.ghost.as_deref(),
+                };
+                if self.editor.text.is_empty() && (suggestion.is_some() || !simple) {
                     f.render_widget(
                         Line::styled(
                             fit(
-                                self.ghost
-                                    .as_deref()
-                                    .unwrap_or("Ask about this project · / for commands"),
+                                suggestion.unwrap_or("Ask about this project · / for commands"),
                                 self.width,
                             ),
                             dim(),

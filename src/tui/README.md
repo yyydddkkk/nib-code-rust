@@ -26,3 +26,52 @@ Validation on macOS from branch `m24`, base `cd9c36ca2448acfa59cc1c0a7d1ca29ef59
 - `cargo test --locked`: 126 passed (51 library, 72 binary, 3 integration); `cargo build --locked`: passed.
 - `tests/test_loop.py`: 3 passed; `tests/parity/test_tui.py -v`: 16 passed; session compatibility 6, context 4, log 6, config/auth 7 passed. Rust and Python tests used isolated synthetic homes and stripped outer environment; Python tests used this worktree's debug binary.
 - `python3 scripts/migrate.py check`: stopped before gates with `due case transport.cancel-dns-connect has no tests` (current acceptance slice is provider-streaming). No acceptance, plan, case map, progress, gate runner or reference changes.
+
+## Local extension switches
+
+Reference: Zig release 0.34.0, commit `87d4578afce2723267de4599b8df178185e200c8`.
+The following source comparison uses the sibling of the primary Rust checkout,
+not the Zig working tree. To reproduce, substitute each path below, for example:
+
+```sh
+primary=$(git worktree list --porcelain | head -1 | cut -d' ' -f2-)
+zig=$(dirname "$primary")/nib-code
+pin=87d4578afce2723267de4599b8df178185e200c8
+git -C "$zig" show "$pin:src/tui/commands.zig" | nl -ba | sed -n '331,375p;404,420p;482,517p'
+```
+
+- **Inventory and status.** Zig `src/tui/commands.zig:331–375` and
+  `src/config.zig:56–68` read the saved configuration, not the Session's
+  frozen list. Rust `switches.rs` reads `FileConfig` to retain MCP declaration
+  order (`src/config/parse.zig:230–233`). Plugins use sorted installed records,
+  not every switch in the file (`src/plugin.zig:36–54`). Rows show saved
+  checkboxes, enabled/total counts, package counts and unsupported or unavailable
+  details. An unavailable package may be disabled but not enabled. MCP rows
+  follow the no-client branch: no command, arguments, environment, URL, tool
+  discovery, or connection attempt. Zig can also show existing client failures
+  or tool counts (lines 350–356); this local-only UI has no such runtime state.
+- **Interaction.** Bare `/mcp` and `/plugins` open the list; `list` and
+  `status` are not subcommands. Type to filter names, use Up/Down to wrap,
+  Space or Enter to toggle, and Esc to dismiss. The menu reloads while keeping
+  the filter and selection, and retains warnings on toggles. See
+  `src/tui/commands.zig:378–445`, `src/tui/menu.zig:98–110,207–212`,
+  and `src/tui/view.zig:193`. Rust presents retained notices in the input
+  frame rather than a separate Zig panel; long notices are fitted to its width.
+- **Persistence.** `src/tui/commands.zig:482–517`, `src/plugin.zig:26–34`,
+  and `src/config/edit.zig:218–269` correspond to `/mcp on|off <id>` and
+  `/plugins on|off <name>`. Rust rejects undeclared MCP IDs before
+  `save_mcp`. The CLI and TUI share `set_plugin_enabled`: enabling requires a
+  loadable installation, but disabling a valid name can repair stale settings.
+  Writers replace the boolean or append a switch at section end in
+  `config.toml`, preserving unrelated definitions and comments.
+- **Session boundary.** Zig `src/tui/commands.zig:573–583` calls
+  `Session.reopen(null)` for `/new`; `src/session.zig:266–285` reloads switches
+  for a new Session. Rust leaves the current Session untouched and relies on
+  the existing `Session::reset` to rebuild its extension snapshot. The menus
+  do not submit a prompt, change the running tool set, or start a server.
+
+Offline PTY evidence in `tests/parity/test_tui.py`:
+`test_local_extension_switches_only_change_new_sessions` checks empty lists,
+order, filtering, toggles, explicit commands, preserved config, the frozen
+header versus `/new`, and no provider requests.
+`test_unavailable_plugin_can_only_be_disabled` exercises recovery and rejection.

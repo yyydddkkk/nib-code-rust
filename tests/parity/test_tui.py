@@ -139,7 +139,8 @@ def fixture(replies, configured=False, routes=None, vision=None, fresh_login=Fal
     with tempfile.TemporaryDirectory(prefix="nib-tui-") as tmp:
         root = Path(tmp) / "project"
         root.mkdir()
-        home = Path(tmp) / "home"
+        # Plugin registry records require canonical paths (macOS /var is an alias).
+        home = Path(tmp).resolve() / "home"
         home.mkdir()
         env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT") if k in os.environ}
         env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), NIB_HOME=str(home / '.nib'),
@@ -346,6 +347,127 @@ class TuiTest(unittest.TestCase):
                 self.assertFalse((home / "sessions").exists())
                 self.assertFalse(home.exists())
                 self.assertEqual(requests, [])
+
+    def test_local_extension_switches_only_change_new_sessions(self):
+        with fixture([], vision=False) as (t, root, requests):
+            home = Path(t.env["NIB_HOME"])
+            config = home / "config.toml"
+            initial, = (home / "sessions").glob("*.jsonl")
+            frozen = initial.read_bytes()
+            t.send("/mcp\r")
+            t.expect("No MCP servers configured.")
+            t.send("/plugins\r")
+            t.expect("No plugins installed.")
+
+            config.write_text(config.read_text() + '# keep\n[plugins]\nprior = false\n# retained\n'
+                              '[mcp]\nalpha = false # unchanged\n'
+                              '[mcp.beta]\ncommand = "never-run-beta"\n'
+                              'args = ["private-fixture-argument"]\n'
+                              '[mcp.alpha]\ncommand = "never-run-alpha"\n')
+            source = root.resolve() / "sample"
+            manifest = source / ".claude-plugin" / "plugin.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(json.dumps({"name": "demo", "hooks": {}}))
+            subprocess.run([str(BIN), "plugin", "install", str(source)], cwd=root,
+                           env=t.env, check=True, capture_output=True, timeout=10)
+            before = config.read_bytes()
+            self.assertIn(b"prior = false\n# retained\ndemo = false\n[mcp]", before)
+            t.send("/plugins on missing\r")
+            t.expect("missing: FileNotFound")
+            t.send("/mcp on missing\r")
+            t.expect("MCP server not found: missing")
+            t.send("/plugins on demo extra\r")
+            t.expect("usage: /plugins [on|off <name>]")
+            t.send("/mcp list\r")
+            t.expect("usage: /mcp [on|off <id>]")
+            self.assertEqual(config.read_bytes(), before)
+
+            t.send("/mcp\r")
+            t.expect("/mcp · 0/2 on · Space toggle · Applies to new sessions")
+            t.expect("[ ] alpha")
+            rows = "\n".join(t.rows())
+            self.assertLess(rows.index("[ ] beta"), rows.index("[ ] alpha"))
+            t.send("BET ")
+            t.expect("[✓] beta")
+            self.assertIn("beta = true", config.read_text())
+            self.assertFalse(t.shown("[ ] alpha"))
+            t.send("\r")
+            t.expect("[ ] beta")
+            self.assertIn("beta = false", config.read_text())
+            t.send("\x1b")
+            t.wait(lambda: not t.shown("Space toggle"), "dismiss MCP menu")
+            t.send("/mcp on beta\r")
+            t.expect("beta: on · Applies to new sessions.")
+            t.send("/plugins\r")
+            t.expect("[ ] demo")
+            t.expect("0 skills · 0 commands · 0 MCP servers · Unsupported: hooks")
+            t.send(" ")
+            t.expect("/plugins · 1/1 on")
+            t.expect("demo · on · Unsupported: hooks · Applies to new sessions.")
+            t.send("\x1b")
+            t.wait(lambda: not t.shown("Space toggle"), "dismiss plugins menu")
+            self.assertIn("demo = true", config.read_text())
+            self.assertIn("beta = true", config.read_text())
+            self.assertIn("alpha = false # unchanged", config.read_text())
+            self.assertEqual(initial.read_bytes(), frozen)
+
+            t.send("/new\r")
+            t.expect("new session ")
+            current, = set((home / "sessions").glob("*.jsonl")) - {initial}
+            header = json.loads(current.read_text().splitlines()[0])
+            self.assertEqual([s["id"] for s in header["extensions"]["servers"]], ["beta"])
+            self.assertEqual([p["name"] for p in header["extensions"]["enabled_plugins"]], ["demo"])
+            t.send("/plugins off demo\r")
+            t.expect("demo · off")
+            t.expect("Unsupported: hooks")
+            t.send("/mcp off beta\r")
+            t.expect("beta: off · Applies to new sessions.")
+            self.assertIn("demo = false", config.read_text())
+            self.assertIn("beta = false", config.read_text())
+            self.assertEqual(json.loads(current.read_text().splitlines()[0]), header)
+
+            # Restart without a resume ID: a fresh process must read both off
+            # switches from disk, not inherit the old menu or Session snapshot.
+            with t.resume() as restarted:
+                fresh, = set((home / "sessions").glob("*.jsonl")) - {initial, current}
+                snapshot = json.loads(fresh.read_text().splitlines()[0])["extensions"]
+                self.assertEqual(snapshot["servers"], [])
+                self.assertEqual(snapshot["enabled_plugins"], [])
+                restarted.send("/mcp\r")
+                restarted.expect("/mcp · 0/2 on")
+                restarted.expect("[ ] beta")
+                restarted.send("\x1b")
+                restarted.wait(lambda: not restarted.shown("Space toggle"), "dismiss MCP menu")
+                restarted.send("/plugins\r")
+                restarted.expect("/plugins · 0/1 on")
+                restarted.expect("[ ] demo")
+                restarted.send("\x1b")
+                restarted.wait(lambda: not restarted.shown("Space toggle"), "dismiss plugins menu")
+                self.assertNotIn(b"private-fixture-argument", restarted.read())
+                self.assertNotIn(b"never-run", restarted.read())
+            self.assertNotIn(b"private-fixture-argument", t.read())
+            self.assertNotIn(b"never-run", t.read())
+            self.assertEqual(requests, [])
+
+    def test_unavailable_plugin_can_only_be_disabled(self):
+        with fixture([]) as (t, _, requests):
+            home = Path(t.env["NIB_HOME"])
+            config = home / "config.toml"
+            config.write_text("[plugins]\nbroken = true\n")
+            record = home / "plugins" / "installed" / "broken"
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_text("not-a-store-path")
+            t.send("/plugins\r")
+            t.expect("[✓] broken")
+            t.expect("unavailable: InvalidPluginPath")
+            t.send("\r")
+            t.expect("[ ] broken")
+            t.send(" \x1b")
+            t.wait(lambda: not t.shown("Space toggle"), "dismiss broken plugin menu")
+            t.send("/plugins on broken\r")
+            t.expect("broken: InvalidPluginPath")
+            self.assertEqual(config.read_text(), "[plugins]\nbroken = false\n")
+            self.assertEqual(requests, [])
 
     def test_local_model_catalog_is_read_only(self):
         with fixture([]) as (t, _, requests):

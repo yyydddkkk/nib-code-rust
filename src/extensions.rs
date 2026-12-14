@@ -7,7 +7,8 @@ mod tests;
 mod validation;
 
 pub use config::{Server, Settings};
-pub use plugin::Package;
+pub use plugin::{Package, set_plugin_enabled, switch_home};
+
 pub use skills::{Diagnostic, Skill};
 
 use anyhow::{Context, Result, ensure};
@@ -259,6 +260,14 @@ impl Snapshot {
             .iter()
             .find(|s| s.plugin_root.is_some() && s.name == name)
     }
+}
+
+/// Local inventory only. Keep unavailable installations visible for recovery.
+pub fn installed_plugins(home: &Path) -> Result<impl Iterator<Item = (String, Result<Package>)>> {
+    Ok(plugin::installed_names(home)?.into_iter().map(|name| {
+        let package = plugin::registered(home, &name);
+        (name, package)
+    }))
 }
 
 fn load_settings(home: &Path) -> Result<Settings> {

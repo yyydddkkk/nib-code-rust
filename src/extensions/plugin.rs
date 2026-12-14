@@ -4,6 +4,7 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 pub(super) use install::cli;
+pub use install::{set_plugin_enabled, switch_home};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -307,17 +308,21 @@ impl Loader {
 }
 
 impl Package {
-    fn description(&self, indent: &str) -> String {
+    pub fn summary(&self) -> String {
         let commands = self.skills.iter().filter(|s| s.command).count();
         let skills = self.skills.len() - commands;
         let servers = self.servers.len();
         let plural = |n| if n == 1 { "" } else { "s" };
-        let mut out = format!(
-            "{skills} skill{} · {commands} command{} · {servers} MCP server{}\n",
+        format!(
+            "{skills} skill{} · {commands} command{} · {servers} MCP server{}",
             plural(skills),
             plural(commands),
             plural(servers)
-        );
+        )
+    }
+
+    fn description(&self, indent: &str) -> String {
+        let mut out = format!("{}\n", self.summary());
         for item in &self.unsupported {
             out.push_str(&format!("{indent}Unsupported: {}\n", display(item)));
         }

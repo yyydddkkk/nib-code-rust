@@ -12,13 +12,8 @@ use std::{
     path::{Component, Path},
 };
 
-pub(in crate::extensions) fn cli(args: &[String]) -> Result<()> {
-    if args == ["--help"] {
-        println!(
-            "Usage: nib plugin [list|install <path> [--path <subdir>]|uninstall <name>|on <name>|off <name>]\nInstalled plugins are disabled. Switches apply to new sessions."
-        );
-        return Ok(());
-    }
+/// Resolve only the home variables, never provider or credential settings.
+pub fn switch_home() -> Result<std::path::PathBuf> {
     let env = config::development_env(
         ["NIB_HOME", "HOME", "USERPROFILE"]
             .into_iter()
@@ -35,6 +30,29 @@ pub(in crate::extensions) fn cli(args: &[String]) -> Result<()> {
     )?;
     let home = std::path::absolute(config::home(&env)?)?;
     no_links(&home.join("config.toml"))?;
+    Ok(home)
+}
+
+pub fn set_plugin_enabled(home: &Path, name: &str, enabled: bool) -> Result<Option<Package>> {
+    ensure!(valid_package_name(name), "InvalidPluginName");
+    // A broken or removed installation must still be possible to disable.
+    let package = match registered(home, name) {
+        Ok(package) => Some(package),
+        Err(_) if !enabled => None,
+        Err(e) => return Err(e),
+    };
+    save_switch(home, name, enabled)?;
+    Ok(package)
+}
+
+pub(in crate::extensions) fn cli(args: &[String]) -> Result<()> {
+    if args == ["--help"] {
+        println!(
+            "Usage: nib plugin [list|install <path> [--path <subdir>]|uninstall <name>|on <name>|off <name>]\nInstalled plugins are disabled. Switches apply to new sessions."
+        );
+        return Ok(());
+    }
+    let home = switch_home()?;
     match args {
         [] => print!("{}", catalog(&home, false)?),
         [cmd] if cmd == "list" => print!("{}", catalog(&home, false)?),
@@ -58,13 +76,10 @@ pub(in crate::extensions) fn cli(args: &[String]) -> Result<()> {
             println!("{name} uninstalled · existing sessions keep their snapshot");
         }
         [cmd, name] if cmd == "on" || cmd == "off" => {
-            ensure!(valid_package_name(name), "InvalidPluginName");
-            let description = match registered(&home, name) {
-                Ok(package) => package.description(""),
-                Err(_) if cmd == "off" => "0 skills · 0 commands · 0 MCP servers\n".into(),
-                Err(e) => return Err(e),
+            let description = match set_plugin_enabled(&home, name, cmd == "on")? {
+                Some(package) => package.description(""),
+                None => "0 skills · 0 commands · 0 MCP servers\n".into(),
             };
-            save_switch(&home, name, cmd == "on")?;
             println!("{name} · {cmd}\n{description}Applies to new sessions.");
         }
         _ => bail!("InvalidArguments"),
@@ -98,9 +113,15 @@ fn save_switch(home: &Path, name: &str, enabled: bool) -> Result<()> {
                 text[span.start..].starts_with('['),
                 "Invalid plugins section"
             );
-            let end = text[span.start..]
-                .find('\n')
-                .map_or(text.len(), |n| span.start + n + 1);
+            // Plugin switches are booleans. Append after existing switches
+            // and comments, immediately before the next section header.
+            let mut end = span.start;
+            for line in text[span.start..].split_inclusive('\n') {
+                if end > span.start && line.trim_start().starts_with('[') {
+                    break;
+                }
+                end += line.len();
+            }
             let prefix = if text[..end].ends_with('\n') {
                 ""
             } else {
