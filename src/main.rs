@@ -40,7 +40,16 @@ fn entry() -> Result<()> {
     };
     match command {
         cli::Command::Version => println!("nib {}", cli::VERSION),
-        cli::Command::Help => print!("{}", cli::HELP),
+        cli::Command::Help => {
+            print!("{}", cli::HELP);
+            let provider = help_provider();
+            println!(
+                "Active provider: {}",
+                provider
+                    .as_deref()
+                    .unwrap_or("unavailable (invalid configuration)")
+            );
+        }
         cli::Command::Login(args) => {
             nib::auth::cli::login(&runtime_env()?, &args, cancellation()?.as_ref())?
         }
@@ -191,6 +200,24 @@ fn cancellation() -> Result<Arc<AtomicBool>> {
 static PROCESS_TERMINATED: AtomicBool = AtomicBool::new(false);
 pub(crate) fn process_terminated() -> bool {
     PROCESS_TERMINATED.load(Ordering::Acquire)
+}
+
+// Help reads only provider selection and home paths, never credential variables or stores.
+fn help_provider() -> Result<String> {
+    let mut env = Env::new();
+    for key in ["NIB_HOME", "HOME", "USERPROFILE", "NIB_PROVIDER"] {
+        if let Some(value) = env::var_os(key) {
+            env.insert(
+                key.into(),
+                value
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("Invalid {key}"))?,
+            );
+        }
+    }
+    let env = config::development_env(env)?;
+    let file = config::FileConfig::load(&config::home(&env)?)?;
+    Ok(file.provider_name(&env)?.to_owned())
 }
 
 // Resolve the development defaults only for commands that need a runtime home.

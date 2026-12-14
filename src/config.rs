@@ -750,24 +750,31 @@ fn enabled(map: &BTreeMap<String, bool>) -> Vec<String> {
         .collect()
 }
 impl FileConfig {
+    /// Configured provider before any credential-based startup fallback.
+    pub fn provider_name<'a>(&'a self, env: &'a Env) -> Result<&'a str> {
+        let id = env
+            .get("NIB_PROVIDER")
+            .or(self.provider.as_ref())
+            .map(String::as_str)
+            .unwrap_or("codex");
+        ensure!(
+            catalog::definition(id).is_some()
+                || self.settings(id).is_some_and(|s| s.protocol.is_some()),
+            "NIB_PROVIDER: unknown provider"
+        );
+        Ok(id)
+    }
+
     pub fn resolve(
         &self,
         env: &Env,
         lookup: &Lookup<'_>,
         cli_effort: Option<Effort>,
     ) -> Result<Resolved> {
-        let id = env
-            .get("NIB_PROVIDER")
-            .or(self.provider.as_ref())
-            .map(String::as_str)
-            .unwrap_or("codex");
+        let id = self.provider_name(env)?;
         let def = catalog::definition(id);
         let empty = Settings::default();
         let s = self.settings(id).unwrap_or(&empty);
-        ensure!(
-            def.is_some() || s.protocol.is_some(),
-            "NIB_PROVIDER: unknown provider"
-        );
         let protocol = def.map(|d| d.protocol).or(s.protocol).unwrap();
         let model = env
             .get("NIB_MODEL")

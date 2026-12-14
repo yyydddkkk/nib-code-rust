@@ -213,6 +213,33 @@ class CliTest(unittest.TestCase):
             self.assertEqual(result.stderr, "nib: Unknown option: --x · run nib --help\n".encode())
         self.assertEqual(list(home.iterdir()), [home / "config.toml"])
 
+    def test_help_active_provider(self):
+        home = Path(self.env["NIB_HOME"])
+        home.mkdir()
+        config = home / "config.toml"
+        custom = """[providers.mysite]
+protocol = "chat_completions"
+base_url = "http://127.0.0.1:1/v1"
+model = "custom-model"
+context_window = 128000
+"""
+        for provider, text, expected in (
+            ("mysite", custom, "mysite"),
+            ("openai", custom, "openai"),
+            ("openai", "[malformed", "unavailable (invalid configuration)"),
+        ):
+            with self.subTest(expected=expected):
+                self.env["NIB_PROVIDER"] = provider
+                config.write_text(text)
+                result = self.invoke("--help")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+                self.assertIn(b"Usage:", result.stdout)
+                self.assertIn(b"Ctrl+O", result.stdout)
+                self.assertTrue(result.stdout.endswith(f"\nActive provider: {expected}\n".encode()),
+                                result.stdout)
+                self.assertEqual(list(home.iterdir()), [config])
+
     def lite_fixture(self, session_id, output, cwd=None):
         home = Path(self.env["NIB_HOME"])
         sessions = home / "sessions"
