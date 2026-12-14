@@ -483,6 +483,7 @@ class ToolFreeIdle(streaming.StreamIdleTests,unittest.TestCase):
                 handler.chunk(streaming.delta(content="unfinished child"))
                 handler.pause(5)
         self.new_mock(serve)
+        self.env["NIB_RECORD"]="on"
         events=self.ask("cancel child",timeout=10)
         value=json.loads(next(e["run_end"]["output"] for e in events if "run_end" in e).removeprefix("result: "))
         notice="Task canceled; unfinished validation has no passing result. Restarting repeats its work."
@@ -498,6 +499,20 @@ class ToolFreeIdle(streaming.StreamIdleTests,unittest.TestCase):
         self.assertFalse(any("unfinished child" in json.dumps(e) for e in events))
         self.assertEqual([e["background"]["ok"] for e in events if e.get("background",{}).get("state")=="finished"],[False])
         self.assertLess(self.elapsed,5)
+
+        # Exercise the actual committed sidecar, not a hand-written replay fixture.
+        calls=[json.loads(line) for line in path.with_suffix(".calls.jsonl").read_text().splitlines()]
+        step=next(r for r in rows if r.get("run_results"))
+        self.assertEqual(calls[-1]["meta"]["rust_recording_id"],step["run_results"][0]["rust_recording_id"])
+        self.assertEqual([c["name"] for c in calls[:-1]],["agent","sleep","stop","stop","wait"])
+        self.assertEqual([json.loads(c["result"]) for c in calls[2:4]],[value["stop"],repeated])
+        self.assertEqual(json.loads(calls[4]["result"])["results"][0]["ok"],False)
+        self.close_mock()
+        replay=subprocess.run([str(streaming.BIN),"replay",path.stem,"--all","--json"],
+                              cwd=self.cwd,env=self.env,capture_output=True,text=True,timeout=5)
+        self.assertEqual(replay.returncode,0,replay.stderr)
+        report=json.loads(replay.stdout)
+        self.assertEqual((report["total"],report["matched"]),(1,1),report)
 
 
 @unittest.skipUnless(sys.platform=="linux","Native isolated approved local jobs")
