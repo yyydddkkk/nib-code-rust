@@ -348,6 +348,78 @@ class TuiTest(unittest.TestCase):
                 self.assertFalse(home.exists())
                 self.assertEqual(requests, [])
 
+    def test_native_skills_filter_insert_and_persist_only_for_new_sessions(self):
+        with fixture([], vision=False) as (t, root, requests):
+            home = Path(t.env["NIB_HOME"])
+            config = home / "config.toml"
+            initial, = (home / "sessions").glob("*.jsonl")
+            frozen = initial.read_bytes()
+            t.send("/skills\r")
+            t.expect("No skills found.")
+
+            def skill(directory, metadata):
+                directory.mkdir(parents=True)
+                (directory / "SKILL.md").write_text(
+                    f"---\n{metadata}\n---\nprivate-skill-body\n")
+
+            skill(home / "skills/review", "description: shadowed")
+            skill(root / ".nib/skills/local", "name: review\ndescription: Review changes")
+            skill(home / "skills/manual", "description: Manual\ndisable-model-invocation: true")
+            skill(root / ".agents/skills/broken", "name: broken")
+            before = config.read_text() + (
+                "[skills]\nreview = false # retain\ngone = true\n[plugins]\nprior = false\n")
+            config.write_text(before)
+            t.send("/skills list\r")
+            t.expect("usage: /skills [on|off <name>]")
+            t.send("/skills on broken\r")
+            t.expect("skill not found: broken")
+            t.send("/skills on manual\r")
+            t.expect("skill disables model invocation: manual")
+            t.send("/skills\r")
+            t.expect("/skills · 1/3 on · Space toggle · Enter insert · New sessions")
+            t.expect("[ ] manual  $NIB_HOME/skills · model invocation disabled")
+            t.expect("[ ] review  .nib/skills · Review changes")
+            t.expect("[✓] gone  missing")
+            t.send("MAN \t")
+            t.expect("$manual ")
+            self.assertEqual(config.read_text(), before)
+            t.send("\x15/skills\rgone\r")
+            t.expect("skill not found: gone")
+            t.send(" ")
+            t.expect("No matches")
+            t.send("\x1b")
+            t.wait(lambda: not t.shown("Space toggle"), "dismiss skills menu")
+            t.send("/skills\rVIE ")
+            t.expect("[✓] review")
+            self.assertFalse(t.shown("[ ] manual"))
+            enabled = before.replace("gone = true", "gone = false").replace(
+                "review = false", "review = true")
+            self.assertEqual(config.read_text(), enabled)
+            t.send("\r")
+            t.expect("$review ")
+            self.assertEqual(initial.read_bytes(), frozen)
+            t.send("\x15/new\r")
+            t.expect("new session ")
+            current, = set((home / "sessions").glob("*.jsonl")) - {initial}
+            snapshot = current.read_bytes()
+            self.assertEqual(json.loads(snapshot.splitlines()[0])["extensions"]["indexed"], ["review"])
+            t.send("/skills off review\r")
+            t.expect("review: off · Applies to new sessions.")
+            t.send("/skills on review\r")
+            t.expect("review: on · Applies to new sessions.")
+            t.send("/skills off review\r")
+            t.expect("review: off · Applies to new sessions.")
+            self.assertEqual(current.read_bytes(), snapshot)
+            with t.resume() as restarted:
+                fresh, = set((home / "sessions").glob("*.jsonl")) - {initial, current}
+                self.assertEqual(json.loads(fresh.read_text().splitlines()[0])["extensions"]["indexed"], [])
+                restarted.send("/skills\r")
+                restarted.expect("/skills · 0/2 on")
+                restarted.send("\x1b")
+                restarted.wait(lambda: not restarted.shown("Space toggle"), "dismiss skills menu")
+            self.assertNotIn(b"private-skill-body", t.read())
+            self.assertEqual(requests, [])
+
     def test_local_extension_switches_only_change_new_sessions(self):
         with fixture([], vision=False) as (t, root, requests):
             home = Path(t.env["NIB_HOME"])
@@ -656,6 +728,10 @@ class TuiTest(unittest.TestCase):
                 resumed.send("Explicit first prompt\r")
                 resumed.expect("Custom model answer")
                 self.assertEqual(requests[0]["model"], "mock-selected")
+                # The answer can render before Turn completion; Ctrl+D only exits when idle.
+                resumed.wait(lambda: len(log.read_bytes().splitlines()) == 3, "first Step committed")
+                resumed.wait(lambda: not resumed.shown("Generating response") and
+                             not resumed.shown("Waiting for model"), "first Turn ended")
                 resumed.send("\x04")
                 self.assert_restored_terminal(resumed)
             self.assertFalse((home / "config.toml").exists())

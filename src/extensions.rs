@@ -69,6 +69,53 @@ pub struct Snapshot {
     pub servers: Vec<Server>,
 }
 
+fn native_roots(home: &Path, user_home: Option<&Path>, project: &Path) -> Result<Vec<PathBuf>> {
+    let mut roots = Vec::new();
+    if let Some(user_home) = user_home {
+        roots.push(std::path::absolute(user_home)?.join(".agents/skills"));
+    }
+    roots.extend([
+        home.join("skills"),
+        project.join(".agents/skills"),
+        project.join(".nib/skills"),
+    ]);
+    Ok(roots)
+}
+
+/// Live native inventory for switches, independent of installed packages and frozen logs.
+pub fn native_skills(
+    home: &Path,
+    user_home: Option<&Path>,
+    cwd: &Path,
+) -> Result<Vec<(Skill, &'static str)>> {
+    let mut project = cwd;
+    for ancestor in cwd.ancestors() {
+        if ancestor.join(".git").try_exists()? {
+            project = ancestor;
+            break;
+        }
+    }
+    let roots = native_roots(&std::path::absolute(home)?, user_home, project)?;
+    let (skills, _) = skills::discover(&roots)?;
+    let mut inventory = Vec::with_capacity(skills.len());
+    for skill in skills.into_values() {
+        let source = roots
+            .iter()
+            .rev()
+            .zip([
+                ".nib/skills",
+                ".agents/skills",
+                "$NIB_HOME/skills",
+                "~/.agents/skills",
+            ])
+            .find(|(dir, _)| skill.location.starts_with(dir))
+            .context("Unknown skill source")?
+            .1;
+        inventory.push((skill, source));
+    }
+    Ok(inventory)
+}
+
 impl Snapshot {
     /// Paths are deliberately explicit; the extension service never looks up HOME.
     pub fn load(home: &Path, user_home: &Path, project: &Path) -> Result<Self> {
@@ -83,15 +130,7 @@ impl Snapshot {
         let home = std::path::absolute(home)?;
         let project = std::path::absolute(project)?;
         let settings = load_settings(&home)?;
-        let mut roots = Vec::new();
-        if let Some(user_home) = user_home {
-            roots.push(std::path::absolute(user_home)?.join(".agents/skills"));
-        }
-        roots.extend([
-            home.join("skills"),
-            project.join(".agents/skills"),
-            project.join(".nib/skills"),
-        ]);
+        let roots = native_roots(&home, user_home, &project)?;
         let (mut skills, mut skipped) = skills::discover(&roots)?;
         let installed = plugin::installed_names(&home)?;
         let mut enabled_plugins = Vec::new();

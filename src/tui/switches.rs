@@ -7,6 +7,7 @@ use std::path::Path;
 
 #[derive(Clone, Copy)]
 enum Kind {
+    Skills,
     Mcp,
     Plugins,
 }
@@ -15,6 +16,7 @@ struct Row {
     name: String,
     enabled: bool,
     disabled: bool,
+    missing: bool,
     detail: String,
 }
 
@@ -29,6 +31,7 @@ pub(super) struct Switches {
 pub(super) fn command(text: &str) -> Option<Menu> {
     let mut words = text.split_whitespace();
     let kind = match words.next()? {
+        "/skills" => Kind::Skills,
         "/mcp" => Kind::Mcp,
         "/plugins" => Kind::Plugins,
         _ => return None,
@@ -40,6 +43,7 @@ pub(super) fn command(text: &str) -> Option<Menu> {
         }
         _ => Ok(Menu::Panel(vec![
             match kind {
+                Kind::Skills => "usage: /skills [on|off <name>]",
                 Kind::Mcp => "usage: /mcp [on|off <id>]",
                 Kind::Plugins => "usage: /plugins [on|off <name>]",
             }
@@ -65,11 +69,34 @@ fn plugin_error(e: &anyhow::Error) -> String {
     }
 }
 
+fn native_skills(home: &Path) -> Result<Vec<(extensions::Skill, &'static str)>> {
+    let user_home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME")
+    }
+    .filter(|p| !p.is_empty())
+    .map(std::path::PathBuf::from);
+    extensions::native_skills(home, user_home.as_deref(), &std::env::current_dir()?)
+}
+
 impl Kind {
     fn save(self, name: &str, enabled: bool) -> Result<Vec<String>> {
         let home = extensions::switch_home()?;
         let action = if enabled { "on" } else { "off" };
         match self {
+            Self::Skills => {
+                if enabled {
+                    let found = native_skills(&home)?;
+                    let Some((skill, _)) = found.iter().find(|(s, _)| s.name == name) else {
+                        bail!("skill not found: {name}");
+                    };
+                    ensure!(!skill.disabled, "skill disables model invocation: {name}");
+                }
+                config::save_skill(&home, name, enabled)
+                    .map_err(|_| anyhow::anyhow!("could not save skills"))?;
+                Ok(vec![format!("{name}: {action} · Applies to new sessions.")])
+            }
             Self::Mcp => {
                 ensure!(
                     settings(&home)?.mcp_servers.iter().any(|s| s.id == name),
@@ -102,6 +129,39 @@ impl Kind {
         let home = extensions::switch_home()?;
         let settings = settings(&home)?;
         Ok(match self {
+            Self::Skills => {
+                let mut saved = settings.skills;
+                let mut rows = Vec::new();
+                for (skill, source) in native_skills(&home)? {
+                    let name = skill.name;
+                    let enabled = saved.remove(&name) == Some(true) && !skill.disabled;
+                    let summary = if skill.disabled {
+                        "model invocation disabled"
+                    } else {
+                        skill.description.lines().next().unwrap_or_default()
+                    };
+                    rows.push(Row {
+                        name,
+                        enabled,
+                        disabled: skill.disabled,
+                        missing: false,
+                        detail: format!("{source} · {}", safe_name(summary)),
+                    });
+                }
+                rows.extend(
+                    saved
+                        .into_iter()
+                        .filter(|(_, on)| *on)
+                        .map(|(name, enabled)| Row {
+                            name,
+                            enabled,
+                            disabled: false,
+                            missing: true,
+                            detail: "missing".into(),
+                        }),
+                );
+                rows
+            }
             Self::Mcp => settings
                 .mcp_servers
                 .into_iter()
@@ -109,6 +169,7 @@ impl Kind {
                     name: s.id,
                     enabled: s.enabled,
                     disabled: false,
+                    missing: false,
                     detail: String::new(),
                 })
                 .collect(),
@@ -129,6 +190,7 @@ impl Kind {
                         name,
                         enabled,
                         disabled,
+                        missing: false,
                         detail: safe_name(&detail),
                     }
                 })
@@ -142,6 +204,7 @@ impl Switches {
         let rows = kind.rows()?;
         if rows.is_empty() {
             bail!(match kind {
+                Kind::Skills => "No skills found.",
                 Kind::Mcp => "No MCP servers configured.",
                 Kind::Plugins => "No plugins installed.",
             });
@@ -165,7 +228,7 @@ impl Switches {
         };
         let row = &self.rows[i];
         let mark = if row.enabled { "[✓]" } else { "[ ]" };
-        format!("{mark} {}  {}", row.name, row.detail)
+        format!("{mark} {}  {}", safe_name(&row.name), row.detail)
     }
 
     pub(super) fn notice(&self) -> Option<&str> {
@@ -174,18 +237,24 @@ impl Switches {
 
     pub(super) fn hint(&self) -> String {
         let cmd = match self.kind {
+            Kind::Skills => "/skills",
             Kind::Mcp => "/mcp",
             Kind::Plugins => "/plugins",
         };
         let on = self.rows.iter().filter(|r| r.enabled).count();
+        let hint = if matches!(self.kind, Kind::Skills) {
+            "Space toggle · Enter insert · New sessions"
+        } else {
+            "Space toggle · Applies to new sessions"
+        };
         format!(
-            " {cmd} · {on}/{} on · Space toggle · Applies to new sessions  {}",
+            " {cmd} · {on}/{} on · {hint}  {}",
             self.rows.len(),
             self.query
         )
     }
 
-    pub(super) fn key(&mut self, code: KeyCode, selected: &mut usize) {
+    pub(super) fn key(&mut self, code: KeyCode, selected: &mut usize) -> Option<String> {
         match code {
             KeyCode::Up | KeyCode::Down if self.len() > 0 => {
                 let step = if code == KeyCode::Up {
@@ -194,15 +263,20 @@ impl Switches {
                     1
                 };
                 *selected = (*selected + step) % self.len();
-                return;
+                return None;
+            }
+            KeyCode::Enter | KeyCode::Tab if matches!(self.kind, Kind::Skills) => {
+                let row = &self.rows[*self.hits.get(*selected)?];
+                if row.missing {
+                    self.notice = Some(format!("skill not found: {}", safe_name(&row.name)));
+                    return None;
+                }
+                return Some(format!("${} ", safe_name(&row.name)));
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
-                let Some(&i) = self.hits.get(*selected) else {
-                    return;
-                };
-                let row = &self.rows[i];
+                let row = &self.rows[*self.hits.get(*selected)?];
                 if row.disabled {
-                    return;
+                    return None;
                 }
                 // Like pinnedKey, keep warnings/errors and refresh even on a
                 // failed save (an installation can disappear while browsing).
@@ -226,12 +300,13 @@ impl Switches {
                 self.query.pop();
                 *selected = 0;
             }
-            _ => return,
+            _ => return None,
         }
         let query = self.query.to_ascii_lowercase();
         self.hits = (0..self.rows.len())
             .filter(|&i| self.rows[i].name.to_ascii_lowercase().contains(&query))
             .collect();
         *selected = (*selected).min(self.len().saturating_sub(1));
+        None
     }
 }

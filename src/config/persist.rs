@@ -22,28 +22,40 @@ fn edit(
     Ok(())
 }
 pub fn save_mcp(home: &Path, name: &str, enabled: bool) -> Result<()> {
+    save_switch(home, "MCP", name, enabled)
+}
+
+pub fn save_skill(home: &Path, name: &str, enabled: bool) -> Result<()> {
+    save_switch(home, "skills", name, enabled)
+}
+
+fn save_switch(home: &Path, section: &str, name: &str, enabled: bool) -> Result<()> {
     ensure!(
         !name.is_empty()
             && name
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
-        "Invalid MCP switch name"
+        "Invalid {section} switch name"
     );
     let path = home.join("config.toml");
     let mut text = read_optional(&path)?.unwrap_or_default();
-    let source = mcp::document(&text)?;
-    FileConfig::from_document(&source)?;
-    let switches = source.as_table().get("MCP").and_then(Item::as_table);
+    let (_, source) = FileConfig::parse_with_source(&text)?;
+    let switches = source.as_table().get(section);
     if let Some(range) = switches.and_then(|t| t.get(name)).and_then(Item::span) {
         if text[range.clone()] == enabled.to_string() {
             return Ok(());
         }
         text.replace_range(range, &enabled.to_string());
+    } else if let Some(inline) = switches.and_then(Item::as_inline_table) {
+        let span = inline.span().context("Invalid switch table")?;
+        let sep = if inline.is_empty() { "" } else { ", " };
+        text.insert_str(span.end - 1, &format!("{sep}{name} = {enabled}"));
     } else {
         let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let mut end = text.len();
         if let Some(table) = switches {
-            let start = table.span().unwrap().start;
+            let start = table.span().context("Invalid switch section")?.start;
+            ensure!(text[start..].starts_with('['), "Expected switch section");
             // Switch values are booleans; the next header terminates the section.
             let mut offset = start;
             for line in text[start..].split_inclusive('\n') {
@@ -59,12 +71,18 @@ pub fn save_mcp(home: &Path, name: &str, enabled: bool) -> Result<()> {
             insert.push_str(newline);
         }
         if switches.is_none() {
-            insert.push_str(&format!("[mcp]{newline}"));
+            insert.push_str(&format!("[{}]{newline}", section.to_ascii_lowercase()));
         }
         insert.push_str(&format!("{name} = {enabled}{newline}"));
         text.insert_str(end, &insert);
     }
-    FileConfig::parse(&text)?;
+    let parsed = FileConfig::parse(&text)?;
+    let saved = if section == "MCP" {
+        parsed.mcp
+    } else {
+        parsed.skills
+    };
+    ensure!(saved.get(name) == Some(&enabled), "Invalid switch section");
     atomic_write(&path, text.as_bytes(), true)
 }
 
@@ -241,4 +259,47 @@ pub fn add_endpoint(home: &Path, id: &str, settings: &Settings) -> Result<()> {
         doc["providers"][id] = Item::Table(table);
         Ok(())
     })
+}
+
+#[test]
+fn skill_switches_preserve_source_spans_and_validate_before_writing() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    let original = concat!(
+        "open = \"\"\"\r\n[skills]\r\nreview = false\r\n\"\"\"\r\n",
+        "[ skills ] # preferences\r\nreview\t= false # keep\r\n# retained\r\n",
+        "[mcp]\r\nreview = false\r\n[mcp.review]\r\ncommand = \"fixture\"",
+    );
+    fs::write(&path, original).unwrap();
+    save_skill(home.path(), "review", true).unwrap();
+    save_skill(home.path(), "new-skill", true).unwrap();
+    let expected = original
+        .replace("false # keep", "true # keep")
+        .replace("[mcp]", "new-skill = true\r\n[mcp]");
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    assert!(save_skill(home.path(), "bad.name", true).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+
+    let invalid = "[skills]\nreview = true\nreview = false";
+    fs::write(&path, invalid).unwrap();
+    assert!(save_skill(home.path(), "review", false).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+}
+
+#[test]
+fn skill_switches_create_or_extend_real_tables() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    save_skill(home.path(), "first", true).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "[skills]\nfirst = true\n"
+    );
+    fs::write(&path, "skills = {first = true} # keep").unwrap();
+    save_skill(home.path(), "second", true).unwrap();
+    save_skill(home.path(), "first", false).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "skills = {first = false, second = true} # keep"
+    );
 }

@@ -8,7 +8,7 @@ use crate::auth::{Credential, Lookup, Store};
 use anyhow::{Context, Result, bail, ensure};
 pub use catalog::Protocol;
 pub use persist::{
-    add_endpoint, save_codex_fast, save_codex_reuse, save_effort, save_mcp, save_model,
+    add_endpoint, save_codex_fast, save_codex_reuse, save_effort, save_mcp, save_model, save_skill,
 };
 use serde::{Deserialize, Serialize};
 use std::{

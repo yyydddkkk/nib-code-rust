@@ -149,6 +149,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Keyboard shortcuts"),
     ("/status", "Turn details"),
     ("/model", "Choose model"),
+    ("/skills", "Choose or toggle skills for new sessions"),
     ("/mcp", "List or enable MCP servers for new sessions"),
     ("/plugins", "List or enable plugins for new sessions"),
     ("/effort", "Choose reasoning effort"),
@@ -620,7 +621,7 @@ impl Ui {
                 "Enter send · Shift+Enter newline".into(),
                 "Ctrl+O toggle Run · Ctrl+S toggle Simple mode".into(),
                 "PgUp/PgDn scroll · Esc cancel".into(),
-                "/mcp · /plugins · Space toggle for new sessions".into(),
+                "/skills · /mcp · /plugins · Space toggle for new sessions".into(),
                 "/image <path> select · /image-clear remove selections".into(),
                 "/resume <id or prefix> · /resume opens the Session picker".into(),
             ]),
@@ -728,8 +729,10 @@ impl Ui {
             _ => {}
         }
         if let Some(Menu::Switches(menu)) = &mut self.menu {
-            if !ctrl {
-                menu.key(k.code, &mut self.selected);
+            if !ctrl && let Some(mention) = menu.key(k.code, &mut self.selected) {
+                self.editor.clear();
+                self.editor.insert(&mention);
+                self.menu = None;
             }
             return true;
         }
