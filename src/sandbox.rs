@@ -164,6 +164,8 @@ pub struct RunRecord {
     llm_tools: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     view_tools: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fetch_tools: bool,
 }
 
 // Exact pure computation result, independent of the preview and timing.
@@ -186,6 +188,8 @@ pub struct PureResult {
     pub llm_tools: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub view_tools: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fetch_tools: bool,
 }
 
 impl RunRecord {
@@ -210,6 +214,7 @@ impl RunRecord {
             background_tools: false,
             llm_tools: false,
             view_tools: false,
+            fetch_tools: false,
         }
     }
     pub fn llm_tools(&self) -> bool {
@@ -369,6 +374,7 @@ impl RunRecord {
             background_tools: self.background_tools,
             llm_tools: self.llm_tools,
             view_tools: self.view_tools,
+            fetch_tools: self.fetch_tools,
         })
     }
 
@@ -748,6 +754,7 @@ pub fn replay(
                     recorded.background_tools,
                     recorded.llm_tools,
                     recorded.view_tools,
+                    recorded.fetch_tools,
                 ),
             })
         } else {
@@ -782,6 +789,7 @@ fn run_inner(
     let background_tools = capabilities.names().contains(&"wait");
     let llm_tools = capabilities.names().contains(&"llm");
     let view_tools = capabilities.names().contains(&"view");
+    let fetch_tools = capabilities.names().contains(&"fetch");
     let budget = Budget::new(started, limits.time, cancel.clone());
     let console = Rc::new(RefCell::new(Capture::default()));
     let calls = Rc::new(RefCell::new(CallRecords::default()));
@@ -838,6 +846,7 @@ fn run_inner(
         background_tools,
         llm_tools,
         view_tools,
+        fetch_tools,
     }
 }
 

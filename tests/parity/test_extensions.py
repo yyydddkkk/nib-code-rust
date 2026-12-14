@@ -1,10 +1,12 @@
 """Offline metadata and Session contracts with isolated local fixtures."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 BIN = Path(os.environ.get("NIB_TEST_BIN", Path(__file__).resolve().parents[2] / "target/debug/nib")).resolve()
@@ -583,6 +585,157 @@ const external = await tools.read({{path:{json.dumps(str(external))}}})
         resumed, _, _ = self.ask("$new", "--resume", session)
         self.assertEqual(resumed[0], messages[0])
         self.assertEqual(resumed[-1]["content"], "$new")
+
+
+class SessionFetch(unittest.TestCase):
+    tearDown = test_loop.LoopTest.tearDown
+    invoke = test_loop.LoopTest.invoke
+
+    def setUp(self):
+        test_loop.LoopTest.setUp(self)
+        self.env.update(NIB_PROVIDER="chat_completions", CODEX_HOME=str(self.tmp / "codex"))
+        self.foreign = f"http://127.0.0.1:{self.server.server_port}/forbidden"
+        self.foreign_gets = []
+        self.gets = []
+        release = threading.Event()
+        test = self
+
+        # The provider doubles as a different port on the very same host.
+        class Provider(self.server.RequestHandlerClass):
+            def do_GET(self):
+                test.foreign_gets.append(self.path)
+                self.send_error(403)
+
+        self.server.RequestHandlerClass = Provider
+
+        class Pages(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                test.gets.append((self.path, self.headers))
+                if self.path in ("/start", "/away"):
+                    self.send_response(302)
+                    self.send_header("Location", "/page?q=1" if self.path == "/start" else test.foreign)
+                    self.send_header("Set-Cookie", "fixture=synthetic; Path=/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/slow":
+                    release.wait(2)
+                    return
+                if self.path == "/page?q=1":
+                    media, body = "text/html; charset=utf-8", b"<h1>Fixture</h1>"
+                elif self.path == "/binary":
+                    media, body = "image/png", b"PNG\x00\x01"
+                elif self.path == "/large":
+                    media, body = "application/json", b'"' + b"x" * (1024 * 1024) + b'"'
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", media)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        pages = ThreadingHTTPServer(("127.0.0.1", 0), Pages)
+        self.origin = f"http://127.0.0.1:{pages.server_port}"
+        thread = threading.Thread(target=pages.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(pages.server_close)
+        self.addCleanup(pages.shutdown)
+        self.addCleanup(release.set)
+
+    def run_js(self, code):
+        self.replies.extend([test_loop.run_call(code), test_loop.answer("done")])
+        result = self.invoke("ask", "--json", "Fetch fixture")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.requests), 2)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        run, = [event["run_end"] for event in events if "run_end" in event]
+        self.assertTrue(run["ok"], run)
+        self.assertEqual(self.requests[-1][2]["messages"][-1]["content"], run["output"])
+        return events[0]["start"]["session_id"], json.loads(run["output"].removeprefix("result: "))
+
+    def test_fetch_absent_by_default(self):
+        self.assertNotIn("NIB_FETCH_ORIGIN", self.env)
+        _, result = self.run_js('[typeof tools.fetch, "fetch" in tools]')
+        self.assertEqual(result, ["undefined", False])
+        self.assertNotIn("tools.fetch", self.requests[0][2]["messages"][0]["content"])
+        self.assertEqual(self.gets, [])
+
+    def test_fetch_redirect_raw_and_offline_replay(self):
+        self.env.update(NIB_FETCH_ORIGIN=self.origin, NIB_RECORD="on")
+        sid, pages = self.run_js(f"""
+            const origin = {json.dumps(self.origin)};
+            const rendered = await tools.fetch({{url: origin + "/start"}});
+            const raw = await tools.fetch({{url: rendered.url, raw: true}});
+            [rendered, raw]
+        """)
+        page = dict(url=self.origin + "/page?q=1", status=200, content_type="text/html; charset=utf-8",
+                    text="# Fixture", truncated=False)
+        self.assertEqual(pages, [page, dict(page, text="<h1>Fixture</h1>")])
+        self.assertIn("tools.fetch", self.requests[0][2]["messages"][0]["content"])
+        self.assertEqual([path for path, _ in self.gets], ["/start", "/page?q=1", "/page?q=1"])
+        for _, headers in self.gets:
+            self.assertNotIn("Cookie", headers)
+            self.assertNotIn("Authorization", headers)
+
+        sidecar = Path(self.env["NIB_HOME"]) / "sessions" / (sid + ".calls.jsonl")
+        rows = list(map(json.loads, sidecar.read_text().splitlines()))
+        self.assertIs(rows[-1]["meta"]["rust_fetch_tools"], True)
+        self.assertEqual([json.loads(row["result"]) for row in rows if row.get("name") == "fetch"], pages)
+        del self.env["NIB_FETCH_ORIGIN"]
+        self.gets.clear()
+        replay = self.invoke("replay", sid, "--all", "--json")
+        self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
+        report = json.loads(replay.stdout)
+        self.assertEqual((report["total"], report["matched"]), (1, 1), report)
+        self.assertEqual(self.gets, [])
+        self.assertEqual(self.foreign_gets, [])
+        self.assertEqual(len(self.requests), 2)
+
+    def test_resume_never_restores_network_authority_from_history(self):
+        self.env["NIB_FETCH_ORIGIN"] = self.origin
+        sid, kind = self.run_js("typeof tools.fetch")
+        self.assertEqual(kind, "function")
+        del self.env["NIB_FETCH_ORIGIN"]
+        self.replies.extend([test_loop.run_call("typeof tools.fetch"), test_loop.answer("done")])
+        result = self.invoke("ask", "--json", "--resume", sid, "resume without origin")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        events = list(map(json.loads, result.stdout.splitlines()))
+        output, = [e["run_end"]["output"] for e in events if "run_end" in e]
+        self.assertEqual(output, 'result: "undefined"')
+        self.assertEqual(self.gets, [])
+
+    def test_fetch_rejects_foreign_origin_before_dispatch_and_reports_errors(self):
+        self.env["NIB_FETCH_ORIGIN"] = self.origin
+        options = [{"url": self.foreign}, {"url": self.origin + "/away"},
+                   {"url": self.origin + "/binary"}, {"url": self.origin + "/large"},
+                   {"url": self.origin + "/slow", "timeout_ms": 300}]
+        _, errors = self.run_js(f"""
+            const errors = [];
+            for (const options of {json.dumps(options)}) {{
+                try {{
+                    await tools.fetch(options);
+                    errors.push(null);
+                }} catch (error) {{
+                    errors.push(error.message);
+                }}
+            }}
+            errors
+        """)
+        self.assertEqual(self.foreign_gets, [])
+        self.assertEqual([path for path, _ in self.gets], ["/away", "/binary", "/large", "/slow"])
+        self.assertEqual(errors, [
+            "fetch: unauthorized fetch origin",
+            "fetch: unauthorized fetch origin",
+            "fetch: binary content (image/png); download it with bash if needed",
+            "fetch: JSON response text truncated at 1 MiB; request a smaller page or paginate",
+            "fetch: timed out after 300 ms",
+        ])
 
 
 if __name__ == "__main__":

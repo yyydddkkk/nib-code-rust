@@ -68,6 +68,7 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
                 .set("__nativeBackgroundTools", rec.background_tools)?;
             ctx.globals().set("__nativeLlmTools", rec.llm_tools)?;
             ctx.globals().set("__nativeViewTools", rec.view_tools)?;
+            ctx.globals().set("__nativeFetchTools", rec.fetch_tools)?;
             let driver: Object = ctx.eval(PRELUDE)?;
             let settle: Function = driver.get("settle")?;
             let status: Function = driver.get("status")?;

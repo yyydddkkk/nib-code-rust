@@ -278,6 +278,7 @@ pub(super) struct Recording {
     pub background_tools: bool,
     pub llm_tools: bool,
     pub view_tools: bool,
+    pub fetch_tools: bool,
 }
 pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
     let mut records = Vec::<Recording>::new();
@@ -306,6 +307,7 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
                 background_tools: false,
                 llm_tools: false,
                 view_tools: false,
+                fetch_tools: false,
             });
             records.len() - 1
         });
@@ -326,6 +328,7 @@ pub(super) fn load_calls(data: &str) -> Result<Vec<Recording>> {
             r.background_tools = meta["rust_background_tools"] == true;
             r.llm_tools = meta["rust_llm_tools"] == true;
             r.view_tools = meta["rust_view_tools"] == true;
+            r.fetch_tools = meta["rust_fetch_tools"] == true;
             r.incomplete |= matches!(end, "timeout" | "cancelled");
             if let Some(v) = meta.get("incomplete") {
                 r.incomplete |= v.as_bool().context("InvalidReplayLog")?;

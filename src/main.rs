@@ -442,6 +442,10 @@ fn prepare_provider(
             tune: env.get("NIB_TUNE").cloned().unwrap_or_default(),
             patches_off: env.get("NIB_PATCHES_OFF").cloned().unwrap_or_default(),
             record_tools: cfg.record_tools,
+            fetch: env
+                .get("NIB_FETCH_ORIGIN")
+                .map(|origin| nib::tools::web::FetchOrigin::parse(origin))
+                .transpose()?,
             run_output_bytes: usize::try_from(cfg.limits.run_output_bytes)?,
             sandbox: cfg.sandbox,
             hooks: cfg.hooks,

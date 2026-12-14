@@ -22,6 +22,7 @@ use std::{
 struct FileHost {
     run: RunFiles,
     view: Option<ViewAccess>,
+    fetch: Option<crate::tools::web::FetchOrigin>,
     images: Mutex<Vec<crate::image::Image>>,
     stop: Arc<AtomicBool>,
     undo: Option<Arc<Mutex<UndoTurn>>>,
@@ -40,6 +41,7 @@ pub(super) fn capability_names(
     background: bool,
     query: bool,
     view: bool,
+    fetch: bool,
 ) -> Vec<&'static str> {
     let mut names = FILE_NAMES.to_vec();
     if process {
@@ -53,6 +55,9 @@ pub(super) fn capability_names(
     }
     if view {
         names.push("view");
+    }
+    if fetch {
+        names.push("fetch");
     }
     names
 }
@@ -358,6 +363,18 @@ impl Capabilities for FileHost {
                     }
                     result
                 }
+                "fetch" => {
+                    let origin = self
+                        .fetch
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("fetch unavailable"))?;
+                    let options = serde_json::from_value(args).map_err(|_| {
+                        anyhow::anyhow!(
+                            "expected {{ url: string, raw?: boolean, timeout_ms?: number }}"
+                        )
+                    })?;
+                    serde_json::to_value(origin.get(options, cancel)?)?
+                }
                 "view" if self.view.is_some() => {
                     let access = self.view.as_ref().unwrap();
                     // A Run can issue views concurrently. Keep the limit check,
@@ -425,6 +442,7 @@ pub struct ViewAccess {
 
 pub struct RunAccess {
     pub view: Option<ViewAccess>,
+    pub fetch: Option<crate::tools::web::FetchOrigin>,
     pub output_directory: Option<PathBuf>,
     pub local_process_home: Option<PathBuf>,
     pub local_rust_toolchain: Option<PathBuf>,
@@ -459,10 +477,12 @@ pub fn run_files(
         access.jobs.is_some() && (access.local_process_home.is_some() || access.query.is_some()),
         access.query.is_some(),
         access.view.is_some(),
+        access.fetch.is_some(),
     );
     let capabilities = Arc::new(FileHost {
         run: scope,
         view: access.view,
+        fetch: access.fetch,
         images: Default::default(),
         stop,
         undo,

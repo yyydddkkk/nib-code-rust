@@ -37,6 +37,10 @@ The migration ledger, not this handoff, records acceptance.
   isolated process adapter. Isolated mock tests and opt-in benchmarks
   supply their own capabilities. No unrestricted shell, ambient network,
   credential, module-loading or benchmark bridge is exposed to Session JS.
+  A process-level `NIB_FETCH_ORIGIN` grant enables only same-origin GET
+  in Session Runs. The scheduler propagates cancellation; every redirect
+  is checked before connecting to the granted endpoint. Virtual replay
+  does not install a connector or acquire authority from recorded flags.
   File calls use canonical path authority, per-path locks and owned results.
   User-configured hooks run separately inside the native isolation boundary.
 - Call observations retain the first 200 creation indices, dispatch status,

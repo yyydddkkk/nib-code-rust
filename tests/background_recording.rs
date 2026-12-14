@@ -81,6 +81,7 @@ impl Fixture {
             Some(self.recorder.clone()),
             RunAccess {
                 view: None,
+                fetch: None,
                 output_directory: None,
                 local_process_home: None,
                 local_rust_toolchain: None,

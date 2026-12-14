@@ -250,6 +250,9 @@ impl Recorder {
             if record.background_tools {
                 row["meta"]["rust_background_tools"] = json!(true);
             }
+            if record.fetch_tools {
+                row["meta"]["rust_fetch_tools"] = json!(true);
+            }
             if record.view_tools {
                 row["meta"]["rust_view_tools"] = json!(true);
             }

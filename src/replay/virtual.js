@@ -1,8 +1,8 @@
 (() => {
     const entries = JSON.parse(__entries), start = __start, script = __script, log = __log, native = __nativeFileTools, processTools = __nativeProcessTools, backgroundTools=__nativeBackgroundTools,llmTools=__nativeLlmTools;
     delete globalThis.__entries; delete globalThis.__start; delete globalThis.__script; delete globalThis.__log; delete globalThis.__nativeFileTools; delete globalThis.__nativeProcessTools; delete globalThis.__nativeBackgroundTools; delete globalThis.__nativeLlmTools;
-    const viewTools = __nativeViewTools;
-    delete globalThis.__nativeViewTools;
+    const viewTools = __nativeViewTools, fetchTools = __nativeFetchTools;
+    delete globalThis.__nativeViewTools; delete globalThis.__nativeFetchTools;
     const stringify = JSON.stringify, parse = JSON.parse, str = String, integer = Number.isInteger, NativeDate = Date;
     const equal = (a,b) => {
         if (a === b) return true;
@@ -37,9 +37,12 @@
     const names = new Set(native
         ? ['read','write','edit','glob','grep','sleep', ...(processTools ? ['bash'] : []),
            ...(llmTools ? ['llm','agent'] : []), ...(backgroundTools ? ['wait','stop'] : []),
-           ...(viewTools ? ['view'] : [])]
+           ...(viewTools ? ['view'] : []), ...(fetchTools ? ['fetch'] : [])]
         : ['mcp','mcp_schema','sleep','read','view','edit','write','grep','glob','fetch','search','bash','stop','llm','agent']);
-    for (const entry of entries) names.add(entry.name);
+    for (const entry of entries) {
+        if (native && entry.name === 'fetch' && !fetchTools) continue;
+        names.add(entry.name);
+    }
     const invoke = (name,json) => new Promise((resolve,reject) => {
         const i = index++, actual = parse(json);
         const e = script ? entries.find(e=>e.name===name && equal(e.args,actual)) : entries.find(e=>e.index===i);

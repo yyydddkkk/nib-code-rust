@@ -48,7 +48,10 @@ fn initial_history(
         settings.run_output_bytes,
         &tuning,
         &settings.patches_off,
-        process_enabled(settings),
+        context::HostTools {
+            process: process_enabled(settings),
+            fetch: settings.fetch.as_ref(),
+        },
     )?;
     let messages = vec![Message::System { content: system }];
     let mut header = json!({"cwd":settings.cwd,"provider":settings.provider,"model":settings.model,"family":family,"profile":family.profile(),"tuning":tuning,"system_sha":system_sha,"nib_version":env!("CARGO_PKG_VERSION"),"selected_effort":settings.selected_effort});
@@ -135,6 +138,7 @@ pub struct Settings {
     pub tune: String,
     pub patches_off: String,
     pub record_tools: bool,
+    pub fetch: Option<nib::tools::web::FetchOrigin>,
     pub run_output_bytes: usize,
     pub sandbox: nib::config::Sandbox,
     pub hooks: nib::platform::Hooks,
@@ -152,6 +156,7 @@ pub struct Session<P> {
     log: Option<log::Log>,
     max_steps: Option<usize>,
     record_tools: bool,
+    fetch: Option<nib::tools::web::FetchOrigin>,
     run_output_bytes: usize,
     context_window: u64,
     context_tokens: u64,
@@ -304,6 +309,7 @@ impl<P: Provider> Session<P> {
             log: None,
             max_steps: None,
             record_tools: false,
+            fetch: None,
             run_output_bytes: sandbox::OUTPUT_BYTES,
             context_window: 128000,
             context_tokens: 0,
@@ -378,6 +384,7 @@ impl<P: Provider> Session<P> {
             log: Some(log),
             max_steps: settings.max_steps,
             record_tools: settings.record_tools,
+            fetch: settings.fetch,
             run_output_bytes: settings.run_output_bytes,
             context_window: settings.context_window,
             context_tokens,
@@ -522,6 +529,7 @@ impl<P: Provider> Session<P> {
         self.context_tokens = tokens;
         self.max_steps = settings.max_steps;
         self.record_tools = settings.record_tools;
+        self.fetch = settings.fetch;
         self.run_output_bytes = settings.run_output_bytes;
         self.effort = settings.effort;
         self.tune_spec = settings.tune;
@@ -556,7 +564,10 @@ impl<P: Provider> Session<P> {
                     self.run_output_bytes,
                     &tuning,
                     &self.patch_spec,
-                    self.process_enabled,
+                    context::HostTools {
+                        process: self.process_enabled,
+                        fetch: self.fetch.as_ref(),
+                    },
                 )?;
                 let disabled = context::disabled_patches(&self.patch_spec);
                 header.as_object_mut().unwrap().remove("patches_off");
@@ -1390,6 +1401,7 @@ impl<P: Provider> Session<P> {
                             run_recorder.clone(),
                             sandbox::RunAccess {
                                 output_directory,
+                                fetch: self.fetch.clone(),
                                 view: self.log.as_ref().map(|log| sandbox::ViewAccess {
                                     directory: log.image_directory(),
                                     vision: self.provider.supports_images(),
@@ -2022,6 +2034,7 @@ mod tests {
             tune: String::new(),
             patches_off: String::new(),
             record_tools: false,
+            fetch: None,
             run_output_bytes: sandbox::OUTPUT_BYTES,
             sandbox: Default::default(),
             hooks: Default::default(),
@@ -2082,6 +2095,7 @@ mod tests {
             tune: String::new(),
             patches_off: String::new(),
             record_tools: false,
+            fetch: None,
             run_output_bytes: sandbox::OUTPUT_BYTES,
             sandbox: Default::default(),
             hooks: Default::default(),
@@ -2142,6 +2156,7 @@ mod tests {
             tune: String::new(),
             patches_off: String::new(),
             record_tools: true,
+            fetch: None,
             run_output_bytes: sandbox::OUTPUT_BYTES,
             sandbox: Default::default(),
             hooks: Default::default(),

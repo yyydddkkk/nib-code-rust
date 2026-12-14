@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
+import socket
 import subprocess
 import tempfile
 import threading
@@ -198,6 +200,49 @@ class Replay(unittest.TestCase):
 
         # Pinned non-native recordings always exposed view.
         self.fixture(code, "function", [call(0, 0, "sleep", 0), meta()])
+        self.assertTrue(self.replay("--run", "1:0")["match"])
+
+    def test_native_fetch_replays_response_without_network(self):
+        # A real connection would remain queued even after the replay exits.
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            origin = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            args = {"url": origin + "/start", "raw": True, "timeout_ms": 250}
+            response = {"url": origin + "/final", "status": 200,
+                        "content_type": "text/plain; charset=utf-8",
+                        "text": "recorded café", "truncated": False}
+            code = f"console.log(await tools.fetch({json.dumps(args)}))"
+            expected = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+            calls = [call(0, 0, "fetch", args, response)]
+            self.native_host_fixture(code, expected, calls, rust_fetch_tools=True)
+            report = self.replay("--run", "1:0")
+            self.assertTrue(report["match"], report)
+            self.assertEqual(report["output"], expected)
+
+            script = self.root / "unrecorded.js"
+            script.write_text(f'await tools.fetch({{url:"{origin}/other",timeout_ms:250}})')
+            diagnostic = self.replay("--run", "1:0", "--script", str(script))
+            self.assertIn("not recorded: fetch", diagnostic["output"])
+            self.assertFalse(select.select([listener], [], [], 0)[0])
+
+            # A stray call row must not grant a missing native capability.
+            self.native_host_fixture(code, expected, calls)
+            script.write_text("console.log(typeof tools.fetch)")
+            diagnostic = self.replay("--run", "1:0", "--script", str(script))
+            self.assertEqual(diagnostic["output"], "undefined")
+
+    def test_fetch_capability_without_fetch_calls(self):
+        code = 'await tools.sleep(0); console.log(typeof tools.fetch, Object.keys(tools).slice(-2))'
+        calls = [call(0, 0, "sleep", 0)]
+        for flags, expected in [({}, 'undefined ["sleep","view"]'),
+                                ({"rust_fetch_tools": False}, 'undefined ["sleep","view"]'),
+                                ({"rust_fetch_tools": True}, 'function ["view","fetch"]')]:
+            with self.subTest(flags=flags):
+                self.native_host_fixture(code, expected, calls, rust_view_tools=True, **flags)
+                report = self.replay("--run", "1:0")
+                self.assertTrue(report["match"], report)
+
+        self.fixture('await tools.sleep(0); console.log(typeof tools.fetch)',
+                     "function", [*calls, meta()])
         self.assertTrue(self.replay("--run", "1:0")["match"])
 
     def test_race_and_global_indices_without_effects(self):

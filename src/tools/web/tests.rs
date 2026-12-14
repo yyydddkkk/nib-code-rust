@@ -4,6 +4,29 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+#[test]
+fn fetch_grant_is_one_explicit_origin() {
+    for origin in [
+        "https://example.org",
+        "http://127.0.0.1:8181",
+        "http://[::1]:1234",
+    ] {
+        assert_eq!(FetchOrigin::parse(origin).unwrap().name(), origin);
+    }
+    for invalid in [
+        "",
+        "http://example.org",
+        "https://example.org/path",
+        "https://example.org/a/..",
+        "https://user@example.org",
+        "https://example.org/?k=x",
+        "https://example.org/#x",
+        "file:///tmp",
+    ] {
+        assert!(FetchOrigin::parse(invalid).is_err());
+    }
+}
+
 async fn request(stream: &mut TcpStream) -> String {
     let mut buf = Vec::new();
     while !buf.ends_with(b"\r\n\r\n") {

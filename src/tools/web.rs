@@ -1,4 +1,5 @@
-//! Single-origin HTTP/1 fetch. No resolver, credentials, proxy or default connector.
+//! Single-origin HTTP/1 GET. Session workers use a fixed, explicitly granted
+//! endpoint; no provider authentication, cookie store or proxy is inherited.
 use super::html;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -44,6 +45,72 @@ pub struct Page {
     pub content_type: String,
     pub text: String,
     pub truncated: bool,
+}
+
+/// A single authority granted by the process owner, independent of model
+/// input, provider configuration and recorded Session data.
+#[derive(Clone)]
+pub struct FetchOrigin {
+    origin: Origin,
+    endpoint: http::Uri,
+}
+
+impl FetchOrigin {
+    pub fn parse(value: &str) -> Result<Self> {
+        let invalid = || {
+            anyhow::anyhow!(
+                "NIB_FETCH_ORIGIN requires a bare HTTPS origin (HTTP only for loopback IPs)"
+            )
+        };
+        let url = Url::parse(value).map_err(|_| invalid())?;
+        let origin = url.origin();
+        let local = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        };
+        // Reject paths (including normalized-away ones), userinfo, fragments
+        // and query strings instead of broadening a narrower-looking grant.
+        ensure!(
+            value.len() <= MAX_URL
+                && (url.scheme() == "https" || (url.scheme() == "http" && local))
+                && value.strip_suffix('/').unwrap_or(value) == origin.ascii_serialization(),
+            invalid()
+        );
+        Ok(Self {
+            endpoint: url.as_str().parse().map_err(|_| invalid())?,
+            origin,
+        })
+    }
+
+    pub fn name(&self) -> String {
+        self.origin.ascii_serialization()
+    }
+
+    /// Called only from a scheduler worker. Each hop connects to the fixed
+    /// authorized endpoint, never to an address supplied by the Run.
+    pub fn get(&self, options: Options, cancel: &AtomicBool) -> Result<Page> {
+        use hyper_rustls::HttpsConnectorBuilder;
+        use tower_service::Service;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut connector = HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_or_http()
+            .enable_http1()
+            .build();
+        runtime.block_on(fetch(
+            &self.origin,
+            || {
+                let connection = connector.call(self.endpoint.clone());
+                async move { connection.await.map(TokioIo::new).map_err(io::Error::other) }
+            },
+            options,
+            cancel,
+        ))
+    }
 }
 
 /// The trusted caller supplies an independently authorized origin and a fresh
