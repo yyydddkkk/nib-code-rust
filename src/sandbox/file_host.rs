@@ -318,7 +318,12 @@ impl Capabilities for FileHost {
                     let reason = args["reason"]
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("stop reason required"))?;
-                    json!(self.jobs.as_ref().unwrap().stop(id, reason)?)
+                    let stop = self.jobs.as_ref().unwrap().stop(id, reason)?;
+                    let mut result = json!(stop);
+                    if let Some(notice) = stop.notice() {
+                        result["notice"] = json!(notice);
+                    }
+                    result
                 }
                 "read" => {
                     let args: ReadArgs = serde_json::from_value(args)?;

@@ -476,7 +476,7 @@ class ToolFreeIdle(streaming.StreamIdleTests,unittest.TestCase):
                     handler.chunk(streaming.delta(content="done"))
                     handler.finish_stream(tokens={"prompt_tokens":0,"completion_tokens":0})
                 else:
-                    code='const a=await tools.agent({prompt:"slow child",background:true}); await tools.sleep(300); const stop=await tools.stop({id:a.id,reason:"cancel fixture"}); const r=await tools.wait([a.id]); [stop.stopped,r.results[0].ok]'
+                    code='const a=await tools.agent({prompt:"slow child",background:true}); await tools.sleep(300); const stop=await tools.stop({id:a.id,reason:"cancel fixture"}); const again=await tools.stop({id:a.id,reason:"repeat"}); const r=await tools.wait([a.id]); ({stop,again,ok:r.results[0].ok})'
                     handler.chunk(streaming.delta(tool_calls=[{"index":0,"id":"q","type":"function","function":{"name":"run","arguments":json.dumps({"code":code})}}]))
                     handler.finish_stream("tool_calls",{"prompt_tokens":0,"completion_tokens":0})
             else:
@@ -484,7 +484,17 @@ class ToolFreeIdle(streaming.StreamIdleTests,unittest.TestCase):
                 handler.pause(5)
         self.new_mock(serve)
         events=self.ask("cancel child",timeout=10)
-        self.assertEqual(next(e["run_end"]["output"] for e in events if "run_end" in e),"result: [true,false]")
+        value=json.loads(next(e["run_end"]["output"] for e in events if "run_end" in e).removeprefix("result: "))
+        notice="Task canceled; unfinished validation has no passing result. Restarting repeats its work."
+        stopped={"id":"a1","stopped":True,"reason":"cancel fixture"}
+        repeated={"id":"a1","stopped":False,"reason":"repeat"}
+        self.assertEqual(value["stop"],{**stopped,"notice":notice})
+        self.assertEqual(value["again"],repeated)
+        self.assertFalse(value["ok"])
+        self.assertEqual([e["notice"] for e in events if "notice" in e],[notice])
+        path=Path(self.env["NIB_HOME"])/"sessions"/(events[0]["start"]["session_id"]+".jsonl")
+        rows=[json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual([r["task_stop"] for r in rows if "task_stop" in r],[stopped,repeated])
         self.assertFalse(any("unfinished child" in json.dumps(e) for e in events))
         self.assertEqual([e["background"]["ok"] for e in events if e.get("background",{}).get("state")=="finished"],[False])
         self.assertLess(self.elapsed,5)
