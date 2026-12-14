@@ -101,12 +101,15 @@ files/platform-process owners.
   footers carry the committed Run identity and policy 3. Within an open
   Session, Steps reuse successful result hashes only after the main log
   commits and the sidecar syncs. An abandoned Step drops the in-memory
-  index; later captures can safely write literal results again. Reopening
-  a Session also starts with an empty index. The recorder does not retain
-  the last Run's output buffer between Steps.
+  index; later captures can safely write literal results again. On resume,
+  the first opt-in Run restores hashes only for successful untruncated
+  literals with verified SHA-256 and a complete native footer matching the
+  main log's Step, Run and recording identity. Legacy and uncertain results
+  are written literally. The recorder does not retain the last Run's output
+  buffer between Steps.
   Offline virtual replay of native file rows uses the same bounded
-  formatter, without opening original files or output artifacts. Durable
-  Session-wide hash restoration, background flush and complete virtual
+  formatter, without opening original files or output artifacts. Legacy
+  hash restoration, background flush and complete virtual
   replay edge cases still belong to their explicit later owners.
 - `examples/bench_record.rs` measures the actual canonical capture buffer's
   time, allocations, bytes, reallocations and hash across the pinned 16

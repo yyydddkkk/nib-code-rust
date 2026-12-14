@@ -526,6 +526,58 @@ checks.every(Boolean)"""
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["matched"], 3)
 
+    def test_resume_restores_only_committed_literal_hashes(self):
+        self.env["NIB_RECORD"] = "on"
+        source = self.cwd / "shared.txt"
+        source.write_text("retained")
+        code = '(await tools.read({path:"shared.txt"})).text'
+        events, _, _ = self.ask([code])
+        sid = events[0]["start"]["session_id"]
+        path = Path(self.env["NIB_HOME"]) / "sessions" / (sid + ".calls.jsonl")
+        first, meta = map(json.loads, path.read_text().splitlines())
+        orphan = first["result"].replace("retained", "orphan")
+        with path.open("ab") as f:
+            for row in (dict(first, step=3, result=orphan,
+                             sha256=hashlib.sha256(orphan.encode()).hexdigest()),
+                        dict(meta, step=3)):
+                f.write((json.dumps(row) + "\n").encode())
+            f.write(b'{"step":')
+        self.ask([code], "--resume", sid)
+        source.write_text("orphan")
+        self.ask([code], "--resume", sid)
+        calls = [r for r in map(json.loads, path.read_text().splitlines()) if r.get("name")]
+        self.assertEqual([r["step"] for r in calls], [1, 3, 5])
+        self.assertEqual(calls[1]["result"], {"same_as": first["sha256"]})
+        self.assertEqual(calls[2]["result"], orphan)
+        source.unlink()
+        replay = self.invoke("replay", sid, "--all", "--json")
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(json.loads(replay.stdout)["matched"], 3)
+
+    def test_resume_does_not_alias_unverified_results(self):
+        self.env["NIB_RECORD"] = "on"
+        (self.cwd / "shared.txt").write_text("correct")
+        code = '(await tools.read({path:"shared.txt"})).text'
+        for fault in ("wrong identity", "changed bytes", "incomplete", "missing footer"):
+            with self.subTest(fault=fault):
+                events, _, _ = self.ask([code])
+                sid = events[0]["start"]["session_id"]
+                path = Path(self.env["NIB_HOME"]) / "sessions" / (sid + ".calls.jsonl")
+                original, footer = map(json.loads, path.read_text().splitlines())
+                expected = original["result"]
+                if fault == "wrong identity":
+                    footer["meta"]["rust_recording_id"] = "bad"
+                elif fault == "changed bytes":
+                    original["result"] = "different"
+                elif fault == "incomplete":
+                    footer["meta"]["incomplete"] = True
+                rows = [original] if fault == "missing footer" else [original, footer]
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                self.ask([code], "--resume", sid)
+                new = list(map(json.loads, path.read_text().splitlines()))[-2]
+                self.assertEqual(new["step"], 3)
+                self.assertEqual(new["result"], expected)
+
     def test_recorded_file_output_preserves_payload_budget_and_replays(self):
         (self.cwd/"large.txt").write_text("x"*50000)
         self.env.update(NIB_RECORD="on",NIB_MAX_STEPS="1",NIB_RUN_OUTPUT_BYTES="16384")

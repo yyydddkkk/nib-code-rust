@@ -47,6 +47,12 @@ impl Recorder {
         }
     }
 
+    /// Seed an idle recorder with verified, committed literal results.
+    pub fn restore_hashes(&mut self, hashes: impl IntoIterator<Item = [u8; 32]>) {
+        debug_assert!(!self.active);
+        self.seen.extend(hashes);
+    }
+
     pub fn begin(&mut self, step: usize, run: usize) {
         if !self.enabled {
             return;

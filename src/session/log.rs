@@ -9,6 +9,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -224,6 +225,8 @@ pub struct Log {
     calls: Option<File>,
     recording_failed: bool,
     committed_recorder: Option<sandbox::record::Recorder>,
+    // Rebuilt only from appended, native Run results, never copied snapshots.
+    recording_ids: HashMap<(u64, u64), String>,
     last_fallback: Option<(u64, String)>,
     pub(super) background_recovery: nib::background::Recovery,
 }
@@ -759,6 +762,7 @@ impl Log {
             calls: None,
             recording_failed: false,
             committed_recorder: None,
+            recording_ids: HashMap::new(),
             last_fallback: None,
             background_recovery,
         };
@@ -858,6 +862,7 @@ impl Log {
         let mut context_tokens = header["context_tokens"]
             .as_u64()
             .unwrap_or_else(|| context::estimate(&history));
+        let mut recording_ids = HashMap::new();
         let mut partial = false;
         let mut damaged = false;
         loop {
@@ -960,10 +965,23 @@ impl Log {
                 "Invalid Session log: invalid message history"
             );
             if appended && record["forked_from"].is_null() {
-                ordinal += history[from..]
+                let steps = history[from..]
                     .iter()
                     .filter(|m| matches!(m, Message::Assistant { .. }))
                     .count();
+                ordinal += steps;
+                if steps == 1
+                    && let Some(results) = record["run_results"].as_array()
+                {
+                    for (run, result) in results.iter().enumerate() {
+                        if let Some(id) = result["rust_recording_id"]
+                            .as_str()
+                            .filter(|id| valid_id(id))
+                        {
+                            recording_ids.insert((ordinal as u64, run as u64), id.to_owned());
+                        }
+                    }
+                }
             }
             context_tokens = record["context_tokens"]
                 .as_u64()
@@ -1004,6 +1022,7 @@ impl Log {
             calls: None,
             recording_failed: false,
             committed_recorder: None,
+            recording_ids,
             last_fallback: None,
             background_recovery,
         };
@@ -1142,6 +1161,17 @@ impl Log {
         if self.recording_failed {
             return None;
         }
+        // Open an existing recording only on the first opt-in Run. A new
+        // Session still creates no sidecar until its first Step commits.
+        if self.calls.is_none() && !self.recording_ids.is_empty() {
+            match self.restore_calls(self.ordinal + 1) {
+                Ok(file) => self.calls = Some(file),
+                Err(_) => {
+                    self.disable_recording();
+                    return None;
+                }
+            }
+        }
         match id() {
             Ok(id) => Some(id),
             Err(_) => {
@@ -1201,7 +1231,8 @@ impl Log {
         Ok(())
     }
 
-    fn restore_calls(&self, step: usize) -> Result<File> {
+    fn restore_calls(&mut self, step: usize) -> Result<File> {
+        let ids = std::mem::take(&mut self.recording_ids);
         let path = self.directory.join(format!("{}.calls.jsonl", self.id));
         let mut options = OpenOptions::new();
         options.read(true).write(true);
@@ -1236,7 +1267,9 @@ impl Log {
             bytes.len() <= RECORD_LIMIT,
             "recording exceeds replay limit"
         );
-        // Pure synchronous Runs append in Step order. Remove orphan suffixes
+        // Stage only verified literal results until their matching footer.
+        let mut pending = HashMap::<_, Vec<[u8; 32]>>::new();
+        // Synchronous Runs append in Step order. Remove orphan suffixes
         // and torn tails; never rewrite interleaved legacy committed rows.
         let mut offset = 0;
         let mut retained = 0;
@@ -1257,6 +1290,32 @@ impl Log {
             } else {
                 ensure!(!orphan, "interleaved orphan recordings");
                 retained = offset;
+                let Some(run) = row["run"].as_u64() else {
+                    continue;
+                };
+                let key = (n, run);
+                let Some(expected) = ids.get(&key) else {
+                    continue;
+                };
+                if let Some(meta) = row.get("meta") {
+                    if let Some(hashes) = pending.remove(&key)
+                        && meta["rust_recording_id"].as_str() == Some(expected.as_str())
+                        && meta["incomplete"] == false
+                    {
+                        self.committed_recorder
+                            .get_or_insert_with(|| sandbox::record::Recorder::new(true))
+                            .restore_hashes(hashes);
+                    }
+                } else if row["ok"] == true
+                    && row["truncated"] == false
+                    && let Some(text) = row["result"].as_str()
+                {
+                    use sha2::{Digest, Sha256};
+                    let hash = Sha256::digest(text.as_bytes());
+                    if row["sha256"] == format!("{hash:x}") {
+                        pending.entry(key).or_default().push(hash.into());
+                    }
+                }
             }
         }
         if retained != bytes.len() {
