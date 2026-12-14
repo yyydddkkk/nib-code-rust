@@ -464,9 +464,13 @@ fn settings(value: toml::Value, id: &str, custom: bool, text: &str) -> Result<Se
 }
 impl FileConfig {
     pub fn parse(text: &str) -> Result<Self> {
+        Self::parse_with_source(text).map(|(config, _)| config)
+    }
+
+    pub(crate) fn parse_with_source(text: &str) -> Result<(Self, mcp::Source<'_>)> {
         ensure!(text.len() as u64 <= FILE_CAP, "Configuration exceeds 1 MiB");
         let doc = mcp::document(text)?;
-        Self::from_document(&doc)
+        Ok((Self::from_document(&doc)?, doc))
     }
     fn from_document(doc: &mcp::Source<'_>) -> Result<Self> {
         let text: &str = doc.raw();

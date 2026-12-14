@@ -80,28 +80,10 @@ fn save_switch(home: &Path, name: &str, enabled: bool) -> Result<()> {
     } else {
         String::new()
     };
-    let parsed = config::FileConfig::parse(&text)?;
+    let (parsed, doc) = config::FileConfig::parse_with_source(&text)?;
     if parsed.plugins.get(name) == Some(&enabled) {
         return Ok(());
     }
-    // As in config::mcp, separate [mcp] switches from [mcp.id] for TOML.
-    // Use only byte spans from this probe; never serialize the modified input.
-    let mut probe = text.clone();
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        if line
-            .trim_start()
-            .strip_prefix('[')
-            .and_then(|s| s.split_once(']'))
-            .is_some_and(|(key, _)| key.trim() == "mcp")
-        {
-            let start = offset + line.find("mcp").unwrap();
-            probe.replace_range(start..start + 3, "MCP");
-        }
-        offset += line.len();
-    }
-    let doc =
-        toml_edit::Document::parse(probe).map_err(|_| anyhow::anyhow!("Invalid configuration"))?;
     let plugins = doc.as_table().get("plugins");
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     if let Some(span) = plugins.and_then(|t| t.get(name)).and_then(|v| v.span()) {
