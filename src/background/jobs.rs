@@ -23,8 +23,11 @@ struct Worker {
     join: JoinHandle<()>,
 }
 
+type Journal = Box<dyn Fn(&Event, TaskIds) -> Result<()> + Send>;
+
 struct State {
     book: TaskBook,
+    journal: Option<Journal>,
     workers: BTreeMap<String, Worker>,
     queued: VecDeque<(String, Job)>,
     send: mpsc::Sender<(String, JobOutcome)>,
@@ -43,6 +46,7 @@ impl Jobs {
         Self {
             state: Mutex::new(State {
                 book,
+                journal: None,
                 workers: BTreeMap::new(),
                 queued: VecDeque::new(),
                 send,
@@ -51,6 +55,16 @@ impl Jobs {
                 stops: VecDeque::new(),
             }),
         }
+    }
+
+    /// Persist lifecycle events in order. The callback runs under the Jobs
+    /// lock and must never call back into this registry.
+    pub fn with_journal(
+        mut self,
+        journal: impl Fn(&Event, TaskIds) -> Result<()> + Send + 'static,
+    ) -> Self {
+        self.state.get_mut().unwrap().journal = Some(Box::new(journal));
+        self
     }
 
     pub fn submit(
@@ -82,13 +96,26 @@ impl Jobs {
     ) -> Result<String> {
         let mut state = self.state.lock().unwrap();
         state.poll()?;
+        let prior_ids = state.book.ids();
+        let previous = reuse.and_then(|id| state.book.tasks.get(id).cloned());
         let event = if let Some(id) = reuse {
             state.book.register_agent_reuse(id)?
         } else {
             state.book.register(kind, false)?
         };
         let id = event.id.clone();
-        state.events.push_back(event);
+        // Admission is not visible to another caller until we release this
+        // lock. On append failure no job may launch or remain pending.
+        if let Err(error) = state.publish(event) {
+            state.book.ids = prior_ids;
+            state.book.next_creation -= 1;
+            if let Some(previous) = previous {
+                state.book.tasks.insert(id, previous);
+            } else {
+                state.book.tasks.remove(&id);
+            }
+            return Err(error);
+        }
         let task = id.clone();
         state
             .queued
@@ -156,7 +183,7 @@ impl Jobs {
                 completion.event.execution = Some(execution);
             }
             let event = state.book.queued().last().unwrap().event.clone();
-            state.events.push_back(event);
+            state.publish(event)?;
         }
         state.stops.push_back(stop.clone());
         state.launch_ready()?;
@@ -183,7 +210,7 @@ impl Jobs {
         for id in state.book.blocking() {
             if state.book.stop(&id, "Turn cancelled").is_ok() {
                 let event = state.book.queued().last().unwrap().event.clone();
-                state.events.push_back(event);
+                let _ = state.publish(event);
             }
         }
     }
@@ -273,6 +300,14 @@ impl Drop for Jobs {
 }
 
 impl State {
+    fn publish(&mut self, event: Event) -> Result<()> {
+        if let Some(journal) = &self.journal {
+            journal(&event, self.book.ids())?;
+        }
+        self.events.push_back(event);
+        Ok(())
+    }
+
     fn settle(&mut self, id: &str, result: JobOutcome) -> Result<()> {
         self.book.finish(id, result.status, &result.body, None)?;
         let InboxItem::Completion(completion) = self.book.inbox.back_mut().expect("settled job")
@@ -280,8 +315,8 @@ impl State {
             unreachable!()
         };
         completion.event.execution = result.execution;
-        self.events.push_back(completion.event.clone());
-        Ok(())
+        let event = completion.event.clone();
+        self.publish(event)
     }
 
     fn poll(&mut self) -> Result<()> {
@@ -360,6 +395,29 @@ mod tests {
             execution: None,
         }
     }
+    #[test]
+    fn failed_registration_never_launches_or_leaves_a_reservation() {
+        let jobs = book().with_journal(|event, ids| {
+            assert_eq!(event.state, EventState::Started);
+            assert_eq!(ids.agent, 1);
+            anyhow::bail!("fixture append failure")
+        });
+        let launched = Arc::new(AtomicBool::new(false));
+        let worker = launched.clone();
+        let error = jobs
+            .submit(Kind::Agent, move |_| {
+                worker.store(true, Ordering::Release);
+                outcome("unexpected")
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("fixture append failure"));
+        assert!(jobs.blocking().unwrap().is_empty());
+        assert_eq!(jobs.ids(), TaskIds::default());
+        assert_eq!(jobs.drain_events().unwrap(), (vec![], vec![]));
+        drop(jobs);
+        assert!(!launched.load(Ordering::Acquire));
+    }
+
     #[test]
     fn wait_preserves_lost_task_text_without_a_result_separator() {
         let mut recovery = Recovery::default();

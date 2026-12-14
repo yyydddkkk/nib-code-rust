@@ -370,10 +370,7 @@ impl<P: Provider> Session<P> {
                 })
                 .collect(),
         ));
-        let jobs = Arc::new(Jobs::new(TaskBook::resume(
-            job_limits,
-            &log.background_recovery,
-        )?));
+        let jobs = Arc::new(log.jobs(TaskBook::resume(job_limits, &log.background_recovery)?));
         provider.set_cache_key(log.cache_key());
         Ok(Self {
             provider,
@@ -581,10 +578,11 @@ impl<P: Provider> Session<P> {
         self.messages.truncate(1);
         self.undo = UndoHistory::default();
         self.jobs.cancel_all();
-        self.jobs = Arc::new(Jobs::new(TaskBook::new(
-            self.job_limits,
-            TaskIds::default(),
-        )?));
+        let book = TaskBook::new(self.job_limits, TaskIds::default())?;
+        self.jobs = Arc::new(match &self.log {
+            Some(log) => log.jobs(book),
+            None => Jobs::new(book),
+        });
         self.next_scope = 0;
         self.pending_agent_usage = Default::default();
         self.pending_agent_calls = 0;
@@ -643,23 +641,11 @@ impl<P: Provider> Session<P> {
                 }
                 if event.state == background::EventState::Finished
                     && let Some(execution) = &event.execution
-                {
-                    if let Some(session) = execution["agent_session"].as_str()
-                        && let Some(log) = &mut self.log
-                    {
-                        log.append(
-                            json!({"agent_session":{"id":event.id,"session":session,"fork":execution["fork"]==true}}),
-                        )?;
-                    }
-                    if let Ok(usage) =
+                    && let Ok(usage) =
                         serde_json::from_value::<Usage>(execution["agent_result"]["usage"].clone())
-                    {
-                        add_usage(&mut self.pending_agent_usage, &usage);
-                    }
+                {
+                    add_usage(&mut self.pending_agent_usage, &usage);
                 }
-            }
-            if let Some(log) = &mut self.log {
-                log.append(json!({"background":event,"task_ids":self.jobs.ids()}))?;
             }
             on_event(SessionEvent::Background(&event));
         }
@@ -1416,6 +1402,7 @@ impl<P: Provider> Session<P> {
                                     self.query_small_model.as_deref(),
                                     self.log.as_ref().map(|log| crate::provider::QueryParent {
                                         session_id: log.id.clone(),
+                                        journal: log.journal.clone(),
                                         directory: log.directory.clone(),
                                         cwd: log.header["cwd"]
                                             .as_str()

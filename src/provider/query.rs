@@ -284,6 +284,7 @@ impl IsolatedQuery {
             Log::create(&parent.directory, header, &initial)?
         };
         *fork_out = !log.header["forked_from"].is_null();
+        parent.journal.bind_agent(id, &log.id, *fork_out)?;
         *session = Some(log.id.clone());
         parent
             .agent_sessions

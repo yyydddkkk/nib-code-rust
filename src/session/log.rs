@@ -13,6 +13,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -213,15 +214,40 @@ pub(super) struct Source {
     pub cwd: Option<String>,
 }
 
-pub struct Log {
+struct Writer {
     file: File,
+    poisoned: bool,
+}
+
+// The Session and its owned workers share the same locked append boundary.
+// Workers only receive the narrow lifecycle methods, not a mutable Log.
+#[derive(Clone)]
+pub(crate) struct Journal(Arc<Mutex<Writer>>);
+
+impl Journal {
+    fn new(file: File) -> Self {
+        Self(Arc::new(Mutex::new(Writer {
+            file,
+            poisoned: false,
+        })))
+    }
+
+    pub(crate) fn bind_agent(&self, id: &str, session: &str, fork: bool) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .append(json!({"agent_session":{"id":id,"session":session,"fork":fork}}))
+    }
+}
+
+pub struct Log {
+    pub(super) journal: Journal,
     pub id: String,
     pub directory: PathBuf,
     pub header: Value,
     origin_model: Option<String>,
     pub ordinal: usize,
     pub context_tokens: u64,
-    poisoned: bool,
     calls: Option<File>,
     recording_failed: bool,
     committed_recorder: Option<sandbox::record::Recorder>,
@@ -751,14 +777,13 @@ impl Log {
         let mut background_recovery = nib::background::Recovery::default();
         background_recovery.observe(&header)?;
         let mut log = Self {
-            file,
+            journal: Journal::new(file),
             id,
             directory: directory.into(),
             origin_model: header["model"].as_str().map(str::to_owned),
             header: header.clone(),
             ordinal: 0,
             context_tokens: context::estimate(messages),
-            poisoned: false,
             calls: None,
             recording_failed: false,
             committed_recorder: None,
@@ -1011,14 +1036,13 @@ impl Log {
             header["model"] = json!(model);
         }
         let mut log = Self {
-            file,
+            journal: Journal::new(file),
             id: id.into(),
             directory: directory.into(),
             header,
             origin_model,
             ordinal,
             context_tokens,
-            poisoned: false,
             calls: None,
             recording_failed: false,
             committed_recorder: None,
@@ -1028,7 +1052,7 @@ impl Log {
         };
         if partial {
             // Never turn a valid but unterminated JSON object into a commit.
-            log.file.write_all(b"!\n")?;
+            log.journal.0.lock().unwrap().file.write_all(b"!\n")?;
         }
         if damaged {
             log.append(json!({"repair":true}))?;
@@ -1359,11 +1383,32 @@ impl Log {
         Ok(())
     }
 
-    pub fn append(&mut self, mut record: Value) -> Result<()> {
+    pub(super) fn jobs(&self, book: nib::background::TaskBook) -> nib::background::Jobs {
+        let journal = self.journal.clone();
+        nib::background::Jobs::new(book).with_journal(move |event, ids| {
+            journal
+                .0
+                .lock()
+                .unwrap()
+                .append(json!({"background":event,"task_ids":ids}))
+        })
+    }
+
+    pub fn append(&mut self, record: Value) -> Result<()> {
+        let tokens = record["context_tokens"].as_u64();
+        self.journal.0.lock().unwrap().append(record)?;
+        if let Some(tokens) = tokens {
+            self.context_tokens = tokens;
+        }
+        Ok(())
+    }
+}
+
+impl Writer {
+    fn append(&mut self, mut record: Value) -> Result<()> {
         ensure!(!self.poisoned, "Session log needs recovery");
         record["at"] = json!(now_ms());
         let object = record.as_object_mut().context("invalid Session record")?;
-        let tokens = object.get("context_tokens").and_then(Value::as_u64);
         object.entry("from").or_insert(json!(0));
         object.entry("messages").or_insert(json!([]));
         object.entry("context_tokens").or_insert(json!(0));
@@ -1392,9 +1437,6 @@ impl Log {
             // Best effort rollback; stop further commits on this handle.
             let _ = self.file.set_len(offset);
             return Err(error).context("append Session record");
-        }
-        if let Some(tokens) = tokens {
-            self.context_tokens = tokens;
         }
         Ok(())
     }

@@ -244,6 +244,49 @@ const limited=await tools.llm({prompt:"second"}).then(()=>false,e=>e.message.inc
         run=next(e["run_end"]["output"] for e in events if "run_end" in e)
         self.assertEqual(json.loads(run.removeprefix("result: "))["data"],{"n":7})
 
+    def test_registration_and_binding_are_durable_before_child_request(self):
+        directory = Path(self.env["NIB_HOME"]) / "sessions"
+        prefix = {}
+        def child_request():
+            # The parent is still blocked inside tools.wait. No Step has
+            # committed yet, so a late drain cannot satisfy these assertions.
+            prefix.update((p.stem, p.read_bytes()) for p in directory.glob("*.jsonl"))
+            return self.billed("child done")
+
+        code = 'const a=await tools.agent({prompt:"held",background:true}); await tools.wait([a.id])'
+        self.replies.extend([test_loop.run_call(code), child_request, test_loop.answer("done")])
+        result = self.invoke("ask", "--json", "parent")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        sid = json.loads(result.stdout.splitlines()[0])["start"]["session_id"]
+        rows = list(map(json.loads, prefix[sid].splitlines()))
+        starts = [r for r in rows if "background" in r]
+        self.assertEqual([r["background"] for r in starts], [start("a1", "agent")["background"]])
+        self.assertEqual(starts[0]["task_ids"]["agent"], 1)
+        bindings = [r["agent_session"] for r in rows if "agent_session" in r]
+        self.assertEqual([m["id"] for m in bindings], ["a1"])
+        self.assertTrue((directory / (bindings[0]["session"] + ".jsonl")).is_file())
+        self.assertFalse(any("run_results" in r for r in rows))
+        committed = list(map(json.loads, (directory / (sid + ".jsonl")).read_text().splitlines()))
+        self.assertEqual([r["background"]["state"] for r in committed if "background" in r],
+                         ["started", "finished"])
+        self.assertEqual([r["agent_session"] for r in committed if "agent_session" in r], bindings)
+
+        # Reopen exactly the captured prefix in a new isolated home. A lost
+        # worker must not restart or consume its ID a second time.
+        recovered = self.tmp / "recovered"
+        (recovered / "sessions").mkdir(parents=True)
+        (recovered / "sessions" / (sid + ".jsonl")).write_bytes(prefix[sid])
+        self.env["NIB_HOME"] = str(recovered)
+        self.replies.extend([test_loop.run_call(code), self.billed("next"), test_loop.answer("done")])
+        resumed = self.invoke("ask", "--json", "--resume", sid, "continue")
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertEqual(len(self.requests), 6)
+        self.assertEqual(json.dumps(self.requests[3][2]["messages"]).count(
+            "[background agent a1 lost: process ended]"), 1)
+        events = list(map(json.loads, resumed.stdout.splitlines()))
+        self.assertEqual([e["background"]["id"] for e in events
+                          if e.get("background", {}).get("state") == "started"], ["a2"])
+
     def test_tool_free_agent_has_actual_child_log_and_inherited_provider_snapshot(self):
         self.env.update(NIB_PROVIDER="chat_completions",NIB_CONTEXT_WINDOW="128000")
         home=Path(self.env["NIB_HOME"]);home.mkdir()

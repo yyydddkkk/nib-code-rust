@@ -249,6 +249,7 @@ pub enum StreamEvent {
 
 pub(crate) struct QueryParent {
     pub session_id: String,
+    pub journal: crate::session::log::Journal,
     pub directory: std::path::PathBuf,
     pub cwd: std::path::PathBuf,
     pub snapshot: Vec<Message>,
