@@ -45,6 +45,7 @@ struct AgentArgs {
     _background: bool,
     #[serde(default)]
     fork: bool,
+    #[serde(alias = "resume")]
     id: Option<String>,
 }
 
@@ -131,21 +132,25 @@ impl IsolatedQuery {
     }
 
     fn parse_agent(&self, value: Value) -> Result<AgentArgs> {
-        let args: AgentArgs = serde_json::from_value(value)
-            .map_err(|_| anyhow::anyhow!("expected {{prompt,model?,effort?,background?}}"))?;
-        ensure!(self.parent.is_some(), "Agent context unavailable");
+        ensure!(value.is_object(), "expected agent argument object");
+        // Presence matters: neither null nor fork:false means "omitted".
         ensure!(
-            args.id.as_ref().is_none_or(|id| !args.fork
-                && self
-                    .parent
-                    .as_ref()
-                    .unwrap()
-                    .agent_sessions
-                    .lock()
-                    .unwrap()
-                    .contains_key(id)),
-            "unknown tool-free agent id or incompatible fork/reuse"
+            value.get("id").is_none() || value.get("resume").is_none(),
+            "id and resume cannot be passed together"
         );
+        if let Some(selector) = value.get("resume").or_else(|| value.get("id")) {
+            ensure!(
+                value.get("fork").is_none(),
+                "fork and resume cannot be passed together"
+            );
+            ensure!(selector.is_string(), "resume or id must be a string");
+        }
+        let args: AgentArgs = serde_json::from_value(value).map_err(|_| {
+            anyhow::anyhow!(
+                "expected {{prompt,model?,effort?,background?,fork? or resume? or id?}}"
+            )
+        })?;
+        ensure!(self.parent.is_some(), "Agent context unavailable");
         ensure!(
             args.prompt.len() <= self.limits.input_bytes && !args.prompt.trim().is_empty(),
             "Agent prompt exceeds input limit or is empty"
@@ -172,6 +177,52 @@ impl IsolatedQuery {
         Ok(args)
     }
 
+    fn check_child(header: &Value, parent: &QueryParent, id: &str) -> Result<()> {
+        ensure!(
+            header["parent_session_id"] == parent.session_id
+                && header["tool_free_child"] == true
+                && header.get("agent_id").is_none_or(|bound| bound == id),
+            "child parent or safety boundary mismatch"
+        );
+        Ok(())
+    }
+
+    // Check the mapped header read-only before Jobs publishes a start.
+    // Log::resume can repair a torn suffix, so it is not a safe probe.
+    fn admit_reuse(&self, id: &str) -> Result<()> {
+        ensure!(
+            id.strip_prefix('a').is_some_and(|n| !n.starts_with('0')
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && n.parse::<u64>().is_ok()),
+            "unknown tool-free agent id"
+        );
+        let parent = self.parent.as_ref().context("Agent context unavailable")?;
+        let child = parent
+            .agent_sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .context("unknown tool-free agent id")?;
+        ensure!(
+            child.len() == 32
+                && child
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid child Session ID"
+        );
+        let path = parent.directory.join(format!("{child}.jsonl"));
+        ensure!(
+            path.symlink_metadata()?.is_file(),
+            "invalid child Session file"
+        );
+        let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut line = Vec::new();
+        crate::session::log::read_record(&mut reader, &mut line)?;
+        ensure!(line.ends_with(b"\n"), "incomplete child Session header");
+        Self::check_child(&serde_json::from_slice(&line)?, parent, id)
+    }
+
     fn run_agent(
         &self,
         id: &str,
@@ -194,11 +245,7 @@ impl IsolatedQuery {
                 .cloned()
                 .context("unknown tool-free child")?;
             let (log, history) = Log::resume(&parent.directory, &child)?;
-            ensure!(
-                log.header["parent_session_id"] == parent.session_id
-                    && log.header["tool_free_child"] == true,
-                "child parent or safety boundary mismatch"
-            );
+            Self::check_child(&log.header, parent, id)?;
             Some((log, history))
         } else {
             None
@@ -266,7 +313,7 @@ impl IsolatedQuery {
             images: vec![],
             local: Default::default(),
         };
-        let mut header = json!({"cwd":parent.cwd,"model":model,"parent_session_id":parent.session_id,"tool_free_child":true,"selected_effort":effort});
+        let mut header = json!({"cwd":parent.cwd,"model":model,"parent_session_id":parent.session_id,"tool_free_child":true,"agent_id":id,"selected_effort":effort});
         set_provider_identity(&mut header, &self.wire.provider);
         if args.fork {
             header["forked_from"] = json!({"session":parent.session_id,"message_count":initial.len().saturating_sub(1)});
@@ -492,11 +539,16 @@ impl QueryCapability for IsolatedQuery {
         QueryOutcome { result, usage }
     }
     fn admit_agent(&self, args: &str) -> std::result::Result<(), String> {
-        self.parse_agent(
-            serde_json::from_str(args).map_err(|_| "invalid agent arguments".to_owned())?,
-        )
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        let value: Value =
+            serde_json::from_str(args).map_err(|_| "invalid agent arguments".to_owned())?;
+        // FileHost submits resume as canonical id after syntax admission so
+        // reservation failures can resolve as data rather than reject.
+        let canonical = value.get("id").is_some();
+        let args = self.parse_agent(value).map_err(|e| e.to_string())?;
+        if canonical && let Some(id) = args.id {
+            self.admit_reuse(&id).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
     fn agent(&self, id: &str, args: Value, cancel: &AtomicBool) -> AgentOutcome {
         let mut session = None;

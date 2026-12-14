@@ -194,6 +194,23 @@ impl Capabilities for FileHost {
                     let query = self.query.as_ref().unwrap().clone();
                     let jobs = self.jobs.as_ref().unwrap();
                     let background = args["background"].as_bool() == Some(true);
+                    let mut args = args;
+                    let unavailable = |id: &str| {
+                        json!({"id":id,"ok":false,"text":"",
+                        "error":"unknown, busy or unavailable tool-free agent",
+                        "usage":crate::background::QueryUsage::default(),"changes":[]})
+                    };
+                    let resume = args.get("resume").is_some();
+                    if resume {
+                        // Syntax (including conflicting selectors) was checked at
+                        // admission. Resolve ownership before reserving a job.
+                        let fields = args.as_object_mut().unwrap();
+                        let selector = fields.remove("resume").unwrap();
+                        fields.insert("id".into(), selector);
+                        if query.admit_agent(&args.to_string()).is_err() {
+                            return Ok(unavailable(args["id"].as_str().unwrap()));
+                        }
+                    }
                     let reuse = args["id"].as_str().map(str::to_owned);
                     let job = move |id: &str, cancel: &AtomicBool| {
                         let result = query.agent(id, args, cancel);
@@ -239,7 +256,22 @@ impl Capabilities for FileHost {
                         }
                     };
                     let id = if let Some(reuse) = reuse {
-                        jobs.submit_agent_reuse(&reuse, job)?
+                        match jobs.submit_agent_reuse(&reuse, job) {
+                            Ok(id) => id,
+                            // Jobs has no typed reservation errors. Only translate
+                            // contention; never mask journal or worker failures.
+                            Err(e)
+                                if resume
+                                    && matches!(
+                                        e.to_string().as_str(),
+                                        "agent is already active"
+                                            | "wait for the previous agent result before reuse"
+                                    ) =>
+                            {
+                                return Ok(unavailable(&reuse));
+                            }
+                            Err(e) => return Err(e),
+                        }
                     } else {
                         jobs.submit_named(Kind::Agent, job)?
                     };

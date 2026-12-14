@@ -486,6 +486,145 @@ const limited=await tools.llm({prompt:"second"}).then(()=>false,e=>e.message.inc
         run=next(e["run_end"]["output"] for line in foreign.stdout.splitlines() if "run_end" in (e:=json.loads(line)))
         self.assertEqual(run,"result: true")
 
+    def test_resume_tool_free_foreground_then_background_after_parent_restart(self):
+        code = """
+        const a = await tools.agent({prompt:"seed", effort:"low"});
+        const b = await tools.agent({resume:a.id, prompt:"continue"});
+        [a.id,b.id,b.ok,b.text]
+        """
+        self.replies.extend([test_loop.run_call(code), self.billed("context one"),
+                             self.billed("context two"), test_loop.answer("done")])
+        first = self.invoke("ask", "--json", "reuse")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        events = list(map(json.loads, first.stdout.splitlines()))
+        self.assertEqual(next(e["run_end"]["output"] for e in events if "run_end" in e),
+                         'result: ["a1","a1",true,"context two"]')
+        sid = events[0]["start"]["session_id"]
+        code = """
+        const b = await tools.agent({resume:"a1",background:true,prompt:"finish"});
+        // Until wait claims the result the holder is either active or unclaimed.
+        const contenders = await Promise.all([false,true].map(background =>
+            tools.agent({resume:b.id,background,prompt:"forbidden"})));
+        const r = await tools.wait([b.id]);
+        [b.id,b.background,r.results[0].ok,r.results[0].output,
+         contenders.every(c=>c.id===b.id && c.ok===false && !!c.error)]
+        """
+        self.replies.extend([test_loop.run_call(code), self.billed("context three"),
+                             test_loop.answer("done")])
+        last = self.invoke("ask", "--json", "--resume", sid, "again")
+        self.assertEqual(last.returncode, 0, last.stdout + last.stderr)
+        events = list(map(json.loads, last.stdout.splitlines()))
+        self.assertEqual(next(e["run_end"]["output"] for e in events if "run_end" in e),
+                         'result: ["a1",true,true,"context three",true]')
+        self.assertEqual(events[-1]["end"]["timing"]["agent_calls"], 1)
+        self.assertEqual(events[-1]["end"]["usage"]["prompt_tokens"], 11)
+        children = [self.requests[i][2] for i in (1, 2, 5)]
+        self.assertEqual(len({c["prompt_cache_key"] for c in children}), 1)
+        for child in children:
+            self.assertFalse(child.get("tools"))
+            self.assertEqual(child["reasoning_effort"], "low")
+        self.assertIn("context one", json.dumps(children[1]))
+        self.assertIn("context two", json.dumps(children[2]))
+
+    def test_resume_misuse_does_not_start_or_allocate_children(self):
+        code = """
+        const bad = [null,4,false,[],{}].flatMap(v=>[{resume:v},{id:v}]);
+        bad.push({resume:"a1",id:"a1"},{resume:"a1",id:"a2"},
+                 {resume:"a1",fork:false},{resume:"a1",fork:true},{id:"a1",fork:false});
+        const checks = [];
+        for (const background of [false,true]) {
+            for (const args of bad)
+                checks.push(await tools.agent({prompt:"bad",background,...args})
+                    .then(()=>false,e=>!!e.message));
+            for (const resume of ["","a1","a999","b1","../a1"]) {
+                const r = await tools.agent({prompt:"unknown",background,resume});
+                checks.push(r.ok===false && r.id===resume && !!r.error && !r.background);
+            }
+        }
+        const a = await tools.agent({prompt:"valid"});
+        [checks.length,checks.every(Boolean),a.id,a.text]
+        """
+        self.replies.extend([test_loop.run_call(code), self.billed("only child"),
+                             test_loop.answer("done")])
+        result = self.invoke("ask", "--json", "misuse")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        events = list(map(json.loads, result.stdout.splitlines()))
+        self.assertEqual(next(e["run_end"]["output"] for e in events if "run_end" in e),
+                         'result: [40,true,"a1","only child"]')
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(self.requests[1][2]["messages"][-1]["content"], "valid")
+        self.assertEqual(events[-1]["end"]["timing"]["agent_calls"], 1)
+
+    def test_resume_conflicts_reject_even_for_owned_child(self):
+        # A missing id could reject on lookup alone. Use a known, idle child
+        # and verify the selector error, then reuse it with both spellings.
+        code = """
+        const {id} = await tools.agent({prompt:"seed"});
+        const errors = [];
+        for (const background of [false,true]) {
+            for (const args of [{id,resume:id},{id,resume:"a2"},{id,resume:null},
+                                {id:null,resume:id},{resume:id,fork:false},
+                                {resume:id,fork:true},{id,fork:false},{id,fork:true}]) {
+                errors.push(await tools.agent({prompt:"forbidden",background,...args})
+                    .then(()=>"resolved",e=>e.message));
+            }
+        }
+        const a = await tools.agent({resume:id,prompt:"via resume"});
+        const b = await tools.agent({id:a.id,prompt:"via id"});
+        [errors,id,a.id,b.id,b.text]
+        """
+        self.replies.extend([test_loop.run_call(code), self.billed("seed reply"),
+                             self.billed("resume reply"), self.billed("id reply"),
+                             test_loop.answer("done")])
+        result = self.invoke("ask", "--json", "owned conflicts")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        events = list(map(json.loads, result.stdout.splitlines()))
+        output = next(e["run_end"]["output"] for e in events if "run_end" in e)
+        errors, *values = json.loads(output.removeprefix("result: "))
+        self.assertEqual(errors, (["agent: id and resume cannot be passed together"] * 4 +
+                                  ["agent: fork and resume cannot be passed together"] * 4) * 2)
+        self.assertEqual(values, ["a1", "a1", "a1", "id reply"])
+        children = [body for _, _, body in self.requests[1:-1]]
+        self.assertEqual([c["messages"][-1]["content"] for c in children],
+                         ["seed", "via resume", "via id"])
+        self.assertFalse(any(c.get("tools") for c in children))
+        self.assertIn("resume reply", json.dumps(children[-1]["messages"]))
+        self.assertEqual(events[-1]["end"]["timing"]["agent_calls"], 3)
+
+    def test_resume_checks_mapped_child_before_job_or_log_repair(self):
+        self.replies.extend([test_loop.run_call('await tools.agent({prompt:"seed"})'),
+                             self.billed("seed reply"), test_loop.answer("done")])
+        seed = self.invoke("ask", "--json", "seed")
+        self.assertEqual(seed.returncode, 0, seed.stdout + seed.stderr)
+        sid = json.loads(seed.stdout.splitlines()[0])["start"]["session_id"]
+        home = Path(self.env["NIB_HOME"]) / "sessions"
+        parent = home / (sid + ".jsonl")
+        rows = list(map(json.loads, parent.read_text().splitlines()))
+        mapping = next(r["agent_session"] for r in rows if "agent_session" in r)
+        child = home / (mapping["session"] + ".jsonl")
+        original = list(map(json.loads, child.read_text().splitlines()))
+        code = """
+        const a = await tools.agent({resume:"a1",background:true,prompt:"forbidden"});
+        const b = await tools.agent({id:"a1",prompt:"forbidden"}).then(()=>false,()=>true);
+        [a.ok,a.id,b]
+        """
+        for patch in ({"parent_session_id":"foreign"}, {"tool_free_child":False}, {"agent_id":"a2"}):
+            with self.subTest(patch=patch):
+                torn = records({**original[0], **patch}, *original[1:]) + "{"
+                child.write_text(torn)
+                before = parent.stat().st_size
+                count = len(self.requests)
+                self.replies.extend([test_loop.run_call(code), test_loop.answer("done")])
+                result = self.invoke("ask", "--json", "--resume", sid, "check")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                events = list(map(json.loads, result.stdout.splitlines()))
+                self.assertEqual(next(e["run_end"]["output"] for e in events if "run_end" in e),
+                                 'result: [false,"a1",true]')
+                self.assertEqual(len(self.requests), count + 2)
+                self.assertEqual(child.read_text(), torn)
+                added = list(map(json.loads, parent.read_bytes()[before:].splitlines()))
+                self.assertFalse(any("background" in r or "agent_session" in r for r in added))
+
     def test_background_tool_free_agent_wait_delivers_actual_result_and_usage_once(self):
         code='const a=await tools.agent({prompt:"background reasoning",background:true}); const r=await tools.wait([a.id]); [a.id,r.results[0].output,r.results[0].ok]'
         self.replies.extend([test_loop.run_call(code),self.billed("child completed"),test_loop.answer("done")])
