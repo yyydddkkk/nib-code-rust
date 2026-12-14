@@ -69,15 +69,44 @@ fn plugin_error(e: &anyhow::Error) -> String {
     }
 }
 
-fn native_skills(home: &Path) -> Result<Vec<(extensions::Skill, &'static str)>> {
-    let user_home = if cfg!(windows) {
+fn user_home() -> Option<std::path::PathBuf> {
+    if cfg!(windows) {
         std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
     } else {
         std::env::var_os("HOME")
     }
     .filter(|p| !p.is_empty())
-    .map(std::path::PathBuf::from);
-    extensions::native_skills(home, user_home.as_deref(), &std::env::current_dir()?)
+    .map(std::path::PathBuf::from)
+}
+
+fn native_skills(home: &Path) -> Result<Vec<(extensions::Skill, &'static str)>> {
+    extensions::native_skills(home, user_home().as_deref(), &std::env::current_dir()?)
+}
+
+fn completion_skills(home: &Path) -> Result<Vec<extensions::Skill>> {
+    let cwd = std::env::current_dir()?;
+    let mut project = cwd.as_path();
+    for ancestor in cwd.ancestors() {
+        if ancestor.join(".git").try_exists()? {
+            project = ancestor;
+            break;
+        }
+    }
+    // Use validated declarations, not the automatic index: explicit mentions
+    // also cover manual-only skills and package commands.
+    match extensions::Snapshot::load_optional_user_home(home, user_home().as_deref(), project) {
+        Ok(snapshot) => {
+            let mut skills = snapshot.skills;
+            // Stable grouping keeps native discovery order ahead of packages.
+            skills.sort_by_key(|skill| skill.plugin_root.is_some());
+            Ok(skills)
+        }
+        // An unavailable package must not hide independent native candidates.
+        Err(_) => Ok(native_skills(home)?
+            .into_iter()
+            .map(|(skill, _)| skill)
+            .collect()),
+    }
 }
 
 /// Inline completion is read-only. Keep one discovery snapshot while editing
@@ -90,10 +119,10 @@ pub(super) struct Completions {
 impl Completions {
     pub(super) fn discover() -> Self {
         let rows = extensions::switch_home()
-            .and_then(|home| native_skills(&home))
+            .and_then(|home| completion_skills(&home))
             .unwrap_or_default()
             .into_iter()
-            .map(|(skill, _)| {
+            .map(|skill| {
                 let summary = skill.description.lines().next().unwrap_or_default();
                 (safe_name(&skill.name), safe_name(summary))
             })
