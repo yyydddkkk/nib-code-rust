@@ -892,6 +892,7 @@ impl Log {
         let file = options.open(&path)?;
         file.try_lock()
             .with_context(|| format!("lock Session {id}"))?;
+        header["nib_version"] = json!(env!("NIB_BUILD_VERSION"));
         header["from"] = json!(0);
         header["messages"] = messages_to_log(messages, header["model"].as_str().unwrap_or(""))?;
         header["context_tokens"] = json!(context::estimate(messages));
@@ -926,6 +927,7 @@ impl Log {
             self.ordinal == 0 && matches!(messages, [Message::System { .. }]),
             "Cannot replace a started Session"
         );
+        header["nib_version"] = json!(env!("NIB_BUILD_VERSION"));
         header["from"] = json!(0);
         header["messages"] = messages_to_log(messages, header["model"].as_str().unwrap_or(""))?;
         header["context_tokens"] = json!(context::estimate(messages));

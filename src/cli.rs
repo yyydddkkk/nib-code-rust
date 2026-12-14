@@ -13,7 +13,7 @@ pub const HELP: &str = "nib · a coding agent whose unit of work is a Run
 
 Usage:
   nib [options]                         Open the TUI
-  nib --lite [-c|--resume ID]           Inspect saved Runs offline (explicit NIB_HOME)
+  nib --lite [--offline|--live] [-c|--resume ID]  Lightweight terminal or saved Run viewer
   nib ask [options] [prompt|-]           Ask once; prompts on a terminal if omitted
   nib js [--record] <code>               Run sandbox JavaScript
   nib login [service] [--device]        Sign in or store a key; no service lists them
@@ -45,8 +45,9 @@ TUI: Enter sends · Shift+Enter adds a line · Esc cancels · Ctrl+O opens lates
 Development isolation: NIB_HOME defaults to ~/.nib-rust, not ~/.nib.
 CODEX_HOME defaults to $NIB_HOME/codex; set it explicitly to use another store.
 
-Lite is read-only: /help, /status (saved settings), /run N, /quit. No live Turns.
-  /status and /run reread saved history (--resume fixes the ID; -c finds latest).
+Lite: /help, /status, /run N, /new, /quit. Each live prompt starts one owned worker.
+  Terminals default to live. Pipes default to read-only; --live explicitly enables Turns.
+  --offline never contacts a provider and requires explicit NIB_HOME for saved history.
 Plugin execution and in-place updates require further integration.
 ";
 
@@ -73,7 +74,10 @@ pub enum Command {
     Extensions(Vec<String>),
     Files(Vec<String>),
     Replay(Vec<String>),
-    Lite(Option<Resume>),
+    Lite {
+        selection: Option<Resume>,
+        live: bool,
+    },
     ClearImages(String),
     ForkSession(String),
     Js {
@@ -155,18 +159,25 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, Error> {
     }
     // Lite has its own grammar and line commands, before global help or ask.
     if args.first().is_some_and(|arg| arg == "--lite") {
-        return match &args[1..] {
-            [] => Ok(Command::Lite(None)),
-            [flag] if flag == "-c" || flag == "--continue" => {
-                Ok(Command::Lite(Some(Resume::Latest)))
-            }
+        let (live, rest) = match &args[1..] {
+            [flag, rest @ ..] if flag == "--live" => (true, rest),
+            [flag, rest @ ..] if flag == "--offline" => (false, rest),
+            rest => (
+                io::stdin().is_terminal() && io::stdout().is_terminal(),
+                rest,
+            ),
+        };
+        let selection = match rest {
+            [] => None,
+            [flag] if flag == "-c" || flag == "--continue" => Some(Resume::Latest),
             [flag, id] if flag == "--resume" => {
                 let id = id.to_str().ok_or_else(Error::utf8)?;
                 validate_session_id(id)?;
-                Ok(Command::Lite(Some(Resume::Id(id.to_owned()))))
+                Some(Resume::Id(id.to_owned()))
             }
-            _ => Err(Error::invalid()),
+            _ => return Err(Error::invalid()),
         };
+        return Ok(Command::Lite { selection, live });
     }
     // Metadata is usable even with broken configuration or non-UTF-8 input.
     if args
@@ -306,16 +317,16 @@ pub fn read_prompt(prompt: Option<String>, json: bool) -> Result<Option<String>,
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod macos_prompt;
 
 fn read_terminal_line(stdin: &io::Stdin) -> io::Result<Vec<u8>> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mode = macos_prompt::InputMode::enable(stdin)?;
     let result = (|| {
         eprint!("nib > ");
         io::stderr().flush()?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(mode) = &mode {
             return mode.read();
         }
@@ -323,7 +334,7 @@ fn read_terminal_line(stdin: &io::Stdin) -> io::Result<Vec<u8>> {
         stdin.lock().read_until(b'\n', &mut bytes)?;
         Ok(bytes)
     })();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(mode) = mode {
         mode.finish()?;
     }

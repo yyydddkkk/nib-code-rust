@@ -89,7 +89,7 @@ fn initial_history(
         },
     )?;
     let messages = vec![Message::System { content: system }];
-    let mut header = json!({"cwd":settings.cwd,"provider":settings.provider,"model":settings.model,"family":family,"profile":family.profile(),"tuning":tuning,"system_sha":system_sha,"nib_version":env!("CARGO_PKG_VERSION"),"selected_effort":settings.selected_effort});
+    let mut header = json!({"cwd":settings.cwd,"provider":settings.provider,"model":settings.model,"family":family,"profile":family.profile(),"tuning":tuning,"system_sha":system_sha,"selected_effort":settings.selected_effort});
     log::set_provider_identity(&mut header, &settings.provider);
     let disabled = context::disabled_patches(&settings.patches_off);
     if !disabled.is_empty() {

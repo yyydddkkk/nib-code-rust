@@ -55,7 +55,7 @@ fn entry() -> Result<()> {
         }
         cli::Command::Extensions(args) => nib::extensions::cli(&args)?,
         cli::Command::Files(args) => file_cli::run(&args)?,
-        cli::Command::Lite(selection) => cli::lite::run(selection)?,
+        cli::Command::Lite { selection, live } => cli::lite::run(selection, live)?,
         cli::Command::Replay(args) => nib::replay::cli(&args, &config::home(&runtime_env()?)?)?,
         cli::Command::ForkSession(id) => {
             let sessions = config::home(&runtime_env()?)?.join("sessions");

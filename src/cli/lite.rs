@@ -1,5 +1,6 @@
-//! Offline Lite: per-command snapshots, not a resumed Session. Never open a writer,
-//! resolve credentials, evaluate a Run or start a Turn worker.
+//! Read-only navigation for both Lite modes. Live prompts use a separate
+//! worker, never an evaluator or a Session log writer in this process.
+mod live;
 use super::Resume;
 use crate::session::log::{self, Log};
 use anyhow::{Context, Result, bail, ensure};
@@ -19,7 +20,10 @@ const HELP: &str = "/help       List commands
 /quit       Exit
 Offline only: select a saved Session with -c or --resume ID. Live Turns are unavailable.";
 
-pub fn run(selection: Option<Resume>) -> Result<()> {
+pub fn run(selection: Option<Resume>, live: bool) -> Result<()> {
+    if live {
+        return live::run(selection);
+    }
     // Preserve startup validation, but never serve this potentially stale view.
     // Like Lite's showRun, retain the selector: -c means latest at lookup time.
     if let Some(selected) = &selection {
@@ -78,18 +82,7 @@ pub fn run(selection: Option<Resume>) -> Result<()> {
                         continue;
                     };
                     let n = number.parse::<usize>().unwrap_or(usize::MAX);
-                    match s.runs.get(n - 1) {
-                        None => writeln!(out, "nib: No such Run in this session")?,
-                        Some(SavedRun { output: None, .. }) => {
-                            writeln!(out, "nib: No saved output for this Run")?
-                        }
-                        Some(SavedRun {
-                            output: Some(text), ..
-                        }) => {
-                            writeln!(out, "Run {n} output")?;
-                            show_output(&mut out, &s.outputs, text)?;
-                        }
-                    }
+                    s.show(n, &mut out)?;
                 } else {
                     writeln!(out, "nib: No runs in this session yet")?;
                 }
@@ -157,6 +150,10 @@ impl Snapshot {
         let home = env::var_os("NIB_HOME")
             .filter(|v| !v.is_empty())
             .context("Offline Lite requires explicit NIB_HOME")?;
+        Self::load_at(selection, &PathBuf::from(home))
+    }
+
+    fn load_at(selection: &Resume, home: &Path) -> Result<Self> {
         let dir = std::path::absolute(home)?.join("sessions");
         ensure!(
             fs::symlink_metadata(&dir)?.is_dir(),
@@ -207,7 +204,24 @@ impl Snapshot {
                 }
                 continue;
             }
-            if row.get("messages").is_none() && row.get("from").is_none() {
+            // Auxiliary log records carry the writer's default from=0 and
+            // empty messages. They are not history replacements.
+            if row["repair"] == true
+                || [
+                    "source",
+                    "hook",
+                    "agent_session",
+                    "bash",
+                    "task_stop",
+                    "diagnostic",
+                    "sandbox_unavailable",
+                    "transport_fallback",
+                ]
+                .iter()
+                .any(|key| !row[*key].is_null())
+                    && row["messages"].as_array().is_none_or(Vec::is_empty)
+                || (row.get("messages").is_none() && row.get("from").is_none())
+            {
                 continue;
             }
             let messages = if row["messages"].is_null() {
@@ -369,6 +383,22 @@ impl Snapshot {
                 .to_owned(),
         );
         run.ok = completion["ok"].as_bool();
+        Ok(())
+    }
+
+    fn show(&self, n: usize, out: &mut impl Write) -> Result<()> {
+        match self.runs.get(n - 1) {
+            None => writeln!(out, "nib: No such Run in this session")?,
+            Some(SavedRun { output: None, .. }) => {
+                writeln!(out, "nib: No saved output for this Run")?
+            }
+            Some(SavedRun {
+                output: Some(text), ..
+            }) => {
+                writeln!(out, "Run {n} output")?;
+                show_output(out, &self.outputs, text)?;
+            }
+        }
         Ok(())
     }
 
