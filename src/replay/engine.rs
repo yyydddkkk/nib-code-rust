@@ -69,6 +69,8 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
             ctx.globals().set("__nativeLlmTools", rec.llm_tools)?;
             ctx.globals().set("__nativeViewTools", rec.view_tools)?;
             ctx.globals().set("__nativeFetchTools", rec.fetch_tools)?;
+            ctx.globals().set("__nativeMcpTools", rec.mcp_tools)?;
+            ctx.globals().set("__nativeSearchTools", rec.search_tools)?;
             let driver: Object = ctx.eval(PRELUDE)?;
             let settle: Function = driver.get("settle")?;
             let status: Function = driver.get("status")?;
@@ -123,7 +125,9 @@ pub(super) fn evaluate(code: &str, rec: &Recording, script: bool) -> Evaluation 
             result.divergence = state.get("divergence")?;
             result.uses_time = state.get("uses_time")?;
             result.uses_random = state.get("uses_random")?;
-            if blocked && (canonical || result.divergence.is_none()) {
+            // A mismatched call intentionally stays pending: the divergence
+            // already determines the comparison, even for native recordings.
+            if blocked && result.divergence.is_none() {
                 result.incomplete = true;
             }
             if canonical {

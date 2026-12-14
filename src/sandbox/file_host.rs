@@ -23,6 +23,8 @@ struct FileHost {
     run: RunFiles,
     view: Option<ViewAccess>,
     fetch: Option<crate::tools::web::FetchOrigin>,
+    mcp: Option<Arc<crate::extensions::mcp::SessionMcp>>,
+    search: Option<Arc<dyn crate::tools::search::web::SearchCapability>>,
     images: Mutex<Vec<crate::image::Image>>,
     stop: Arc<AtomicBool>,
     undo: Option<Arc<Mutex<UndoTurn>>>,
@@ -42,6 +44,8 @@ pub(super) fn capability_names(
     query: bool,
     view: bool,
     fetch: bool,
+    mcp: bool,
+    search: bool,
 ) -> Vec<&'static str> {
     let mut names = FILE_NAMES.to_vec();
     if process {
@@ -58,6 +62,12 @@ pub(super) fn capability_names(
     }
     if fetch {
         names.push("fetch");
+    }
+    if mcp {
+        names.extend(["mcp", "mcp_schema"]);
+    }
+    if search {
+        names.push("search");
     }
     names
 }
@@ -112,6 +122,43 @@ struct SearchArgs {
     context: usize,
     #[serde(default = "grep_limit")]
     limit: usize,
+}
+
+impl FileHost {
+    fn attach_mcp_image(&self, item: &Value, cancel: &AtomicBool) -> &'static str {
+        use crate::image::{MAX_BYTES, MAX_PER_RUN, store};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let Some(view) = self.view.as_ref().filter(|access| access.vision) else {
+            return "[image omitted]";
+        };
+        // Share the limit and the lock with concurrent tools.view calls.
+        let mut images = self.images.lock().unwrap();
+        if cancel.load(Ordering::Acquire) {
+            return "[image omitted]";
+        }
+        if images.len() >= MAX_PER_RUN {
+            return "[image omitted: Run image limit]";
+        }
+        let Some(data) = item["data"].as_str() else {
+            return "[image omitted: InvalidImage]";
+        };
+        if data.len() > MAX_BYTES.div_ceil(3) * 4 {
+            return "[image omitted: ImageTooLarge]";
+        }
+        let Ok(bytes) = STANDARD.decode(data) else {
+            return "[image omitted: InvalidImage]";
+        };
+        if bytes.len() > MAX_BYTES {
+            return "[image omitted: ImageTooLarge]";
+        }
+        match store(&view.directory, "mcp", &bytes) {
+            Ok(image) => {
+                images.push(image);
+                "[image attached]"
+            }
+            Err(_) => "[image omitted: InvalidImage]",
+        }
+    }
 }
 
 impl Capabilities for FileHost {
@@ -363,6 +410,18 @@ impl Capabilities for FileHost {
                     }
                     result
                 }
+                "mcp" | "mcp_schema" => self
+                    .mcp
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("MCP unavailable"))?
+                    .invoke_with_images(name, args, cancel, |item| {
+                        self.attach_mcp_image(item, cancel)
+                    })?,
+                "search" => self
+                    .search
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("search unavailable"))?
+                    .search(args, cancel)?,
                 "fetch" => {
                     let origin = self
                         .fetch
@@ -443,6 +502,8 @@ pub struct ViewAccess {
 pub struct RunAccess {
     pub view: Option<ViewAccess>,
     pub fetch: Option<crate::tools::web::FetchOrigin>,
+    pub mcp: Option<Arc<crate::extensions::mcp::SessionMcp>>,
+    pub search: Option<Arc<dyn crate::tools::search::web::SearchCapability>>,
     pub output_directory: Option<PathBuf>,
     pub local_process_home: Option<PathBuf>,
     pub local_rust_toolchain: Option<PathBuf>,
@@ -478,11 +539,15 @@ pub fn run_files(
         access.query.is_some(),
         access.view.is_some(),
         access.fetch.is_some(),
+        access.mcp.is_some(),
+        access.search.is_some(),
     );
     let capabilities = Arc::new(FileHost {
         run: scope,
         view: access.view,
         fetch: access.fetch,
+        mcp: access.mcp,
+        search: access.search,
         images: Default::default(),
         stop,
         undo,

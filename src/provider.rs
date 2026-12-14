@@ -4,6 +4,7 @@ mod metrics;
 mod protocol_tests;
 mod protocols;
 mod query;
+mod search;
 #[cfg(test)]
 mod tests;
 mod timing;
@@ -296,6 +297,11 @@ pub trait Provider {
         None
     }
 
+    fn search_capability(
+        &self,
+    ) -> Option<std::sync::Arc<dyn nib::tools::search::web::SearchCapability>> {
+        None
+    }
     fn supports_images(&self) -> bool {
         false
     }
@@ -902,6 +908,11 @@ impl Provider for ChatCompletions {
             .then(|| self.continuation(vec![]))
     }
 
+    fn search_capability(
+        &self,
+    ) -> Option<std::sync::Arc<dyn nib::tools::search::web::SearchCapability>> {
+        Some(search::capability(self))
+    }
     fn supports_images(&self) -> bool {
         self.wire.vision
     }

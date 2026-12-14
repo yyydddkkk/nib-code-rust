@@ -37,7 +37,7 @@ pub enum Response {
 
 pub struct Client<'a, E> {
     catalog: Catalog<'a>,
-    states: Vec<State<'a>>,
+    states: Vec<State>,
     exchange: E,
 }
 
@@ -69,7 +69,7 @@ impl<'a, E: FnMut(Request<'_>) -> Result<Response, Error>> Client<'a, E> {
     /// Discover enabled servers independently. Retain listings, not connections.
     pub fn prompt(&mut self, base: &str) -> String {
         for i in 0..self.states.len() {
-            let server = self.states[i].server;
+            let server = self.catalog.entries[i].server;
             if server.enabled {
                 let _ = self.refresh(&server.id);
                 self.states[i].reset();
@@ -114,8 +114,47 @@ impl<'a, E: FnMut(Request<'_>) -> Result<Response, Error>> Client<'a, E> {
     }
 }
 
-struct State<'a> {
-    server: &'a Server,
+/// Retain only owned protocol and listing data between Session operations.
+/// The server and the exchange (including its cancellation flag) are borrowed
+/// for one operation, so neither needs a static lifetime.
+pub(super) struct Cache {
+    states: Vec<State>,
+    listing: Result<super::Listing, Error>,
+}
+
+impl Cache {
+    pub(super) fn new(server: &Server) -> Self {
+        Self {
+            states: vec![State::new(server)],
+            listing: Err(Error::NotListed),
+        }
+    }
+
+    pub(super) fn with<E, T>(
+        &mut self,
+        server: &Server,
+        exchange: E,
+        run: impl FnOnce(&mut Client<'_, E>) -> T,
+    ) -> T
+    where
+        E: FnMut(Request<'_>) -> Result<Response, Error>,
+    {
+        let mut client = Client {
+            catalog: Catalog::new(std::slice::from_ref(server)),
+            states: std::mem::take(&mut self.states),
+            exchange,
+        };
+        std::mem::swap(&mut client.catalog.entries[0].listing, &mut self.listing);
+        let result = run(&mut client);
+        self.states = client.states;
+        self.listing = client.catalog.entries.pop().unwrap().listing;
+        result
+    }
+}
+
+struct State {
+    id: String,
+    http: bool,
     next_id: i64,
     ready: bool,
     dirty: bool,
@@ -124,10 +163,11 @@ struct State<'a> {
     fresh: bool,
 }
 
-impl<'a> State<'a> {
-    fn new(server: &'a Server) -> Self {
+impl State {
+    fn new(server: &Server) -> Self {
         Self {
-            server,
+            id: server.id.clone(),
+            http: server.url.is_some(),
             next_id: 1,
             ready: false,
             dirty: false,
@@ -163,7 +203,7 @@ impl<'a> State<'a> {
         exchange: &mut impl FnMut(Request<'_>) -> Result<Response, Error>,
     ) -> Result<(), Error> {
         match self.send(exchange, Method::Discover) {
-            Err(Error::Timeout) if self.server.url.is_none() => self.reset(),
+            Err(Error::Timeout) if !self.http => self.reset(),
             Err(e) => return Err(e),
             Ok(Some(reply)) => {
                 let result = &reply.value["result"];
@@ -203,7 +243,7 @@ impl<'a> State<'a> {
     ) -> Result<Option<Reply>, Error> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(Error::LimitExceeded)?;
-        let http = self.server.url.is_some();
+        let http = self.http;
         let modern = self.version == PROTOCOL_VERSION;
         let probe = matches!(method, Method::Discover);
         let notification = matches!(method, Method::Initialized);
@@ -234,7 +274,7 @@ impl<'a> State<'a> {
             body.push(b'\n');
         }
         let response = exchange(Request {
-            server: &self.server.id,
+            server: &self.id,
             fresh: std::mem::take(&mut self.fresh),
             timeout_ms: if probe && !http { 2000 } else { 60000 },
             headers,
@@ -254,7 +294,7 @@ impl<'a> State<'a> {
         probe: bool,
         notification: bool,
     ) -> Result<Option<Reply>, Error> {
-        let http = self.server.url.is_some();
+        let http = self.http;
         let (body, format, fallback) = match response {
             Response::Lines(body) if !http => {
                 if notification && body.is_empty() {

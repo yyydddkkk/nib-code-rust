@@ -3,6 +3,8 @@
     delete globalThis.__entries; delete globalThis.__start; delete globalThis.__script; delete globalThis.__log; delete globalThis.__nativeFileTools; delete globalThis.__nativeProcessTools; delete globalThis.__nativeBackgroundTools; delete globalThis.__nativeLlmTools;
     const viewTools = __nativeViewTools, fetchTools = __nativeFetchTools;
     delete globalThis.__nativeViewTools; delete globalThis.__nativeFetchTools;
+    const mcpTools = __nativeMcpTools, searchTools = __nativeSearchTools;
+    delete globalThis.__nativeMcpTools; delete globalThis.__nativeSearchTools;
     const stringify = JSON.stringify, parse = JSON.parse, str = String, integer = Number.isInteger, NativeDate = Date;
     const equal = (a,b) => {
         if (a === b) return true;
@@ -37,10 +39,12 @@
     const names = new Set(native
         ? ['read','write','edit','glob','grep','sleep', ...(processTools ? ['bash'] : []),
            ...(llmTools ? ['llm','agent'] : []), ...(backgroundTools ? ['wait','stop'] : []),
-           ...(viewTools ? ['view'] : []), ...(fetchTools ? ['fetch'] : [])]
+           ...(viewTools ? ['view'] : []), ...(fetchTools ? ['fetch'] : []),
+           ...(mcpTools ? ['mcp','mcp_schema'] : []), ...(searchTools ? ['search'] : [])]
         : ['mcp','mcp_schema','sleep','read','view','edit','write','grep','glob','fetch','search','bash','stop','llm','agent']);
     for (const entry of entries) {
-        if (native && entry.name === 'fetch' && !fetchTools) continue;
+        // These native capabilities come only from metadata, never call rows.
+        if (native && ['fetch','mcp','mcp_schema','search'].includes(entry.name)) continue;
         names.add(entry.name);
     }
     const invoke = (name,json) => new Promise((resolve,reject) => {
@@ -62,7 +66,15 @@
             args={...args,pattern:args.pattern.source,ignore_case:args.ignore_case??args.pattern.ignoreCase};
         return await invoke(name,stringify(args ?? {}));
     };
-    globalThis.tools = Object.freeze(Object.fromEntries([...names].map(name=>[name,args=>call(name,args)])));
+    const bind = name => {
+        // Zig recorded both MCP methods with a name field. Native schema
+        // calls instead pass the tool string directly.
+        if (name === 'mcp') return (tool, args = {}) =>
+            call(name, native ? {tool, arguments:args} : {name:tool, arguments:args});
+        if (name === 'mcp_schema' && !native) return tool => call(name, {name:tool});
+        return args => call(name,args);
+    };
+    globalThis.tools = Object.freeze(Object.fromEntries([...names].map(name=>[name,bind(name)])));
     return Object.freeze({
         settle() {
             if ((!script && divergence) || !pending.length) return false;

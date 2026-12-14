@@ -31,14 +31,46 @@ pub fn validate_tuning(spec: &str) -> Result<()> {
     context::Tuning::resolve(context::Family::Unknown, spec).map(|_| ())
 }
 
+/// Process grants, never deserialized from a Session or a project file.
+#[derive(Default)]
+pub struct Network {
+    pub mcp_http: Option<String>,
+    pub search: bool,
+}
+
+#[derive(Default)]
+struct SessionExtensions {
+    snapshot: nib::extensions::Snapshot,
+    mcp: Option<Arc<nib::extensions::mcp::SessionMcp>>,
+}
+
+impl SessionExtensions {
+    fn bind(
+        snapshot: nib::extensions::Snapshot,
+        home: &std::path::Path,
+        network: &Network,
+    ) -> Result<Self> {
+        let mcp = if let Some(url) = &network.mcp_http {
+            // A restored catalog cannot re-enable an endpoint disabled since
+            // the log was written. Require a matching current standalone declaration.
+            let current = nib::config::FileConfig::load(home)?;
+            let servers: Vec<_> = snapshot
+                .servers
+                .iter()
+                .filter(|s| s.enabled && current.mcp_servers.contains(s))
+                .cloned()
+                .collect();
+            nib::extensions::mcp::SessionMcp::new(&servers, url)?.map(Arc::new)
+        } else {
+            None
+        };
+        Ok(Self { snapshot, mcp })
+    }
+}
+
 fn initial_history(
     settings: &Settings,
-) -> Result<(
-    Value,
-    Vec<Message>,
-    context::Tuning,
-    nib::extensions::Snapshot,
-)> {
+) -> Result<(Value, Vec<Message>, context::Tuning, SessionExtensions)> {
     let family = context::Family::for_model(&settings.model);
     let tuning = context::Tuning::resolve(family, &settings.tune)?;
     let (system, system_sha, extensions) = context::system(
@@ -51,6 +83,7 @@ fn initial_history(
         context::HostTools {
             process: process_enabled(settings),
             fetch: settings.fetch.as_ref(),
+            network: &settings.network,
         },
     )?;
     let messages = vec![Message::System { content: system }];
@@ -60,7 +93,7 @@ fn initial_history(
     if !disabled.is_empty() {
         header["patches_off"] = json!(disabled);
     }
-    context::record_extensions(&mut header, &extensions)?;
+    context::record_extensions(&mut header, &extensions.snapshot)?;
     Ok((header, messages, tuning, extensions))
 }
 
@@ -138,6 +171,7 @@ pub struct Settings {
     pub tune: String,
     pub patches_off: String,
     pub record_tools: bool,
+    pub network: Network,
     pub fetch: Option<nib::tools::web::FetchOrigin>,
     pub run_output_bytes: usize,
     pub sandbox: nib::config::Sandbox,
@@ -156,6 +190,7 @@ pub struct Session<P> {
     log: Option<log::Log>,
     max_steps: Option<usize>,
     record_tools: bool,
+    network: Network,
     fetch: Option<nib::tools::web::FetchOrigin>,
     run_output_bytes: usize,
     context_window: u64,
@@ -165,7 +200,7 @@ pub struct Session<P> {
     tuning: context::Tuning,
     tune_spec: String,
     patch_spec: String,
-    extensions: nib::extensions::Snapshot,
+    extensions: SessionExtensions,
     context_source: Option<(PathBuf, PathBuf)>,
     workspace: Option<Arc<Workspace>>,
     undo: UndoHistory,
@@ -203,6 +238,8 @@ pub struct TurnTiming {
 }
 
 pub enum SessionEvent<'a> {
+    /// Count of FIFO messages durably delivered in this Turn (TUI only).
+    Interjections(usize),
     Step(usize),
     Stream(StreamEvent),
     RunStart(&'a str),
@@ -298,7 +335,33 @@ fn add_usage(total: &mut Usage, usage: &Usage) {
         .saturating_add(usage.prompt_cache_write_tokens);
 }
 
+/// One live Turn only. Closing it and withdrawing uncommitted text share
+/// the admission lock so a late keypress cannot reach the next Turn.
+#[derive(Clone)]
+pub(crate) struct TurnInput(Arc<Mutex<Option<Arc<Jobs>>>>);
+
+impl TurnInput {
+    pub fn queue(&self, text: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|jobs| jobs.queue_user(text.to_owned()).is_ok())
+    }
+
+    pub fn close(self) {
+        if let Some(jobs) = self.0.lock().unwrap().take() {
+            // The editor keeps the originals until a post-commit acknowledgement.
+            jobs.take_users();
+        }
+    }
+}
+
 impl<P: Provider> Session<P> {
+    pub fn turn_input(&self) -> TurnInput {
+        TurnInput(Arc::new(Mutex::new(Some(self.jobs.clone()))))
+    }
+
     #[cfg(test)]
     pub fn new(provider: P) -> Self {
         Self {
@@ -310,6 +373,7 @@ impl<P: Provider> Session<P> {
             max_steps: None,
             record_tools: false,
             fetch: None,
+            network: Network::default(),
             run_output_bytes: sandbox::OUTPUT_BYTES,
             context_window: 128000,
             context_tokens: 0,
@@ -348,7 +412,11 @@ impl<P: Provider> Session<P> {
         let process_enabled = process_enabled(&settings);
         let (log, mut messages, tuning, extensions) = if let Some((log, messages)) = resumed {
             let tuning = context::Tuning::from_log(&log.header["tuning"]);
-            let extensions = context::restore_extensions(&log.header)?;
+            let extensions = SessionExtensions::bind(
+                context::restore_extensions(&log.header)?,
+                &settings.home,
+                &settings.network,
+            )?;
             (log, messages, tuning, extensions)
         } else {
             let (header, messages, tuning, extensions) = initial_history(&settings)?;
@@ -385,6 +453,7 @@ impl<P: Provider> Session<P> {
             max_steps: settings.max_steps,
             record_tools: settings.record_tools,
             fetch: settings.fetch,
+            network: settings.network,
             run_output_bytes: settings.run_output_bytes,
             context_window: settings.context_window,
             context_tokens,
@@ -450,8 +519,8 @@ impl<P: Provider> Session<P> {
         }
         lines.push(format!(
             "Skills: {} on · {} found",
-            self.extensions.indexed.len(),
-            self.extensions.skills.len()
+            self.extensions.snapshot.indexed.len(),
+            self.extensions.snapshot.skills.len()
         ));
         lines.push(format!(
             "Sandbox: explicit workspace and {} extra roots · approved local commands {} · no unrestricted shell",
@@ -530,6 +599,7 @@ impl<P: Provider> Session<P> {
         self.max_steps = settings.max_steps;
         self.record_tools = settings.record_tools;
         self.fetch = settings.fetch;
+        self.network = settings.network;
         self.run_output_bytes = settings.run_output_bytes;
         self.effort = settings.effort;
         self.tune_spec = settings.tune;
@@ -567,6 +637,7 @@ impl<P: Provider> Session<P> {
                     context::HostTools {
                         process: self.process_enabled,
                         fetch: self.fetch.as_ref(),
+                        network: &self.network,
                     },
                 )?;
                 let disabled = context::disabled_patches(&self.patch_spec);
@@ -576,7 +647,7 @@ impl<P: Provider> Session<P> {
                 }
                 header["cwd"] = json!(cwd);
                 header["system_sha"] = json!(sha);
-                context::record_extensions(&mut header, &extensions)?;
+                context::record_extensions(&mut header, &extensions.snapshot)?;
                 let messages = vec![Message::System { content: system }];
                 let next = log::Log::create(&log.directory, header, &messages)?;
                 self.provider.set_cache_key(next.cache_key());
@@ -671,33 +742,55 @@ impl<P: Provider> Session<P> {
         Ok(())
     }
 
-    fn deliver_background(&mut self, on_event: &mut impl FnMut(SessionEvent<'_>)) -> Result<()> {
+    fn deliver_inbox(
+        &mut self,
+        include_users: bool,
+        on_event: &mut impl FnMut(SessionEvent<'_>),
+    ) -> Result<()> {
         self.background_events(on_event)?;
         let jobs = self.jobs.clone();
         let ids = jobs.ids();
-        jobs.commit(Via::Insert,&[],false,0,|batch|{
-            if batch.messages.is_empty(){return Ok(())}
-            let from=self.messages.len();
-            let messages=batch.messages.iter().map(|message|Message::User{
-                content:message.content.clone(),images:vec![],
-                local:crate::provider::LocalUser{
-                    source:message.source.map(str::to_owned),
-                    background_id:message.background_id.clone(),
-                    background_kind:message.background_kind,
-                    interjection:message.interjection,
-                    background_ok:message.background_ok,
-                }
-            }).collect::<Vec<_>>();
-            self.messages.extend(messages);
-            let tokens=context::Estimator::new(&self.provider).estimate(&self.messages);
-            if let Some(log)=&mut self.log {
-                let record=json!({"from":from,"messages":log::messages_to_log(&self.messages[from..],log.header["model"].as_str().unwrap_or(""))?,
-                    "deliveries":batch.deliveries,"task_ids":ids,"context_tokens":tokens});
-                if let Err(error)=log.append(record){self.messages.truncate(from);return Err(error)}
+        let persist = |batch: &background::Batch| {
+            if batch.messages.is_empty() {
+                return Ok(());
             }
-            self.context_tokens=tokens;
+            let from = self.messages.len();
+            let messages = batch
+                .messages
+                .iter()
+                .map(|message| Message::User {
+                    content: message.content.clone(),
+                    images: vec![],
+                    local: crate::provider::LocalUser {
+                        source: message.source.map(str::to_owned),
+                        background_id: message.background_id.clone(),
+                        background_kind: message.background_kind,
+                        interjection: message.interjection,
+                        background_ok: message.background_ok,
+                    },
+                })
+                .collect::<Vec<_>>();
+            self.messages.extend(messages);
+            let tokens = context::Estimator::new(&self.provider).estimate(&self.messages);
+            if let Some(log) = &mut self.log {
+                let record = json!({"from":from,"messages":log::messages_to_log(&self.messages[from..],log.header["model"].as_str().unwrap_or(""))?,
+                    "deliveries":batch.deliveries,"task_ids":ids,"context_tokens":tokens});
+                if let Err(error) = log.append(record) {
+                    self.messages.truncate(from);
+                    return Err(error);
+                }
+            }
+            self.context_tokens = tokens;
             Ok(())
-        })?;
+        };
+        let batch = if include_users {
+            jobs.commit(Via::Insert, &[], false, 0, persist)?
+        } else {
+            jobs.commit_background_only(persist)?
+        };
+        if batch.committed_users != 0 {
+            on_event(SessionEvent::Interjections(batch.committed_users));
+        }
         Ok(())
     }
 
@@ -711,7 +804,7 @@ impl<P: Provider> Session<P> {
             self.background_events(on_event)?;
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        self.deliver_background(on_event)
+        self.deliver_inbox(false, on_event)
     }
 
     fn run_hooks(
@@ -855,12 +948,12 @@ impl<P: Provider> Session<P> {
                 images.push(nib::image::import(&directory, path)?);
             }
         }
-        self.deliver_background(&mut on_event)?;
+        self.deliver_inbox(false, &mut on_event)?;
         on_event(SessionEvent::Usage(&stats.usage));
         self.provider.begin_turn();
         let start = Instant::now();
         let mut committed = self.messages.len();
-        let prompt = self.extensions.expand(&prompt);
+        let prompt = self.extensions.snapshot.expand(&prompt);
         let system = self
             .messages
             .iter()
@@ -932,7 +1025,7 @@ impl<P: Provider> Session<P> {
                 || context::Estimator::new(&self.provider).estimate(&self.messages),
                 |log| log.context_tokens,
             );
-            if let Err(error) = self.deliver_background(&mut on_event) {
+            if let Err(error) = self.deliver_inbox(false, &mut on_event) {
                 on_event(SessionEvent::Notice(&format!(
                     "Background delivery failed: {error}"
                 )));
@@ -1200,10 +1293,11 @@ impl<P: Provider> Session<P> {
         undo: Option<&Arc<Mutex<UndoTurn>>>,
     ) -> Result<String> {
         let mut seen = HashSet::new();
+        let mut after_tools = false;
         for n in 1..=self.max_steps.unwrap_or(usize::MAX) {
             ensure!(!cancel.load(Ordering::Acquire), "Canceled");
             if *committed == self.messages.len() && !self.tuning.tool_delivery() {
-                self.deliver_background(on_event)?;
+                self.deliver_inbox(after_tools, on_event)?;
                 *committed = self.messages.len();
             } else {
                 self.background_events(on_event)?;
@@ -1402,6 +1496,12 @@ impl<P: Provider> Session<P> {
                             sandbox::RunAccess {
                                 output_directory,
                                 fetch: self.fetch.clone(),
+                                mcp: self.extensions.mcp.clone(),
+                                search: if self.network.search {
+                                    self.provider.search_capability()
+                                } else {
+                                    None
+                                },
                                 view: self.log.as_ref().map(|log| sandbox::ViewAccess {
                                     directory: log.image_directory(),
                                     vision: self.provider.supports_images(),
@@ -1668,7 +1768,8 @@ impl<P: Provider> Session<P> {
                     effort: self.effort.clone(),
                 });
             }
-            let fold = self.tuning.tool_delivery() && !tools.is_empty();
+            after_tools = !tools.is_empty();
+            let fold = self.tuning.tool_delivery() && after_tools;
             self.messages.push(reply.message);
             self.messages.extend(tools);
             let tokens = reply
@@ -1703,10 +1804,10 @@ impl<P: Provider> Session<P> {
             log::step_metrics(&mut record, &reports);
             let jobs = self.jobs.clone();
             let ids = jobs.ids();
-            let batch = jobs.commit(
+            let batch = jobs.commit_step(
                 if fold { Via::Fold } else { Via::Wait },
                 &scopes,
-                true,
+                self.max_steps != Some(n),
                 output_bytes,
                 |batch| {
                     if !batch.fold_text.is_empty()
@@ -1731,6 +1832,9 @@ impl<P: Provider> Session<P> {
                     self.publish(*committed, record)
                 },
             )?;
+            if batch.committed_users != 0 {
+                on_event(SessionEvent::Interjections(batch.committed_users));
+            }
             let charged_bytes = batch.output_bytes.unwrap_or(output_bytes);
             *committed = self.messages.len();
             if let Some(log) = &mut self.log {
@@ -2035,6 +2139,7 @@ mod tests {
             patches_off: String::new(),
             record_tools: false,
             fetch: None,
+            network: Network::default(),
             run_output_bytes: sandbox::OUTPUT_BYTES,
             sandbox: Default::default(),
             hooks: Default::default(),
@@ -2096,6 +2201,7 @@ mod tests {
             patches_off: String::new(),
             record_tools: false,
             fetch: None,
+            network: Network::default(),
             run_output_bytes: sandbox::OUTPUT_BYTES,
             sandbox: Default::default(),
             hooks: Default::default(),
@@ -2157,6 +2263,7 @@ mod tests {
             patches_off: String::new(),
             record_tools: true,
             fetch: None,
+            network: Network::default(),
             run_output_bytes: sandbox::OUTPUT_BYTES,
             sandbox: Default::default(),
             hooks: Default::default(),

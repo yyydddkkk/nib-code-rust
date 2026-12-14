@@ -25,7 +25,7 @@ Sessions append completed Steps to JSONL under `$NIB_HOME/sessions`. During migr
 - `session.rs` and `session/`: Session owns its history, frozen instructions and append-only log. A Turn repeats model Steps until a final answer or an explicitly configured Step cap (`NIB_MAX_STEPS`). Completed Run results go back to the model with their original call IDs. Context compaction requests a bounded summary without tools.
 - `sandbox.rs` and `sandbox/`: fresh QuickJS runtime per Run (rquickjs), with top-level await, console output, expression results, cancellation, and separate owned Run records and presentation previews. Standalone `js` has no host tools; Session Runs receive explicit capabilities. The default display budget is 32 KiB. `js --record <code>` emits an in-memory diagnostic record. See the [runtime handoff](src/sandbox/README.md) for integration gaps.
 - `config.rs`, `config/`, `auth.rs`, and `auth/`: provider catalogs, resolved settings, credential stores and loopback-only mock OAuth.
-- `tools/`: authorized-workspace file service, search, undo and image viewing. In a Session, `await tools.view({path:"shot.png"})` returns metadata and attaches the image to the Run result for a vision-capable model. Image bytes are stored separately from JSONL. Session fetch is opt-in and limited to one origin. The MCP client and provider search adapters do not yet enable live Run dispatch.
+- `tools/`: authorized-workspace file service, search, undo and image viewing. In a Session, `await tools.view({path:"shot.png"})` returns metadata and attaches the image to the Run result for a vision-capable model. Image bytes are stored separately from JSONL. Session fetch, HTTP MCP and provider search require separate opt-ins; see below.
 - `tui.rs` and `tui/`: event-driven terminal interface with input editing, transcript rendering, and native terminal recovery.
 - `main.rs`: line interface, TUI adapter, `ask`, standalone `js`, and the minimal config/auth CLI adapter.
 
@@ -45,7 +45,8 @@ The origin is included in the new Session's instructions and log.
 `await tools.fetch({url, raw?, timeout_ms?})` returns the final URL, status,
 content type, text and truncation flag. Redirects stay on the same origin
 (up to five). The client sends no provider credentials or cookies, accepts
-identity encoding only and rejects binary data and bodies above 5 MiB.
+identity, gzip and zlib-wrapped deflate, and rejects binary data. Both
+the transferred body and the decoded body must fit within 5 MiB.
 HTML becomes Markdown unless raw mode is requested. The text limit is
 1 MiB; oversized JSON is rejected rather than returning a partial document.
 The default timeout is 30 seconds. Treat returned text as untrusted data.
@@ -54,6 +55,50 @@ Session history does not grant access. The current environment controls
 availability on resume, even if earlier instructions describe a different
 grant. Start a new Session to refresh those instructions. Replay uses only
 recorded responses, and standalone `js` has no network capability.
+
+## Optional MCP and search tools
+
+Both tools are off by default. Neither standalone `js`, replay nor a
+tool-free child receives these network capabilities. Grant them only if
+you intend to let the model send requests. Tool results are untrusted;
+requests and results may be recorded when recording is enabled.
+
+**HTTP MCP.** Enable a standalone server in the Rust home's `config.toml`:
+
+```toml
+[mcp]
+docs = true
+[mcp.docs]
+url = "https://docs.example.org/mcp"
+```
+
+Set `NIB_MCP_HTTP=https://docs.example.org/mcp` for that invocation.
+The URL must match exactly (including the path and any query). Do not
+include secrets in the URL: server metadata is stored in Session logs.
+Only HTTPS or literal loopback HTTP is supported. The grant permits
+discovery at Session creation and calls to tools on that server, which
+may have side effects. No redirects, credential forwarding, stdio
+processes, plugin endpoints or environment-based headers are enabled.
+Use `await tools.mcp_schema("docs.find")` to inspect a schema and
+`await tools.mcp("docs.find", {q:"example"})` to call a listed tool.
+Returned images share the Run's image limit with `tools.view`. Resume
+requires the grant and a matching, currently enabled declaration.
+
+**Provider search.** Set `NIB_WEB_SEARCH=on` to allow
+`await tools.search({query:"example",count:5})` through the current
+provider. OpenAI, Codex, Anthropic and DeepSeek use their provider-specific
+routes. Search uses the resolved provider's credentials and may incur
+charges. It does not use the fetch grant. Use `off` or unset the variable
+to disable it.
+
+## Input during a Turn
+
+In the TUI, submitting text while a Run is executing queues it without
+interrupting the Run. At the next eligible Step, input is delivered in
+order as separate user messages or, with `NIB_TUNE=delivery=tool`, folded
+into the last tool output. Confirmation follows the log commit. A final
+answer without another Step leaves pending prompts for the next Turn;
+cancellation, failure or a Step limit returns uncommitted text to the editor.
 
 ## Local macOS arm64 development delivery
 

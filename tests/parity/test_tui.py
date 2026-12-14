@@ -114,7 +114,7 @@ class Terminal:
 
 
 @contextlib.contextmanager
-def fixture(replies, configured=False, routes=None, vision=None, fresh_login=False):
+def fixture(replies, configured=False, routes=None, vision=None, fresh_login=False, delivery=None, step_limit=None):
     requests = []
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -195,6 +195,10 @@ def fixture(replies, configured=False, routes=None, vision=None, fresh_login=Fal
                 'model = "mock-view-model"\ncontext_window = 128000\n'
                 f'vision = {str(vision).lower()}\napi_key_env = "NIB_API_KEY"\n')
             env["NIB_PROVIDER"] = "site"
+        if delivery:
+            env["NIB_TUNE"] = f"delivery={delivery}"
+        if step_limit:
+            env["NIB_MAX_STEPS"] = str(step_limit)
         terminal = Terminal(root, env)
         try:
             if fresh_login:
@@ -652,6 +656,80 @@ class TuiTest(unittest.TestCase):
             self.assert_restored_terminal(t)
             self.assertEqual(snapshot(), before)
             self.assertEqual(requests, [])
+
+    def test_interjections_reach_next_step_in_one_turn(self):
+        for delivery in ("user", "tool"):
+            with self.subTest(delivery=delivery):
+                release = threading.Event()
+
+                def gated(h):
+                    if release.wait(12):
+                        h.respond(answer("run-result"))
+
+                start = run('console.log((await tools.llm({prompt:"gate"})).text)', "gate")
+                try:
+                    with fixture([start, gated, answer("turn complete"), answer("resumed")],
+                                 delivery=delivery) as (t, _, requests):
+                        log, = (Path(t.env["NIB_HOME"]) / "sessions").glob("*.jsonl")
+                        t.send("initial\r")
+                        t.wait(lambda: len(requests) == 2, "Run blocked on local query")
+                        t.send("one 中\rtwo\runsubmitted")
+                        t.expect("2 queued")
+                        self.assertEqual(len(requests), 2)
+                        release.set()
+                        t.expect("turn complete")
+                        t.wait(lambda: not t.shown("· turn "), "Turn committed")
+                        self.assertEqual(len(requests), 3)
+                        self.assertFalse(t.shown("· queued"))
+                        self.assertIn("unsubmitted", t.rows()[-2])
+                        wire = requests[-1]["messages"]
+                        rows = list(map(json.loads, log.read_text().splitlines()))
+                        steps = [r for r in rows if "turn_step" in r]
+                        self.assertEqual([r["turn_step"] for r in steps], [1, 2])
+                        self.assertEqual(steps[0]["output_bytes"], len("run-result"))
+                        self.assertEqual(steps[1]["output_bytes"], 0)
+                        inserted = [m["content"] for r in rows for m in r.get("messages", [])
+                                    if m.get("interjection")]
+                        self.assertFalse(any("interjection" in m for m in wire))
+                        if delivery == "user":
+                            self.assertEqual(inserted, ["one 中", "two"])
+                            self.assertEqual([m["role"] for m in wire[-3:]], ["tool", "user", "user"])
+                            self.assertEqual([m["content"] for m in wire[-3:]], ["run-result", *inserted])
+                        else:
+                            self.assertEqual(inserted, [])
+                            self.assertEqual(wire[-1]["role"], "tool")
+                            self.assertEqual(wire[-1]["content"], "run-result\n\n[user message]\none 中\n\n[user message]\ntwo")
+                            self.assertEqual(steps[0]["run_results"][0]["output"], "run-result")
+                        t.send("\x15")  # Clear the deliberately preserved draft before /quit.
+                        with t.resume("--resume", log.stem) as resumed:
+                            resumed.send("again\r")
+                            resumed.expect("resumed")
+                            self.assertEqual(requests[-1]["messages"][:-2], wire)
+                finally:
+                    release.set()
+
+    def test_interjection_at_step_limit_returns_to_draft(self):
+        release = threading.Event()
+
+        def gated(h):
+            if release.wait(12):
+                h.respond(answer("last result"))
+
+        try:
+            with fixture([run('await tools.llm({prompt:"gate"})', "gate"), gated],
+                         delivery="tool", step_limit=1) as (t, _, requests):
+                t.send("initial\r")
+                t.wait(lambda: len(requests) == 2, "last Step parked")
+                t.send("later\rdraft")
+                t.expect("1 queued")
+                release.set()
+                t.expect("1 queued message returned to input")
+                self.assertEqual([r.strip(" │") for r in t.rows()[-4:-1]], ["later", "", "draft"])
+                self.assertEqual(len(requests), 2)
+                log, = (Path(t.env["NIB_HOME"]) / "sessions").glob("*.jsonl")
+                self.assertNotIn("later", log.read_text().splitlines()[-1])
+        finally:
+            release.set()
 
     def test_background_wait_handoff_keeps_queued_preview(self):
         first, second = threading.Event(), threading.Event()

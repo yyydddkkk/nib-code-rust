@@ -1,4 +1,6 @@
-//! Offline MCP catalog and protocol client. Only the caller can supply I/O.
+//! MCP catalog, protocol client and explicitly authorized Session HTTP runtime.
+mod session;
+pub use session::SessionMcp;
 mod client;
 mod framing;
 pub mod http;

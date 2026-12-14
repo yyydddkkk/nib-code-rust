@@ -22,7 +22,7 @@ pub enum Connector<F> {
 /// Binds one caller-authorized URL to one Client server id.
 pub struct Endpoint {
     server: String,
-    uri: Uri,
+    pub(super) uri: Uri,
 }
 
 impl Endpoint {
@@ -419,6 +419,82 @@ mod tests {
         ] {
             assert_eq!(fixture(vec![wire], false).0, Err(error));
         }
+    }
+
+    #[tokio::test]
+    async fn session_preserves_cache_and_cancels_live_io() {
+        use crate::extensions::mcp::SessionMcp;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp?fixture=1", listener.local_addr().unwrap());
+        let session = SessionMcp::new(
+            &[Server {
+                id: "docs".into(),
+                url: Some(url.clone()),
+                enabled: true,
+                ..Default::default()
+            }],
+            &url,
+        )
+        .unwrap()
+        .unwrap();
+        let signal = Arc::new(AtomicBool::new(false));
+        let cancel = signal.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            assert!(session.prompt("base").contains("docs.find()"));
+            let schema = || {
+                session
+                    .invoke("mcp_schema", json!("docs.find"), &cancel)
+                    .unwrap()
+            };
+            assert_eq!(schema()["title"], "first");
+            let call =
+                || session.invoke("mcp", json!({"tool":"docs.find","arguments":{}}), &cancel);
+            assert_eq!(call().unwrap()["content"], "answer");
+            assert_eq!(schema()["title"], "second");
+            assert_eq!(schema()["title"], "second");
+            let err = call().unwrap_err();
+            assert_eq!(err.downcast_ref::<Error>(), Some(&Error::Canceled));
+        });
+        let peer = async {
+            let discover = json!({"supportedVersions":[PROTOCOL_VERSION]});
+            let list = |title| json!({"tools":[{"name":"find","inputSchema":{"title":title}}]});
+            let replies = [
+                ("server/discover", discover.clone()),
+                ("tools/list", list("first")),
+                ("server/discover", discover),
+                (
+                    "tools/call",
+                    json!({"content":[{"type":"text","text":"answer"}]}),
+                ),
+                ("tools/list", list("second")),
+            ];
+            for (i, (method, result)) in replies.into_iter().enumerate() {
+                let reply = json!({"jsonrpc":"2.0","id":i+1,"result":result});
+                let wire = if method == "tools/call" {
+                    stream(&[
+                        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n",
+                        &format!("data: {reply}\n\n"),
+                    ])
+                } else {
+                    json_reply(&reply.to_string(), "")
+                };
+                let (_, body) = serve(&listener, &wire).await;
+                assert_eq!(body["method"], method);
+            }
+            let mut socket = listener.accept().await.unwrap().0;
+            socket.read_u8().await.unwrap();
+            signal.store(true, Ordering::Relaxed);
+            socket.read_to_end(&mut Vec::new()).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), peer)
+            .await
+            .unwrap();
+        worker.await.unwrap();
     }
 
     #[tokio::test]

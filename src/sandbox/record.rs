@@ -253,6 +253,12 @@ impl Recorder {
             if record.fetch_tools {
                 row["meta"]["rust_fetch_tools"] = json!(true);
             }
+            if record.mcp_tools {
+                row["meta"]["rust_mcp_tools"] = json!(true);
+            }
+            if record.search_tools {
+                row["meta"]["rust_search_tools"] = json!(true);
+            }
             if record.view_tools {
                 row["meta"]["rust_view_tools"] = json!(true);
             }

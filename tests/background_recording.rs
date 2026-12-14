@@ -82,6 +82,8 @@ impl Fixture {
             RunAccess {
                 view: None,
                 fetch: None,
+                mcp: None,
+                search: None,
                 output_directory: None,
                 local_process_home: None,
                 local_rust_toolchain: None,

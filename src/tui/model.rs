@@ -31,6 +31,8 @@ pub struct SessionSelection {
 }
 
 pub enum Event {
+    InputReady(crate::session::TurnInput),
+    Interjections(usize),
     Step(usize),
     Waiting,
     Background {
@@ -65,6 +67,7 @@ pub enum Event {
 impl Event {
     pub fn from_session(event: SessionEvent<'_>) -> Option<Self> {
         Some(match event {
+            SessionEvent::Interjections(n) => Self::Interjections(n),
             SessionEvent::Step(n) => Self::Step(n),
             SessionEvent::Stream(StreamEvent::Text(t)) if !t.is_empty() => Self::Text(t),
             SessionEvent::Stream(StreamEvent::Reasoning(t)) if !t.is_empty() => Self::Reasoning,
@@ -495,6 +498,13 @@ impl Model {
         }
         self.follow();
     }
+    pub fn interjection(&mut self, text: String) {
+        self.push(Block::User {
+            text,
+            images: vec![],
+        });
+    }
+
     pub fn begin(&mut self, prompt: String, paths: &[PathBuf]) {
         let images = paths
             .iter()
@@ -626,7 +636,9 @@ impl Model {
                 self.progress("Waiting for model");
             }
             Event::Usage(u) => self.usage = u,
-            Event::Prediction { .. }
+            Event::InputReady(_)
+            | Event::Interjections(_)
+            | Event::Prediction { .. }
             | Event::ModelSelected(_)
             | Event::SessionsListed(_)
             | Event::Status(_)

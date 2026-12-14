@@ -442,6 +442,14 @@ fn prepare_provider(
             tune: env.get("NIB_TUNE").cloned().unwrap_or_default(),
             patches_off: env.get("NIB_PATCHES_OFF").cloned().unwrap_or_default(),
             record_tools: cfg.record_tools,
+            network: session::Network {
+                mcp_http: env.get("NIB_MCP_HTTP").cloned(),
+                search: match env.get("NIB_WEB_SEARCH").map(String::as_str) {
+                    Some("on") => true,
+                    None | Some("off") => false,
+                    _ => bail!("NIB_WEB_SEARCH must be on or off"),
+                },
+            },
             fetch: env
                 .get("NIB_FETCH_ORIGIN")
                 .map(|origin| nib::tools::web::FetchOrigin::parse(origin))
@@ -540,13 +548,19 @@ fn interactive_tui(
                             Err(anyhow::anyhow!("Compaction accepts text only"))
                         }
                     } else {
-                        session.turn_with_images(
+                        let input = session.turn_input();
+                        if events.send(tui::Event::InputReady(input.clone())).is_err() {
+                            break;
+                        }
+                        let answer = session.turn_with_images(
                             prompt,
                             &images,
                             &worker_cancel,
                             &mut TurnStats::default(),
                             forward,
-                        )
+                        );
+                        input.close();
+                        answer
                     };
                     if events
                         .send(tui::Event::End(result.map_err(|e| format!("{e:#}"))))
@@ -884,6 +898,7 @@ fn emit(value: Value) {
 
 fn json_event(event: SessionEvent<'_>, effort: &str) {
     match event {
+        SessionEvent::Interjections(_) => {}
         SessionEvent::Step(n) => emit(json!({"step": {"n": n, "effort": effort}})),
         SessionEvent::Stream(StreamEvent::Text(text)) => {
             emit(json!({"delta": {"kind": "text", "text": text}}))

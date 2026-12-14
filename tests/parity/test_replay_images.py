@@ -245,6 +245,85 @@ class Replay(unittest.TestCase):
                      "function", [*calls, meta()])
         self.assertTrue(self.replay("--run", "1:0")["match"])
 
+    def test_native_mcp_and_search_capabilities(self):
+        code = 'await tools.sleep(0); console.log(Object.keys(tools).slice(6))'
+        for mcp, search in [(False, False), (True, False), (False, True), (True, True)]:
+            with self.subTest(mcp=mcp, search=search):
+                names = ["view", "fetch"]
+                if mcp:
+                    names.extend(["mcp", "mcp_schema"])
+                if search:
+                    names.append("search")
+                self.native_host_fixture(code, json.dumps(names, separators=(",", ":")),
+                                         [call(0, 0, "sleep", 0)], rust_view_tools=True,
+                                         rust_fetch_tools=True, rust_mcp_tools=mcp,
+                                         rust_search_tools=search)
+                report = self.replay("--run", "1:0")
+                self.assertTrue(report["match"], report)
+
+        # Even diagnostic scripts cannot gain capabilities from stray rows.
+        self.native_host_fixture(code, "unused", [
+            call(0, 0, "mcp", {"tool": "fixture.echo", "arguments": {}}),
+            call(1, 1, "mcp_schema", "fixture.echo"),
+            call(2, 2, "search", {"query": "fixture"})])
+        script = self.root / "capabilities.js"
+        script.write_text("console.log(typeof tools.mcp, typeof tools.mcp_schema, typeof tools.search)")
+        report = self.replay("--run", "1:0", "--script", str(script))
+        self.assertEqual(report["output"], "undefined undefined undefined")
+
+    def test_mcp_search_native_and_pinned_call_shapes_and_settlements(self):
+        code = """
+            const show = p => p.then(x => console.log(x), e => console.log(e.message));
+            await Promise.all([
+                show(tools.mcp("fixture.echo", {nested:[1, "two"]})),
+                show(tools.search({query:"fixture", count:1})),
+                show(tools.mcp_schema("fixture.echo")),
+                show(tools.mcp("fixture.echo"))
+            ]);
+            undefined
+        """
+        expected = 'search: offline\n{"type":"object"}\nmcp: denied\n{"echo":"captured"}'
+        for native in (True, False):
+            with self.subTest(native=native):
+                name = {"tool" if native else "name": "fixture.echo"}
+                calls = [
+                    dict(step=1, run=0, index=1, seq=0, name="search",
+                         args={"count": 1, "query": "fixture"}, ok=False, error="offline"),
+                    call(2, 1, "mcp_schema", "fixture.echo" if native else name, {"type": "object"}),
+                    dict(step=1, run=0, index=3, seq=2, name="mcp",
+                         args={**name, "arguments": {}}, ok=False, error="denied"),
+                    call(0, 3, "mcp", {**name, "arguments": {"nested": [1, "two"]}},
+                         {"echo": "captured"}),
+                ]
+                if native:
+                    self.native_host_fixture(code, expected, calls, rust_mcp_tools=True,
+                                             rust_search_tools=True)
+                else:
+                    self.fixture(code, expected, [*calls, meta()])
+                report = self.replay("--run", "1:0")
+                self.assertTrue(report["match"], report)
+                self.assertEqual(report["output"], expected)
+
+    def test_native_search_and_mcp_call_order_and_script_lookup(self):
+        calls = [call(0, 0, "search", {"query": "fixture"}, {"ok": True}),
+                 call(1, 1, "mcp_schema", "fixture.echo", {"type": "object"})]
+        code = 'await tools.mcp_schema("fixture.echo"); await tools.search({query:"fixture"})'
+        self.native_host_fixture(code, "unused", calls, rust_mcp_tools=True, rust_search_tools=True)
+        report = self.replay("--run", "1:0")
+        self.assertIs(report["match"], False, report)
+        self.assertIn("index 0: expected name=search", report["divergence"])
+        self.assertIn('actual name=mcp_schema args="fixture.echo"', report["divergence"])
+
+        script = self.root / "lookup.js"
+        script.write_text("""
+            console.log(await tools.mcp_schema("fixture.echo"), await tools.search({query:"fixture"}));
+            await tools.mcp("fixture.other").catch(e => console.log(e.message));
+        """)
+        report = self.replay("--run", "1:0", "--script", str(script))
+        self.assertIsNone(report["match"])
+        self.assertIn('{"type":"object"} {"ok":true}', report["output"])
+        self.assertIn("not recorded: mcp", report["output"])
+
     def test_race_and_global_indices_without_effects(self):
         code = 'const a=tools.read({path:"sample",limit:1}).then(()=>console.log("first")); const b=tools.write({path:"never-created",content:"fixture"}).then(()=>console.log("second")); await Promise.all([a,b]); console.log("done");'
         calls = [call(1,0,"write",{"path":"never-created","content":"fixture"},{}),

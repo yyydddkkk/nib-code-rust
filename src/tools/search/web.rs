@@ -4,6 +4,11 @@ use serde_json::{Value, json};
 
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Optional Session-owned binding. The sandbox has no provider settings or keys.
+pub trait SearchCapability: Send + Sync {
+    fn search(&self, args: Value, cancel: &std::sync::atomic::AtomicBool) -> anyhow::Result<Value>;
+}
+
 #[derive(Debug)]
 enum Route {
     Responses,

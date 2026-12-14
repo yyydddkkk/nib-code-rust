@@ -166,6 +166,10 @@ pub struct RunRecord {
     view_tools: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     fetch_tools: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    mcp_tools: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    search_tools: bool,
 }
 
 // Exact pure computation result, independent of the preview and timing.
@@ -190,6 +194,10 @@ pub struct PureResult {
     pub view_tools: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fetch_tools: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mcp_tools: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub search_tools: bool,
 }
 
 impl RunRecord {
@@ -215,6 +223,8 @@ impl RunRecord {
             llm_tools: false,
             view_tools: false,
             fetch_tools: false,
+            mcp_tools: false,
+            search_tools: false,
         }
     }
     pub fn llm_tools(&self) -> bool {
@@ -375,6 +385,8 @@ impl RunRecord {
             llm_tools: self.llm_tools,
             view_tools: self.view_tools,
             fetch_tools: self.fetch_tools,
+            mcp_tools: self.mcp_tools,
+            search_tools: self.search_tools,
         })
     }
 
@@ -755,6 +767,8 @@ pub fn replay(
                     recorded.llm_tools,
                     recorded.view_tools,
                     recorded.fetch_tools,
+                    recorded.mcp_tools,
+                    recorded.search_tools,
                 ),
             })
         } else {
@@ -790,6 +804,8 @@ fn run_inner(
     let llm_tools = capabilities.names().contains(&"llm");
     let view_tools = capabilities.names().contains(&"view");
     let fetch_tools = capabilities.names().contains(&"fetch");
+    let mcp_tools = capabilities.names().contains(&"mcp");
+    let search_tools = capabilities.names().contains(&"search");
     let budget = Budget::new(started, limits.time, cancel.clone());
     let console = Rc::new(RefCell::new(Capture::default()));
     let calls = Rc::new(RefCell::new(CallRecords::default()));
@@ -847,6 +863,8 @@ fn run_inner(
         llm_tools,
         view_tools,
         fetch_tools,
+        mcp_tools,
+        search_tools,
     }
 }
 
@@ -863,7 +881,8 @@ const PRELUDE: &str = r#"
     const out = (...args) => log(args.map(fmt).join(' ') + '\n');
     globalThis.console = Object.freeze({log:out, info:out, warn:out, error:out});
     globalThis.tools = Object.freeze(Object.fromEntries(names.map(name => [
-        name, async args => {
+        name, async (args, parameters = {}) => {
+            if (name === 'mcp') args = {tool: args, arguments: parameters};
             if (name === 'sleep') {
                 if (!integer(args) || args < 0 || args > 2147483647)
                     throw new Error('sleep: ms must be an integer in 0..2147483647');

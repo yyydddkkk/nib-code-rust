@@ -1,4 +1,5 @@
-//! Local extension metadata. No transport, process, credential or Run bindings.
+//! Local metadata and explicit Session MCP support. Snapshot discovery itself
+//! never contacts a server or starts a process.
 mod config;
 pub mod mcp;
 mod plugin;

@@ -314,6 +314,23 @@ impl Jobs {
             .commit(via, scopes, model_step, own_output_bytes, persist)
     }
 
+    /// A capped final Step can still fold background completions, but there
+    /// is no receiving model request for user input.
+    pub fn commit_step(
+        &self,
+        via: Via,
+        scopes: &[u64],
+        include_users: bool,
+        own_output_bytes: u64,
+        persist: impl FnOnce(&Batch) -> Result<()>,
+    ) -> Result<Batch> {
+        let mut state = self.state.lock().unwrap();
+        state.poll()?;
+        state
+            .book
+            .commit_selected(via, scopes, true, own_output_bytes, include_users, persist)
+    }
+
     pub fn discard_aborted_waits(&self) {
         self.state.lock().unwrap().book.discard_aborted_waits();
     }

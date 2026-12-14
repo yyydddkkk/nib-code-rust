@@ -237,6 +237,7 @@ struct Ui {
     selection_pending: bool,
     cancel_requested: bool,
     queued: std::collections::VecDeque<String>,
+    input: Option<crate::session::TurnInput>,
     images: Vec<PathBuf>,
     turn: u64,
     ghost: Option<String>,
@@ -264,6 +265,7 @@ impl Ui {
             selection_pending: false,
             cancel_requested: false,
             queued: Default::default(),
+            input: None,
             images: vec![],
             turn: 0,
             ghost: None,
@@ -490,6 +492,7 @@ impl Ui {
         });
     }
     fn finish_turn(&mut self, result: Result<String, String>, tx: &impl Fn(Command)) {
+        self.input = None;
         // Escape may race a successful worker response. Never resend in that case.
         let restore = std::mem::take(&mut self.cancel_requested) || result.is_err();
         self.model.consume(Event::End(result));
@@ -676,7 +679,14 @@ impl Ui {
                 return true;
             }
             _ if self.model.active => {
-                self.queued.push_back(self.editor.take());
+                let prompt = self.editor.take();
+                if let Some(input) = &self.input
+                    && !input.queue(&prompt)
+                {
+                    // Once a prompt is deferred, later ones cannot overtake it.
+                    self.input = None;
+                }
+                self.queued.push_back(prompt);
                 return true;
             }
             _ => {
@@ -1240,6 +1250,17 @@ pub fn run(
                 }
                 Ok(Event::SessionSelected(result)) => {
                     ui.session_selected(result);
+                    dirty = true;
+                }
+                Ok(Event::InputReady(input)) => {
+                    if ui.queued.iter().all(|text| input.queue(text)) {
+                        ui.input = Some(input);
+                    }
+                }
+                Ok(Event::Interjections(count)) => {
+                    for text in ui.queued.drain(..count) {
+                        ui.model.interjection(text);
+                    }
                     dirty = true;
                 }
                 Ok(Event::End(result)) => {

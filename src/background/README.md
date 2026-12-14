@@ -49,5 +49,7 @@ child host-action loop is exposed.
 The migration review explicitly distinguishes safe adapted contracts
 from original Zig assertions requiring unrestricted or autonomous child
 host execution, automatic background Run transitions and detached shell.
-Native TUI interjection/working-progress presentation and the remaining
-full host replay integration are separate downstream responsibilities.
+TUI interjections enter the active Turn's FIFO and are acknowledged
+after a successful insert or fold. The UI retains its own copy until then.
+Background-only flushes and final Step limits do not consume those inputs.
+Interrupting the dedicated background waiting loop is still separate.

@@ -41,6 +41,10 @@ The migration ledger, not this handoff, records acceptance.
   in Session Runs. The scheduler propagates cancellation; every redirect
   is checked before connecting to the granted endpoint. Virtual replay
   does not install a connector or acquire authority from recorded flags.
+  Separate `NIB_MCP_HTTP` and `NIB_WEB_SEARCH=on` grants enable one
+  explicitly declared standalone MCP HTTP server and provider-backed
+  search respectively. Native replay preserves the recorded capability
+  names and consumes only recorded responses, never live transport.
   File calls use canonical path authority, per-path locks and owned results.
   User-configured hooks run separately inside the native isolation boundary.
 - Call observations retain the first 200 creation indices, dispatch status,
