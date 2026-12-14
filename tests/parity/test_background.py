@@ -224,6 +224,75 @@ const limited=await tools.llm({prompt:"second"}).then(()=>false,e=>e.message.inc
         self.assertEqual(events[-1]["end"]["usage"]["prompt_tokens"],22)
         self.assertEqual(events[-1]["end"]["timing"]["llm_calls"],1)
 
+    def test_json_retry_exhaustion_keeps_input_and_bills_one_failed_call(self):
+        data = '  raw\n"🙂"\t '
+        code = ('await tools.llm({prompt:"extract",schema:{},input:' + json.dumps(data) +
+                '}).then(()=>({resolved:true}), e=>({rejected:true,message:e.message}))')
+        marker = "LLM_BAD_JSON_json_twice "
+        prefix = marker + "x" * (511 - len(marker))
+        self.replies.extend([test_loop.run_call(code), self.billed('{"n":', 7, 2),
+                             self.billed(prefix + "🙂tail", 13, 5), test_loop.answer("done")])
+        result = self.invoke("ask", "--json", "schema query")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.requests), 4)
+        prompt = "extract\n\nReturn only valid JSON matching this JSON Schema, without Markdown fences: {}"
+        correction = "JSON parsing failed: UnexpectedEndOfInput. Return only valid JSON matching the schema."
+        for (_, _, body), expected in zip(self.requests[1:3], [prompt, prompt + "\n\n" + correction]):
+            self.assertFalse(body.get("tools"))
+            self.assertEqual(body["response_format"], {"type": "json_object"})
+            self.assertEqual(body["messages"][1:], [{"role": "user", "content": expected},
+                                                   {"role": "user", "content": data}])
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        run = next(e["run_end"]["output"] for e in events if "run_end" in e)
+        value = json.loads(run.removeprefix("result: "))
+        self.assertEqual(value, {"rejected": True, "message":
+            "llm: llm invalid JSON after 2 attempts (SyntaxError); raw output: " + prefix + "…"})
+        end = events[-1]["end"]
+        self.assertEqual(end["timing"]["llm_calls"], 1)
+        self.assertEqual(end["usage"]["prompt_tokens"], 20)
+        self.assertEqual(end["usage"]["completion_tokens"], 7)
+        session = Path(self.env["NIB_HOME"]) / "sessions" / (events[0]["start"]["session_id"] + ".jsonl")
+        calls = [call for line in session.read_text().splitlines() for call in json.loads(line).get("calls", [])]
+        self.assertEqual([(call["name"], call["ok"]) for call in calls], [("llm", False)])
+
+    def test_json_retry_exact_512_bytes_preserves_final_utf8_without_ellipsis(self):
+        raw = "x" * 508 + "🙂"
+        self.assertEqual(len(raw.encode()), 512)
+        code = 'await tools.llm({prompt:"extract",schema:{}}).catch(e=>({error:e.message}))'
+        self.replies.extend([test_loop.run_call(code), self.billed("first invalid"),
+                             self.billed(raw), test_loop.answer("done")])
+        result = self.invoke("ask", "--json", "schema query")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.requests), 4)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        run = next(e["run_end"]["output"] for e in events if "run_end" in e)
+        self.assertEqual(json.loads(run.removeprefix("result: ")), {
+            "error": "llm: llm invalid JSON after 2 attempts (SyntaxError); raw output: " + raw})
+
+    def test_codex_json_retry_masks_credentials_before_clipping_without_input(self):
+        mock, cwd, env = protocols.Protocols.setup_mock(self, "codex", "normal", False, "sse", "gpt-6.1-terra")
+        mock.step_codes = ['await tools.llm({prompt:"extract",schema:{}}).catch(e=>e.message)']
+        prefix = "bad " + protocols.ACCOUNT + " "
+        raw = prefix.ljust(508, "x") + protocols.KEY + "tail"
+        mock.query_replies = ["invalid", raw]
+        result = subprocess.run([str(test_loop.BIN), "ask", "--json", "schema query"],
+                                cwd=cwd, env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(mock.errors, mock.errors)
+        self.assertEqual(len(mock.posts), 4)
+        for _, _, body in mock.posts[1:3]:
+            self.assertFalse(body.get("tools"))
+            self.assertFalse(any(item["role"] == "user" for item in body["input"]))
+        first, retry = [body["input"] for _, _, body in mock.posts[1:3]]
+        self.assertEqual(retry, first + [{"role": "developer", "content":
+            "JSON parsing failed: SyntaxError. Return only valid JSON matching the schema."}])
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        run = next(e["run_end"]["output"] for e in events if "run_end" in e)
+        masked = raw.replace(protocols.ACCOUNT, "[redacted]").replace(protocols.KEY, "[redacted]")
+        self.assertIn("raw output: " + masked[:512] + "…", run)
+        for secret in (protocols.ACCOUNT, protocols.KEY):
+            self.assertNotIn(secret, result.stdout + result.stderr)
+
     def test_codex_strict_schema_and_developer_prompt_without_parent_tools(self):
         mock,cwd,env=protocols.Protocols.setup_mock(self,"codex","normal",False,"sse","gpt-6.1-terra")
         schema={"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":False}
@@ -233,7 +302,21 @@ const limited=await tools.llm({prompt:"second"}).then(()=>false,e=>e.message.inc
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertFalse(mock.errors,mock.errors)
         self.assertEqual(len(mock.posts),4)
-        for _,_,body in mock.posts[1:3]:
+        for attempt, (_,_,body) in enumerate(mock.posts[1:3]):
+            items = body["input"]
+            self.assertEqual(items[-1], {"role":"user", "content":"data"})
+            if attempt:
+                self.assertEqual(items[:-2], mock.posts[1][2]["input"][:-1])
+                self.assertEqual(items[-2], {"role":"developer", "content":
+                    "JSON parsing failed: SyntaxError. Return only valid JSON matching the schema."})
+            else:
+                self.assertEqual(items[-3], {"role":"developer", "content":"query fixture"})
+                self.assertEqual(items[-2]["role"], "developer")
+                constraint = "Return only valid JSON matching this JSON Schema, without Markdown fences: "
+                self.assertTrue(items[-2]["content"].startswith(constraint))
+                self.assertEqual(json.loads(items[-2]["content"][len(constraint):]), schema)
+            self.assertEqual(body["text"]["format"]["type"], "json_schema")
+            self.assertEqual(body["text"]["format"]["name"], "result")
             self.assertFalse(body.get("tools"))
             self.assertTrue(body["prompt_cache_key"].endswith(":llm"))
             self.assertNotIn("MUST_NOT_LEAK",json.dumps(body))

@@ -497,7 +497,7 @@ pub(super) fn retry_delay_ms(message: &str) -> Option<u64> {
     None
 }
 
-fn safe_detail(s: &str, p: &ChatCompletions) -> String {
+pub(super) fn redact_credentials(s: &str, p: &ChatCompletions) -> String {
     let mut text = s.to_owned();
     let active = p.codex_login.as_ref().map(|login| login.tokens.borrow());
     for secret in [
@@ -514,6 +514,11 @@ fn safe_detail(s: &str, p: &ChatCompletions) -> String {
             text = text.replace(secret, "[redacted]");
         }
     }
+    text
+}
+
+fn safe_detail(s: &str, p: &ChatCompletions) -> String {
+    let text = redact_credentials(s, p);
     let mut clipped = String::new();
     for c in text.chars().filter(|c| !c.is_control()) {
         if clipped.len() + c.len_utf8() > 300 {

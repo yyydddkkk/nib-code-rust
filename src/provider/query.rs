@@ -370,46 +370,59 @@ impl IsolatedQuery {
             provider.set_effort(&effort)?;
         }
         provider.set_limits(self.transport_limits)?;
-        let mut prompt = args.prompt;
+        let codex = self.wire.provider == "codex";
+        let mut instructions = Vec::new();
         if let Some(schema) = &args.schema {
-            prompt.push_str(
-                "\n\nReturn only valid JSON matching this JSON Schema, without Markdown fences: ",
-            );
-            prompt.push_str(&schema.to_string());
+            instructions.push(format!("Return only valid JSON matching this JSON Schema, without Markdown fences: {schema}"));
         }
+        let user = |content| Message::User {
+            content,
+            images: vec![],
+            local: Default::default(),
+        };
+        let has_input = input.is_some();
         let mut messages = vec![
             Message::System {
                 content: SYSTEM.into(),
             },
-            Message::User {
-                content: prompt,
-                images: vec![],
-                local: Default::default(),
-            },
+            user(args.prompt),
         ];
-        if let Some(input) = input {
-            messages.push(Message::User {
-                content: input,
-                images: vec![],
-                local: Default::default(),
-            });
-        }
-        let mut body = provider.body_for(&messages, RequestMode::Query)?;
-        body["prompt_cache_key"] = json!(self.wire.cache_key);
-        if let Some(schema) = &args.schema {
-            match self.wire.protocol {
-                Protocol::ChatCompletions => {
-                    body["response_format"] = json!({"type":"json_object"})
-                }
-                Protocol::Responses => {
-                    body["text"]["format"] = json!({"type":"json_schema","name":"llm_result","strict":true,"schema":schema})
-                }
-                Protocol::AnthropicMessages => {}
-            }
-        }
+        messages.extend(input.map(user));
+
         for attempt in 1..=2 {
-            let reply =
-                provider.complete_body(body.clone(), RequestMode::Query, &mut |_| {}, cancel)?;
+            if !codex && let Message::User { content, .. } = &mut messages[1] {
+                for instruction in instructions.drain(..) {
+                    content.push_str("\n\n");
+                    content.push_str(&instruction);
+                }
+            }
+            let mut body = provider.body_for(&messages, RequestMode::Query)?;
+            body["prompt_cache_key"] = json!(self.wire.cache_key);
+            if let Some(schema) = &args.schema {
+                match self.wire.protocol {
+                    Protocol::ChatCompletions => {
+                        body["response_format"] = json!({"type":"json_object"})
+                    }
+                    Protocol::Responses => {
+                        body["text"]["format"] = json!({"type":"json_schema","name":"result","strict":true,"schema":schema});
+                        if codex {
+                            // The system message may itself be a leading developer item.
+                            let items = body["input"]
+                                .as_array_mut()
+                                .context("missing Responses input")?;
+                            let pos = items.len() - usize::from(has_input);
+                            items.splice(
+                                pos..pos,
+                                instructions
+                                    .iter()
+                                    .map(|content| json!({"role":"developer","content":content})),
+                            );
+                        }
+                    }
+                    Protocol::AnthropicMessages => {}
+                }
+            }
+            let reply = provider.complete_body(body, RequestMode::Query, &mut |_| {}, cancel)?;
             usage.add(&QueryUsage {
                 prompt_tokens: reply.usage.prompt_tokens,
                 completion_tokens: reply.usage.completion_tokens,
@@ -431,8 +444,25 @@ impl IsolatedQuery {
             let data = if args.schema.is_some() {
                 match serde_json::from_str::<Value>(&text) {
                     Ok(data) => data,
-                    Err(_) if attempt == 1 => continue,
-                    Err(_) => bail!("llm invalid JSON after 2 attempts"),
+                    Err(error) => {
+                        let kind = if error.is_eof() {
+                            "UnexpectedEndOfInput"
+                        } else {
+                            "SyntaxError"
+                        };
+                        if attempt == 1 {
+                            instructions.push(format!("JSON parsing failed: {kind}. Return only valid JSON matching the schema."));
+                            continue;
+                        }
+                        // Mask before clipping: a credential may straddle byte 512.
+                        let masked = protocols::redact_credentials(&text, &provider);
+                        let end = masked.floor_char_boundary(512);
+                        let suffix = if end < masked.len() { "…" } else { "" };
+                        bail!(
+                            "llm invalid JSON after 2 attempts ({kind}); raw output: {}{suffix}",
+                            &masked[..end]
+                        );
+                    }
                 }
             } else {
                 Value::Null
