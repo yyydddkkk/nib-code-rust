@@ -3,9 +3,11 @@ mod diff;
 pub mod inspection;
 mod path;
 mod read;
+mod view;
 pub use diff::Change;
 pub use path::WorkspacePaths;
 pub use read::{Page, ReadOptions};
+pub use view::PreparedView;
 
 use crate::tools::undo::UndoTurn;
 use anyhow::{Result, bail, ensure};
