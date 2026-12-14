@@ -258,16 +258,7 @@ impl Capabilities for FileHost {
                     let id = if let Some(reuse) = reuse {
                         match jobs.submit_agent_reuse(&reuse, job) {
                             Ok(id) => id,
-                            // Jobs has no typed reservation errors. Only translate
-                            // contention; never mask journal or worker failures.
-                            Err(e)
-                                if resume
-                                    && matches!(
-                                        e.to_string().as_str(),
-                                        "agent is already active"
-                                            | "wait for the previous agent result before reuse"
-                                    ) =>
-                            {
+                            Err(e) if resume && e.is::<crate::background::AgentBusy>() => {
                                 return Ok(unavailable(&reuse));
                             }
                             Err(e) => return Err(e),

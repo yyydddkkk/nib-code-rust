@@ -28,6 +28,18 @@ fn ids(batch: &Batch) -> Vec<&str> {
 }
 
 #[test]
+fn only_busy_agent_reservations_are_contention() {
+    let mut b = book();
+    let id = register_running(&mut b, Kind::Agent, false);
+    assert!(b.register_agent_reuse(&id).unwrap_err().is::<AgentBusy>());
+    b.finish(&id, Status::Done, "done", None).unwrap();
+    assert!(b.register_agent_reuse(&id).unwrap_err().is::<AgentBusy>());
+    assert!(!b.register_agent_reuse("a2").unwrap_err().is::<AgentBusy>());
+    commit(&mut b, Via::Insert, &[], false, 0);
+    assert_eq!(b.register_agent_reuse(&id).unwrap().id, id);
+}
+
+#[test]
 fn separate_counters_and_concurrency() {
     let mut b = book();
     let a1 = register_running(&mut b, Kind::Agent, false);

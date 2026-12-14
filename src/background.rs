@@ -270,6 +270,18 @@ impl Stop {
     }
 }
 
+/// Only contention is a recoverable reservation failure for a resumed agent.
+#[derive(Debug)]
+pub(crate) struct AgentBusy(&'static str);
+
+impl std::fmt::Display for AgentBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for AgentBusy {}
+
 enum InboxItem {
     Completion(Completion),
     User(String),
@@ -383,11 +395,11 @@ impl TaskBook {
         ensure!(number > 0 && number <= self.ids.agent, "unknown agent id");
         ensure!(
             !self.status(id).is_some_and(Status::active),
-            "agent is already active"
+            AgentBusy("agent is already active")
         );
         ensure!(
             !self.queued().any(|c| c.event.id == id),
-            "wait for the previous agent result before reuse"
+            AgentBusy("wait for the previous agent result before reuse")
         );
         ensure!(
             self.tasks.contains_key(id)
