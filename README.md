@@ -1,6 +1,6 @@
 # nib (Rust)
 
-An independent Rust implementation of nib. The initial six parallel migration branches are integrated; behavioral parity with Zig is not yet established.
+An independent Rust implementation of nib. Behavioral parity with Zig is not yet established. See the [migration audit and follow-up work](migration/wave16/README.md).
 
 ```sh
 cargo build --locked
@@ -22,10 +22,10 @@ Sessions append completed Steps to JSONL under `$NIB_HOME/sessions`. During migr
 ## Architecture
 
 - `provider.rs` and `provider/`: Chat Completions, Responses, Anthropic Messages and Codex SSE/WebSocket protocol implementations, bounded responses, a reusable Hyper HTTP/1 client (rustls, Hickory DNS) on a current-thread Tokio runtime, deadline monitoring and retry/cancellation.
-- `session.rs` and `session/`: Session owns its history, frozen instructions and append-only log. A Turn repeats model Steps until a final answer or Step cap (prototype default 16, `NIB_MAX_STEPS` override). Completed Run results go back to the model with their original call IDs. Context compaction requests a bounded summary without tools.
-- `sandbox.rs` and `sandbox/`: fresh QuickJS runtime per Run (rquickjs), with top-level await, console output, expression results, cancellation, and separate owned Run records and presentation previews. No filesystem, process, or network host bindings. The current prototype limits JS execution to one second and 32 MiB of engine allocations; the default display budget is 32 KiB. `js --record <code>` emits an in-memory diagnostic record. See the [runtime handoff](src/sandbox/README.md) for integration gaps.
+- `session.rs` and `session/`: Session owns its history, frozen instructions and append-only log. A Turn repeats model Steps until a final answer or an explicitly configured Step cap (`NIB_MAX_STEPS`). Completed Run results go back to the model with their original call IDs. Context compaction requests a bounded summary without tools.
+- `sandbox.rs` and `sandbox/`: fresh QuickJS runtime per Run (rquickjs), with top-level await, console output, expression results, cancellation, and separate owned Run records and presentation previews. Standalone `js` has no host tools; Session Runs receive explicit capabilities. The default display budget is 32 KiB. `js --record <code>` emits an in-memory diagnostic record. See the [runtime handoff](src/sandbox/README.md) for integration gaps.
 - `config.rs`, `config/`, `auth.rs`, and `auth/`: provider catalogs, resolved settings, credential stores and loopback-only mock OAuth.
-- `tools/`: independent authorized-workspace file service, search and undo history; not yet bound to the model's Run runtime.
+- `tools/`: authorized-workspace file service, search, undo and image viewing. In a Session, `await tools.view({path:"shot.png"})` returns metadata and attaches the image to the Run result for a vision-capable model. Image bytes are stored separately from JSONL. HTML rendering and the MCP catalog are offline components, not live fetch or MCP dispatch.
 - `tui.rs` and `tui/`: event-driven terminal interface with input editing, transcript rendering, and native terminal recovery.
 - `main.rs`: line interface, TUI adapter, `ask`, standalone `js`, and the minimal config/auth CLI adapter.
 

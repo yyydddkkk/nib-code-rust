@@ -21,6 +21,8 @@ use std::{
 
 struct FileHost {
     run: RunFiles,
+    view: Option<ViewAccess>,
+    images: Mutex<Vec<crate::image::Image>>,
     stop: Arc<AtomicBool>,
     undo: Option<Arc<Mutex<UndoTurn>>>,
     local_process_home: Option<PathBuf>,
@@ -33,7 +35,12 @@ struct FileHost {
     names: Vec<&'static str>,
 }
 pub(super) const FILE_NAMES: &[&str] = &["read", "write", "edit", "glob", "grep", "sleep"];
-pub(super) fn capability_names(process: bool, background: bool, query: bool) -> Vec<&'static str> {
+pub(super) fn capability_names(
+    process: bool,
+    background: bool,
+    query: bool,
+    view: bool,
+) -> Vec<&'static str> {
     let mut names = FILE_NAMES.to_vec();
     if process {
         names.push("bash");
@@ -43,6 +50,9 @@ pub(super) fn capability_names(process: bool, background: bool, query: bool) -> 
     }
     if background {
         names.extend(["wait", "stop"]);
+    }
+    if view {
+        names.push("view");
     }
     names
 }
@@ -348,6 +358,22 @@ impl Capabilities for FileHost {
                     }
                     result
                 }
+                "view" if self.view.is_some() => {
+                    let access = self.view.as_ref().unwrap();
+                    // A Run can issue views concurrently. Keep the limit check,
+                    // preparation and ownership transfer in one critical section.
+                    let mut images = self.images.lock().unwrap();
+                    if images.len() >= crate::image::MAX_PER_RUN {
+                        json!({"ok": false, "error":format!("at most {} images per Run", crate::image::MAX_PER_RUN)})
+                    } else {
+                        let view = run.prepare_view(&args, access.vision, &access.directory)?;
+                        let metadata = view.metadata();
+                        if let crate::tools::files::PreparedView::Ready(image) = view {
+                            images.push(image);
+                        }
+                        metadata
+                    }
+                }
                 "read" => {
                     let args: ReadArgs = serde_json::from_value(args)?;
                     json!(run.read(&args.path, args.options)?)
@@ -392,7 +418,13 @@ impl Capabilities for FileHost {
     }
 }
 
+pub struct ViewAccess {
+    pub directory: PathBuf,
+    pub vision: bool,
+}
+
 pub struct RunAccess {
+    pub view: Option<ViewAccess>,
     pub output_directory: Option<PathBuf>,
     pub local_process_home: Option<PathBuf>,
     pub local_rust_toolchain: Option<PathBuf>,
@@ -402,6 +434,7 @@ pub struct RunAccess {
 }
 
 pub struct FileRun {
+    pub images: Vec<crate::image::Image>,
     pub record: RunRecord,
     pub changes: Vec<Change>,
     pub query_usage: crate::background::QueryUsage,
@@ -425,9 +458,12 @@ pub fn run_files(
         access.local_process_home.is_some(),
         access.jobs.is_some() && (access.local_process_home.is_some() || access.query.is_some()),
         access.query.is_some(),
+        access.view.is_some(),
     );
     let capabilities = Arc::new(FileHost {
         run: scope,
+        view: access.view,
+        images: Default::default(),
         stop,
         undo,
         local_process_home: access.local_process_home,
@@ -451,7 +487,9 @@ pub fn run_files(
     let changes = capabilities.run.take_changes();
     let query_usage = capabilities.query_usage.lock().unwrap().clone();
     let query_calls = capabilities.query_calls.load(Ordering::Relaxed) as u64;
+    let images = std::mem::take(&mut *capabilities.images.lock().unwrap());
     Ok(FileRun {
+        images,
         record,
         changes,
         query_usage,

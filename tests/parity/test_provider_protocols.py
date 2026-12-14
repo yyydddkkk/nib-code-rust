@@ -2,9 +2,9 @@
 
 Based on pinned tests/test_providers.py, test_codex.py and
 test_codex_websocket.py. All keys, opaque continuations and server IDs are
-synthetic; Run fixtures evaluate pure arithmetic only.
+synthetic; the WebSocket view fixture uses a temporary workspace PNG.
 Includes durable multi-protocol resume with synthetic stored credentials.
-Real login/refresh, child inheritance, images and TUI remain outside this gate.
+Real login/refresh, child inheritance, user images and TUI remain outside this gate.
 """
 import base64
 import hashlib
@@ -336,7 +336,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             item["item"]["content"][0]["text"]=text
                 elif mock.mode == "stale" and count == 1:
                     events = responses(True, True)
-                elif mock.mode == "previous-missing" and count == 2:
+                elif mock.mode == "view-replay" and count <= 2:
+                    events = responses(True, mock.custom, f"call_{count}", mock.step_codes[count - 1])
+                    events[-1]["response"]["id"] = f"r{count}"
+                elif (mock.mode == "previous-missing" and count == 2) or (mock.mode == "view-replay" and count == 3):
                     events = [event("error", code="previous_response_not_found", message="missing cache")]
                 elif (mock.mode=="previous-full" and count==1) or (mock.mode=="previous-visible" and count==2):
                     events = [event("error",code="previous_response_not_found",message="missing cache")]
@@ -846,6 +849,40 @@ class Protocols(unittest.TestCase):
             self.assertEqual(last["transport"],"websocket")
         finally:
             terminal.close()
+
+    def test_websocket_view_incremental_and_full_replay(self):
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        for custom in (True, False):
+            with self.subTest(custom=custom):
+                mock, cwd, env = self.setup_mock("codex", "view-replay", custom, "websocket", None)
+                workspace = Path(cwd) / "workspace"
+                workspace.mkdir()
+                (workspace / "pixel.png").write_bytes(base64.b64decode(png))
+                mock.step_codes = ['await tools.view({path:"pixel.png"})', CODE]
+                result = subprocess.run([str(BIN), "ask", "--json", "view pixel.png"],
+                                        env=env, cwd=workspace, capture_output=True, text=True, timeout=35)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(mock.errors, mock.errors)
+                self.assertEqual(mock.posts, [])
+                self.assertEqual(len(mock.handshakes), 1)
+                initial, viewed, next_step, replay = mock.frames
+                self.assertEqual(viewed["previous_response_id"], "r1")
+                image_result, = viewed["input"]
+                kind = "custom_tool_call_output" if custom else "function_call_output"
+                self.assertEqual(image_result["type"], kind)
+                self.assertEqual(image_result["call_id"], "call_1")
+                text, image = image_result["output"]
+                self.assertEqual(text["type"], "input_text")
+                self.assertEqual(image["type"], "input_image")
+                self.assertEqual(image["image_url"], "data:image/png;base64," + png)
+                self.assertEqual(next_step["previous_response_id"], "r2")
+                arithmetic, = next_step["input"]
+                self.assertEqual(arithmetic["call_id"], "call_2")
+                self.assertIn("42", arithmetic["output"])
+                self.assertNotIn("previous_response_id", replay)
+                self.assertEqual(replay["input"][:len(initial["input"])], initial["input"])
+                self.assertEqual([m for m in replay["input"] if m.get("type") == kind],
+                                 [image_result, arithmetic])
 
     def test_websocket_previous_missing_and_stale(self):
         mock,events = self.execute("codex",custom=True,transport="websocket",mode="previous-missing")

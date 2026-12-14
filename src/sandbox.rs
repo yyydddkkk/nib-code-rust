@@ -1,7 +1,7 @@
 pub mod benchmark;
 mod diagnostics;
 mod file_host;
-pub use file_host::{FileRun, RunAccess, completion_summary, run_files};
+pub use file_host::{FileRun, RunAccess, ViewAccess, completion_summary, run_files};
 mod output;
 pub mod record;
 pub(crate) mod redaction;
@@ -162,6 +162,8 @@ pub struct RunRecord {
     background_tools: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     llm_tools: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    view_tools: bool,
 }
 
 // Exact pure computation result, independent of the preview and timing.
@@ -182,6 +184,8 @@ pub struct PureResult {
     pub background_tools: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub llm_tools: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view_tools: bool,
 }
 
 impl RunRecord {
@@ -205,6 +209,7 @@ impl RunRecord {
             process_tools: false,
             background_tools: false,
             llm_tools: false,
+            view_tools: false,
         }
     }
     pub fn llm_tools(&self) -> bool {
@@ -363,6 +368,7 @@ impl RunRecord {
             process_tools: self.process_tools,
             background_tools: self.background_tools,
             llm_tools: self.llm_tools,
+            view_tools: self.view_tools,
         })
     }
 
@@ -724,10 +730,7 @@ pub fn replay(
     code: &str,
     start_ms: i64,
     legacy_diagnostics: bool,
-    file_tools: bool,
-    process_tools: bool,
-    background_tools: bool,
-    llm_tools: bool,
+    recorded: &PureResult,
 ) -> (RunRecord, bool, bool) {
     let clock = ReplayClock {
         start_ms,
@@ -738,9 +741,14 @@ pub fn replay(
         code,
         Arc::new(AtomicBool::new(false)),
         Limits::default(),
-        if file_tools {
+        if recorded.file_tools {
             Arc::new(VirtualFileNames {
-                names: file_host::capability_names(process_tools, background_tools, llm_tools),
+                names: file_host::capability_names(
+                    recorded.process_tools,
+                    recorded.background_tools,
+                    recorded.llm_tools,
+                    recorded.view_tools,
+                ),
             })
         } else {
             Arc::new(NoCapabilities)
@@ -773,6 +781,7 @@ fn run_inner(
     let process_tools = capabilities.names().contains(&"bash");
     let background_tools = capabilities.names().contains(&"wait");
     let llm_tools = capabilities.names().contains(&"llm");
+    let view_tools = capabilities.names().contains(&"view");
     let budget = Budget::new(started, limits.time, cancel.clone());
     let console = Rc::new(RefCell::new(Capture::default()));
     let calls = Rc::new(RefCell::new(CallRecords::default()));
@@ -828,6 +837,7 @@ fn run_inner(
         process_tools,
         background_tools,
         llm_tools,
+        view_tools,
     }
 }
 

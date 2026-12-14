@@ -136,7 +136,7 @@ impl AsyncWrite for Observed {
     }
 }
 
-// Keep multipart user history comparable without retaining the data URLs
+// Keep multipart user messages and tool outputs comparable without retaining the data URLs
 // on an idle socket. Fingerprint the entire ordered item, including text
 // and placeholders; the actual input remains available for a full retry.
 #[derive(Clone, Debug, PartialEq)]
@@ -153,7 +153,12 @@ impl PrefixItem {
     }
 
     fn new(item: &Value) -> Self {
-        if item["role"] == "user" && item["content"].is_array() {
+        let multipart_tool = item["output"].is_array()
+            && matches!(
+                item["type"].as_str(),
+                Some("custom_tool_call_output" | "function_call_output")
+            );
+        if multipart_tool || (item["role"] == "user" && item["content"].is_array()) {
             Self::Multipart(Self::fingerprint(item))
         } else {
             Self::Plain(item.clone())
@@ -224,6 +229,61 @@ fn multipart_prefix_requires_same_text_pixels_and_order() {
     item["content"].as_array_mut().unwrap().swap(1, 2);
     item["content"][1] = json!({"type":"input_text","text":"[image unavailable]"});
     assert_ne!(saved, PrefixItem::new(&item));
+}
+
+#[cfg(test)]
+#[test]
+fn multipart_tool_prefix_requires_exact_call_and_ordered_parts() {
+    for kind in ["custom_tool_call_output", "function_call_output"] {
+        let item = json!({"type":kind,"call_id":"call_1","output":[
+            {"type":"input_text","text":"viewed"},
+            {"type":"input_image","image_url":"data:image/png;base64,AAAA"},
+            {"type":"input_image","image_url":"data:image/png;base64,BBBB"}
+        ]});
+        let saved = PrefixItem::new(&item);
+        assert!(matches!(saved, PrefixItem::Multipart(_)));
+        let prev = Previous {
+            id: "r".into(),
+            properties: json!({"model":"m"}),
+            prefix: vec![saved],
+        };
+        let matches = |output: &Value| {
+            let next = json!({"role":"user","content":"next"});
+            prev.matches(
+                &prev.properties,
+                &[PrefixItem::new(output), PrefixItem::new(&next)],
+            )
+        };
+        assert!(matches(&item));
+        for (pointer, replacement) in [
+            ("/call_id", json!("call_2")),
+            (
+                "/type",
+                json!(if kind == "custom_tool_call_output" {
+                    "function_call_output"
+                } else {
+                    "custom_tool_call_output"
+                }),
+            ),
+            ("/output/0/text", json!("changed")),
+            ("/output/1/image_url", json!("data:image/png;base64,CCCC")),
+            (
+                "/output/1",
+                json!({"type":"input_text","text":"[image unavailable]"}),
+            ),
+        ] {
+            let mut changed = item.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            assert!(!matches(&changed), "{kind} {pointer}");
+        }
+        let mut reordered = item.clone();
+        reordered["output"].as_array_mut().unwrap().swap(1, 2);
+        assert!(!matches(&reordered));
+
+        let plain = json!({"type":kind,"call_id":"call_1","output":"viewed"});
+        assert!(!matches(&plain));
+        assert_eq!(PrefixItem::new(&plain), PrefixItem::Plain(plain));
+    }
 }
 
 pub(super) struct SessionSocket {

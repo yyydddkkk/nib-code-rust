@@ -130,10 +130,7 @@ fn replay_one(run: Option<&Run>, rec: &Recording, script: Option<&str>, outputs:
             script.unwrap_or(&run.code),
             rec.start,
             rec.policy != 3,
-            pure.result.file_tools,
-            pure.result.process_tools,
-            pure.result.background_tools,
-            pure.result.llm_tools,
+            &pure.result,
         );
         report.uses_time = time;
         report.uses_random = random;

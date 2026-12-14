@@ -1374,7 +1374,7 @@ impl<P: Provider> Session<P> {
                 if let Some(recorder) = &run_recorder {
                     recorder.borrow_mut().begin(step, index);
                 }
-                let (mut result, owned, changes) =
+                let (mut result, owned, changes, images) =
                     if let (Ok(run), Some(workspace)) = (&resolved, &self.workspace) {
                         let output_directory = self
                             .log
@@ -1390,6 +1390,10 @@ impl<P: Provider> Session<P> {
                             run_recorder.clone(),
                             sandbox::RunAccess {
                                 output_directory,
+                                view: self.log.as_ref().map(|log| sandbox::ViewAccess {
+                                    directory: log.image_directory(),
+                                    vision: self.provider.supports_images(),
+                                }),
                                 local_process_home: self
                                     .user_home
                                     .clone()
@@ -1423,7 +1427,7 @@ impl<P: Provider> Session<P> {
                             .expect("unreferenced preview");
                         query_usage.add(&files.query_usage);
                         query_calls += files.query_calls;
-                        (preview, Some(files.record), files.changes)
+                        (preview, Some(files.record), files.changes, files.images)
                     } else {
                         let (result, owned) = execute(
                             resolved
@@ -1433,7 +1437,7 @@ impl<P: Provider> Session<P> {
                             cancel.clone(),
                             self.run_output_bytes,
                         );
-                        (result, owned, Vec::new())
+                        (result, owned, Vec::new(), Vec::new())
                     };
                 self.background_events(on_event)?;
                 let hook_payload = if self.hooks.after_edit_pending(changes.len(), false) {
@@ -1582,18 +1586,7 @@ impl<P: Provider> Session<P> {
                                 .as_ref()
                                 .ok_or_else(|| anyhow::anyhow!("missing call recorder"))?;
                             let mut recorder = recorder.borrow_mut();
-                            recorder.finish_with_identity(
-                                owned.created_calls(),
-                                owned.end(),
-                                start_ms,
-                                self.run_output_bytes,
-                                Some(id),
-                                (
-                                    owned.process_tools(),
-                                    owned.background_tools(),
-                                    owned.llm_tools(),
-                                ),
-                            );
+                            recorder.finish_run(&owned, start_ms, self.run_output_bytes, id);
                             ensure!(
                                 recorder.enabled()
                                     && recorded.len().saturating_add(recorder.rows().len())
@@ -1630,8 +1623,11 @@ impl<P: Provider> Session<P> {
                 run_ms += ms;
                 tool_bytes += run_tool_bytes;
                 output_bytes += bytes;
-                output_tokens = output_tokens.saturating_add(bytes / 3 + 1);
+                output_tokens = output_tokens
+                    .saturating_add(bytes / 3 + 1)
+                    .saturating_add(images.len() as u64 * nib::image::ESTIMATED_TOKENS);
                 tools.push(Message::Tool {
+                    images,
                     tool_call_id: call.id.clone(),
                     content,
                 });
@@ -1987,7 +1983,7 @@ mod tests {
         .unwrap();
         assert_eq!(answer, "42");
         assert!(
-            matches!(&session.messages[3], Message::Tool { tool_call_id, content } if tool_call_id == "r1" && content.contains("42"))
+            matches!(&session.messages[3], Message::Tool { tool_call_id, content, .. } if tool_call_id == "r1" && content.contains("42"))
         );
         turn(&mut session, "again", |_| unreachable!()).unwrap();
         assert_eq!(session.messages.len(), 7);
@@ -2240,6 +2236,7 @@ mod tests {
             answer(&"older".repeat(3000)).message,
             call("c").message,
             Message::Tool {
+                images: vec![],
                 tool_call_id: "c".into(),
                 content: format!("{}MIDDLE-NEEDLE{}", "界".repeat(1600), "尾".repeat(1600)),
             },
@@ -2286,6 +2283,7 @@ mod tests {
         let Message::Tool {
             content,
             tool_call_id,
+            ..
         } = session.messages.last().unwrap()
         else {
             panic!("lost Run group")

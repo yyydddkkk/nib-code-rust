@@ -42,6 +42,7 @@ class UserImages(unittest.TestCase):
         self.source.write_bytes(self.data)
         self.encoded = base64.b64encode(self.data).decode()
         self.requests = []
+        self.first_reply = None
         self.protocol = "chat_completions"
         test = self
 
@@ -52,7 +53,9 @@ class UserImages(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 test.requests.append((self.path, body))
-                if test.protocol == "chat_completions":
+                if len(test.requests) == 1 and test.first_reply is not None:
+                    media, data = test.first_reply
+                elif test.protocol == "chat_completions":
                     data = json.dumps({"choices": [{"message": {"role": "assistant", "content": "mock answer"},
                                                     "finish_reason": "stop"}]}).encode()
                     media = "application/json"
@@ -127,6 +130,177 @@ class UserImages(unittest.TestCase):
         rows = [json.loads(line) for line in log.read_text().splitlines()]
         ref = next(m["images"][0] for row in rows for m in row["messages"] if m["role"] == "user")
         return log, rows, ref
+
+    def run_view(self, provider):
+        # Only the first request gets a Run. Follow-ups and resumed sessions
+        # must obtain their pixels from the tool result, not another view.
+        code = f"console.log(await tools.view({{path: {json.dumps(str(self.source))}}}));"
+        if provider != "site":
+            self.env.update(NIB_PROVIDER=provider, NIB_BASE_URL=f"http://127.0.0.1:{self.server.server_port}")
+            self.env[provider.upper() + "_API_KEY"] = KEY
+        if provider in ("site", "deepseek"):
+            codes = [code, "6 * 7"] if provider == "site" else [code]
+            calls = [{"id": f"call_{i}", "type": "function",
+                      "function": {"name": "run", "arguments": json.dumps({"code": script})}}
+                     for i, script in enumerate(codes, 1)]
+            reply = {"choices": [{"message": {"role": "assistant", "tool_calls": calls},
+                                  "finish_reason": "tool_calls"}]}
+            self.first_reply = "application/json", json.dumps(reply).encode()
+            endpoint = "/chat/completions"
+        else:
+            if provider == "anthropic":
+                self.protocol = "anthropic_messages"
+                endpoint = "/v1/messages"
+                stream = messages(True)
+                # Retain the fixture's signed thinking and fragmented tool input.
+                first, second = [e["delta"] for e in stream if "partial_json" in e.get("delta", {})]
+                args = json.dumps({"code": code})
+                first["partial_json"], second["partial_json"] = args[:9], args[9:]
+            else:
+                self.protocol = "responses"
+                endpoint = "/responses"
+                stream = responses(True, custom=provider == "openai", code=code)
+            self.first_reply = "text/event-stream", b"".join(
+                ("data: " + json.dumps(e) + "\n\n").encode() for e in stream)
+
+        events = self.ask("view it")
+        self.assertEqual([path for path, _ in self.requests], [endpoint, endpoint])
+        self.assertNotIn(self.encoded, json.dumps(self.requests[0]))
+        self.assertNotIn(self.encoded, json.dumps(events))
+        log = self.log(events)
+        history = log.read_text()
+        self.assertNotIn(self.encoded, history)
+        self.assertNotIn("data:image/", history)
+        rows = [json.loads(line) for line in history.splitlines()]
+        tool = next(m for row in rows for m in row["messages"] if m.get("tool_call_id") == "call_1")
+        self.assertEqual(tool["role"], "tool")
+        request = self.requests[1][1]
+        if provider == "deepseek":
+            self.assertFalse(tool.get("images"))
+            self.assertFalse(list(log.with_suffix(".images").glob("*")))
+        else:
+            self.assertEqual(json.dumps(request).count(self.encoded), 1)
+            ref, = tool["images"]
+            self.assertEqual((ref["media_type"], ref["width"], ref["height"], ref["bytes"]),
+                             ("image/png", 1, 1, len(self.data)))
+            stored, = log.with_suffix(".images").iterdir()
+            self.assertEqual(Path(ref["path"]), stored)
+            self.assertEqual(stored.read_bytes(), self.data)
+            self.assertEqual(stored.stat().st_mode & 0o777, 0o600)
+        return request, log
+
+    def assert_view_metadata(self, text):
+        self.assertIsInstance(text, str)
+        self.assertEqual(json.loads(text.splitlines()[0]), {
+            "ok": True, "path": str(self.source), "width": 1, "height": 1, "bytes": len(self.data)})
+
+    def test_view_chat_groups_sibling_results_before_image(self):
+        request, _ = self.run_view("site")
+        assistant, viewed, sibling, follow = request["messages"][-4:]
+        self.assertEqual(assistant["role"], "assistant")
+        self.assertEqual([c["id"] for c in assistant["tool_calls"]], ["call_1", "call_2"])
+        self.assertEqual([(m["role"], m["tool_call_id"]) for m in (viewed, sibling)],
+                         [("tool", "call_1"), ("tool", "call_2")])
+        self.assert_view_metadata(viewed["content"])
+        self.assertIsInstance(sibling["content"], str)
+        self.assertIn("42", sibling["content"])
+        self.assertEqual(follow["role"], "user")
+        self.assertEqual(follow["content"][-1], self.image_part())
+
+    def test_concurrent_view_limit_and_metadata_only_offline_replay(self):
+        self.env["NIB_RECORD"] = "on"
+        code = """
+            const results = await Promise.all(Array.from({length: 6}, () =>
+                tools.view({path:"synthetic shot.png"})));
+            console.log(results.filter(r => r.ok).length,
+                        results.filter(r => r.error === 'at most 4 images per Run').length)
+        """
+        calls = [{"id": "batch", "type": "function",
+                  "function": {"name": "run", "arguments": json.dumps({"code": code})}}]
+        reply = {"choices": [{"message": {"role": "assistant", "tool_calls": calls},
+                              "finish_reason": "tool_calls"}]}
+        self.first_reply = "application/json", json.dumps(reply).encode()
+        events = self.ask("batch")
+        self.assertEqual(next(e["run_end"]["output"] for e in events if "run_end" in e), "4 2")
+        self.assertEqual(json.dumps(self.requests[-1]).count(self.encoded), 4)
+        log = self.log(events)
+        rows = list(map(json.loads, log.read_text().splitlines()))
+        tool, = [m for row in rows for m in row["messages"] if m["role"] == "tool"]
+        self.assertEqual(len(tool["images"]), 4)
+        sidecar = log.with_suffix(".calls.jsonl").read_text()
+        self.assertNotIn(self.encoded, sidecar)
+        self.assertTrue(json.loads(sidecar.splitlines()[-1])["meta"]["rust_view_tools"])
+        stored, = log.with_suffix(".images").iterdir()
+        stored.unlink()
+        self.source.unlink()
+        replay = subprocess.run([str(BIN), "replay", log.stem, "--all", "--json"],
+                                cwd=self.workspace, env=self.env, capture_output=True,
+                                text=True, timeout=10)
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        report = json.loads(replay.stdout)
+        self.assertEqual((report["total"], report["matched"]), (1, 1), report)
+        self.assertFalse(stored.exists())
+        self.assertEqual(len(self.requests), 2)
+
+    def test_view_openai_responses_tool_output_array(self):
+        request, _ = self.run_view("openai")
+        result = request["input"][-1]
+        self.assertEqual((result["type"], result["call_id"]), ("custom_tool_call_output", "call_1"))
+        text, image = result["output"]
+        self.assertEqual(text["type"], "input_text")
+        self.assert_view_metadata(text["text"])
+        self.assertEqual(image, self.image_part())
+
+    def test_view_xai_responses_user_follow_up(self):
+        request, _ = self.run_view("xai")
+        result, follow = request["input"][-2:]
+        self.assertEqual((result["type"], result["call_id"]), ("function_call_output", "call_1"))
+        self.assert_view_metadata(result["output"])
+        self.assertEqual(follow["role"], "user")
+        self.assertEqual(follow["content"][1], self.image_part())
+
+    def test_view_anthropic_nested_result_and_resume(self):
+        request, log = self.run_view("anthropic")
+        user = request["messages"][-1]
+        self.assertEqual(user["role"], "user")
+        result, = user["content"]
+        self.assertEqual((result["type"], result["tool_use_id"]), ("tool_result", "call_1"))
+        self.assertEqual(result["cache_control"], {"type": "ephemeral"})
+        text, image = result["content"]
+        self.assertEqual(text["type"], "text")
+        self.assert_view_metadata(text["text"])
+        self.assertEqual(image, self.image_part())
+
+        def resume():
+            before = len(self.requests)
+            events = self.ask("--resume", log.stem, "again")
+            self.assertEqual(len(self.requests), before + 1)
+            self.assertNotIn(self.encoded, json.dumps(events))
+            self.assertNotIn(self.encoded, log.read_text())
+            body = self.requests[before][1]
+            nested, = [block for m in body["messages"] if m["role"] == "user"
+                       for block in m["content"] if block["type"] == "tool_result"]
+            self.assertEqual(nested["tool_use_id"], "call_1")
+            return body, nested["content"]
+
+        self.source.unlink()
+        _, restored = resume()
+        self.assertEqual(restored, [text, image])
+        stored, = log.with_suffix(".images").iterdir()
+        stored.unlink()
+        body, missing = resume()
+        self.assertNotIn(self.encoded, json.dumps(body))
+        self.assertEqual(missing, [text, {"type": "text", "text": f"[image {self.source} unavailable: file is gone]"}])
+
+    def test_view_without_vision_returns_refusal_not_pixels(self):
+        request, _ = self.run_view("deepseek")
+        self.assertNotIn(self.encoded, json.dumps(request))
+        self.assertNotIn("image_url", json.dumps(request["messages"]))
+        result = request["messages"][-1]
+        self.assertEqual((result["role"], result["tool_call_id"]), ("tool", "call_1"))
+        refusal = json.loads(result["content"].splitlines()[0])
+        self.assertFalse(refusal["ok"])
+        self.assertIn("does not support image input", refusal["error"])
 
     def test_wire_and_resume_all_protocols(self):
         for protocol, endpoint in (("chat_completions", "/chat/completions"),

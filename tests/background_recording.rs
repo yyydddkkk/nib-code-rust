@@ -80,6 +80,7 @@ impl Fixture {
             None,
             Some(self.recorder.clone()),
             RunAccess {
+                view: None,
                 output_directory: None,
                 local_process_home: None,
                 local_rust_toolchain: None,
@@ -94,18 +95,7 @@ impl Fixture {
         let calls = record.call_records(run);
         assert_eq!(calls.len(), names.len());
         let mut recorder = self.recorder.borrow_mut();
-        recorder.finish_with_identity(
-            record.created_calls(),
-            record.end(),
-            42,
-            32768,
-            Some("fixture"),
-            (
-                record.process_tools(),
-                record.background_tools(),
-                record.llm_tools(),
-            ),
-        );
+        recorder.finish_run(&record, 42, 32768, "fixture");
         assert!(recorder.enabled());
         let mut rows: Vec<Value> = std::str::from_utf8(recorder.rows())
             .unwrap()

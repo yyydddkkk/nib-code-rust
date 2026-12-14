@@ -15,7 +15,9 @@ impl ImageBudget {
         let count = messages
             .iter()
             .fold(0usize, |count, message| match message {
-                Message::User { images, .. } => count.saturating_add(images.len()),
+                Message::User { images, .. } | Message::Tool { images, .. } => {
+                    count.saturating_add(images.len())
+                }
                 _ => count,
             });
         Self {
@@ -25,12 +27,35 @@ impl ImageBudget {
     }
     pub(super) fn parts(&mut self, text: &str, images: &[Image], wire: Wire) -> Vec<Value> {
         let mut parts = vec![Part::Text(text.into()).wire(wire)];
-        for image in images {
-            let include = self.skip == 0;
-            self.skip = self.skip.saturating_sub(1);
-            parts.push(image.part(self.vision && include).wire(wire));
-        }
+        parts.extend(images.iter().map(|image| self.image(image, wire)));
         parts
+    }
+
+    fn image(&mut self, image: &Image, wire: Wire) -> Value {
+        let include = self.skip == 0;
+        self.skip = self.skip.saturating_sub(1);
+        image.part(self.vision && include).wire(wire)
+    }
+
+    // Hosts without multipart tool results need one synthetic user message
+    // after the whole tool group. Never insert it into Session history.
+    pub(super) fn follow_up(
+        &mut self,
+        pending: &mut Vec<Value>,
+        images: &[Image],
+        wire: Wire,
+        last: bool,
+    ) -> Option<Value> {
+        for image in images {
+            pending.push(Part::Text(format!("[tool result image: {}]", image.name)).wire(wire));
+            pending.push(self.image(image, wire));
+        }
+        if !last || pending.is_empty() {
+            return None;
+        }
+        let mut message = json!({"role":"user"});
+        message["content"] = Value::Array(std::mem::take(pending));
+        Some(message)
     }
 }
 
@@ -82,6 +107,7 @@ fn responses(
 ) -> Result<Value> {
     let summary_tokens = mode.summary_tokens();
     let mut input = Vec::new();
+    let mut pending_images = Vec::new();
     let mut budget = ImageBudget::new(messages, p.wire.vision);
     let developer = developer_system(p);
     let mut instructions = "You are a helpful assistant.";
@@ -168,9 +194,26 @@ fn responses(
             Message::Tool {
                 tool_call_id,
                 content,
+                images,
             } => {
                 let custom = messages[..i].iter().any(|m| matches!(m, Message::Assistant { tool_calls, .. } if tool_calls.iter().any(|c| c.id == *tool_call_id && c.kind == "custom")));
-                input.push(json!({"type":if custom {"custom_tool_call_output"} else {"function_call_output"}, "call_id":tool_call_id,"output":content}));
+                let mut item = json!({"type":if custom {"custom_tool_call_output"} else {"function_call_output"}, "call_id":tool_call_id});
+                let inline = matches!(p.wire.provider.as_str(), "codex" | "openai");
+                item["output"] = if inline && !images.is_empty() {
+                    Value::Array(budget.parts(content, images, Wire::Responses))
+                } else {
+                    json!(content)
+                };
+                input.push(item);
+                if !inline {
+                    let last = !matches!(messages.get(i + 1), Some(Message::Tool { .. }));
+                    input.extend(budget.follow_up(
+                        &mut pending_images,
+                        images,
+                        Wire::Responses,
+                        last,
+                    ));
+                }
             }
         }
     }
@@ -338,7 +381,16 @@ fn anthropic(
             Message::Tool {
                 tool_call_id,
                 content,
-            } => vec![json!({"type":"tool_result","tool_use_id":tool_call_id,"content":content})],
+                images,
+            } => {
+                let mut block = json!({"type":"tool_result","tool_use_id":tool_call_id});
+                block["content"] = if images.is_empty() {
+                    json!(content)
+                } else {
+                    Value::Array(budget.parts(content, images, Wire::Anthropic))
+                };
+                vec![block]
+            }
             Message::Assistant {
                 content,
                 tool_calls,

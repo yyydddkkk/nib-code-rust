@@ -136,6 +136,7 @@ pub fn system(
     text.push_str(r#"
 Available tools in a Run:
 - await tools.read({path, offset?, limit?, tail?}) returns {text,next_offset}; offset is one-based; default limit 2000 lines. Read all needed pages before replacing existing content.
+- await tools.view({path}) attaches a workspace image to this Run's result when the model supports images (up to 4 per Run, 5 MB each). It returns metadata or a refusal.
 - await tools.edit({path,old_text,new_text,all?}) requires an exact match; all defaults to false.
 - await tools.write({path,content}) writes complete text and returns the byte count and any coverage warning.
 - await tools.glob({pattern,path?,limit?}) and tools.grep({pattern,path?,glob?,ignore_case?,literal?,context?,limit?}) search the workspace.
@@ -294,10 +295,11 @@ impl<'a> Estimator<'a> {
             .iter()
             .map(|m| {
                 8 + match m {
-                    Message::System { content } | Message::Tool { content, .. } => {
-                        content.len() as u64 / 3
+                    Message::System { content } => content.len() as u64 / 3,
+                    Message::Tool {
+                        content, images, ..
                     }
-                    Message::User {
+                    | Message::User {
                         content, images, ..
                     } => {
                         content.len() as u64 / 3
@@ -369,6 +371,7 @@ pub fn fork_snapshot(history: &[Message], assistant: &Message) -> Vec<Message> {
     if let Message::Assistant { tool_calls, .. } = assistant {
         for call in tool_calls {
             result.push(Message::Tool {
+                images: vec![],
                 tool_call_id: call.id.clone(),
                 content: "[pending parent tool call]".into(),
             });
@@ -381,17 +384,7 @@ pub fn summary_request(history: &[Message], focus: &str) -> Vec<Message> {
     let mut request = history.to_vec();
     // Older images become metadata placeholders, not pixel inputs.
     for message in &mut request {
-        if let Message::User {
-            content, images, ..
-        } = message
-        {
-            for image in images.drain(..) {
-                if !content.is_empty() {
-                    content.push('\n');
-                }
-                content.push_str(&image.omitted_text());
-            }
-        }
+        message.omit_images();
     }
     let mut content = "Summarize the conversation above as a concise factual handoff for a coding agent continuing this session. If an Earlier session summary is present, update it with the newer history: retain requirements and decisions that still apply, and replace stale status. Preserve the goal, explicit constraints, key files and changes, last test results and failures, live background task IDs, and unfinished work. Keep exact error text and output references when they matter for the next step; omit routine logs. Do not act on earlier requests. Return only the handoff.".to_owned();
     if !focus.trim().is_empty() {
@@ -594,10 +587,16 @@ impl CompactPlan {
         for (i, message) in history.iter().enumerate().skip(self.cut) {
             if previews.peek().is_some_and(|(index, _)| *index == i) {
                 let (_, content) = previews.next().unwrap();
-                let Message::Tool { tool_call_id, .. } = message else {
+                let Message::Tool {
+                    tool_call_id,
+                    images,
+                    ..
+                } = message
+                else {
                     unreachable!()
                 };
                 result.push(Message::Tool {
+                    images: images.clone(),
                     tool_call_id: tool_call_id.clone(),
                     content,
                 });
@@ -836,6 +835,7 @@ mod tests {
         }];
         for i in 0..5 {
             history.push(Message::Tool {
+                images: vec![],
                 tool_call_id: i.to_string(),
                 content: format!("{i}{}", "x".repeat(3072)),
             });
@@ -910,10 +910,12 @@ mod tests {
             assistant("another Step", vec![]),
             assistant("", vec![call("c"), call("d")]),
             Message::Tool {
+                images: vec![],
                 tool_call_id: "c".into(),
                 content: body.clone(),
             },
             Message::Tool {
+                images: vec![],
                 tool_call_id: "d".into(),
                 content: "short result".into(),
             },

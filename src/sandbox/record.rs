@@ -207,24 +207,32 @@ impl Recorder {
         start_ms_epoch: u64,
         run_output_bytes: usize,
     ) {
-        self.finish_with_identity(
-            created,
-            end,
+        self.finish_row(created, end, start_ms_epoch, run_output_bytes, None)
+    }
+
+    pub fn finish_run(
+        &mut self,
+        record: &super::RunRecord,
+        start_ms_epoch: u64,
+        run_output_bytes: usize,
+        identity: &str,
+    ) {
+        self.finish_row(
+            record.created_calls(),
+            record.end(),
             start_ms_epoch,
             run_output_bytes,
-            None,
-            (false, false, false),
+            Some((identity, record)),
         )
     }
 
-    pub fn finish_with_identity(
+    fn finish_row(
         &mut self,
         created: usize,
         end: &super::End,
         start_ms_epoch: u64,
         run_output_bytes: usize,
-        identity: Option<&str>,
-        tool_flags: (bool, bool, bool),
+        native: Option<(&str, &super::RunRecord)>,
     ) {
         if !self.active {
             return;
@@ -233,16 +241,19 @@ impl Recorder {
             "start_ms_epoch":start_ms_epoch,"run_output_bytes":run_output_bytes,
             "output_policy":2,"end":end.as_str(),"incomplete":created!=self.seq || self.truncated
         }});
-        if let Some(identity) = identity {
+        if let Some((identity, record)) = native {
             row["meta"]["rust_recording_id"] = json!(identity);
             row["meta"]["output_policy"] = json!(3);
-            if tool_flags.0 {
+            if record.process_tools {
                 row["meta"]["rust_process_tools"] = json!(true);
             }
-            if tool_flags.1 {
+            if record.background_tools {
                 row["meta"]["rust_background_tools"] = json!(true);
             }
-            if tool_flags.2 {
+            if record.view_tools {
+                row["meta"]["rust_view_tools"] = json!(true);
+            }
+            if record.llm_tools {
                 row["meta"]["rust_llm_tools"] = json!(true);
             }
         }

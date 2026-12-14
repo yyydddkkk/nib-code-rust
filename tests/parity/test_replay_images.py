@@ -159,6 +159,47 @@ class Replay(unittest.TestCase):
             log.write(b'"}\n')
         self.command("--all", ok=False)
 
+    def native_host_fixture(self, code, expected, calls, **flags):
+        self.write([{"messages": [assistant(code), tool(expected)],
+                     "run_results": [{"tool_call_id": "r", "rust_recording_id": "host"}]}],
+                   [*calls, meta(rust_recording_id="host", output_policy=3, **flags)])
+
+    def test_native_view_replays_metadata_and_refusal_without_images(self):
+        image = {"ok": True, "path": "missing.png", "width": 640, "height": 480, "bytes": 924}
+        refusal = {"ok": False, "error": "the current model does not support image input"}
+        calls = [call(0, 1, "view", {"path": "missing.png"}, image),
+                 call(1, 0, "view", {"path": "other.gif"}, refusal)]
+        code = """const images = await Promise.all(["missing.png", "other.gif"].map(
+                    path => tools.view({path}).then(result => console.log(result))));
+                  undefined"""
+        expected = "\n".join(json.dumps(v, separators=(",", ":")) for v in (refusal, image))
+        self.native_host_fixture(code, expected, calls, rust_view_tools=True)
+        report = self.replay("--run", "1:0")
+        self.assertTrue(report["match"], report)
+        self.assertEqual(report["output"], expected)
+
+        script = self.root / "diagnose.js"
+        script.write_text('await tools.view({path:"missing.png"})')
+        diagnostic = self.replay("--run", "1:0", "--script", str(script))
+        self.assertIsNone(diagnostic["match"])
+        self.assertEqual(diagnostic["output"], "result: " + json.dumps(image, separators=(",", ":")))
+        for path in (self.root / "missing.png", self.root / "other.gif", self.sessions / (ID + ".images")):
+            self.assertFalse(path.exists())
+
+    def test_native_view_capability_without_view_calls(self):
+        code = 'await tools.sleep(0); console.log(typeof tools.view)'
+        for flags, expected in [({}, "undefined"), ({"rust_view_tools": False}, "undefined"),
+                                ({"rust_view_tools": True}, "function")]:
+            with self.subTest(flags=flags):
+                self.native_host_fixture(code, expected, [call(0, 0, "sleep", 0)], **flags)
+                report = self.replay("--run", "1:0")
+                self.assertTrue(report["match"], report)
+                self.assertEqual(report["output"], expected)
+
+        # Pinned non-native recordings always exposed view.
+        self.fixture(code, "function", [call(0, 0, "sleep", 0), meta()])
+        self.assertTrue(self.replay("--run", "1:0")["match"])
+
     def test_race_and_global_indices_without_effects(self):
         code = 'const a=tools.read({path:"sample",limit:1}).then(()=>console.log("first")); const b=tools.write({path:"never-created",content:"fixture"}).then(()=>console.log("second")); await Promise.all([a,b]); console.log("done");'
         calls = [call(1,0,"write",{"path":"never-created","content":"fixture"},{}),
@@ -561,6 +602,12 @@ class Replay(unittest.TestCase):
         self.assertIsNone(diagnostic["match"])
         self.assertTrue(diagnostic["uses_time"])
         self.assertTrue(diagnostic["uses_random"])
+        self.assertTrue(exact["view_tools"])
+        self.assertIn(' ["read","write","edit","glob","grep","sleep","llm","agent","wait","stop","view"]\nresult: 5', diagnostic["output"])
+        # Historical pure Runs did not have view, even in a vision Session.
+        del exact["view_tools"]
+        self.calls.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        diagnostic = self.native_replay("--run", "1:0", "--script", str(script))
         self.assertIn(' ["read","write","edit","glob","grep","sleep","llm","agent","wait","stop"]\nresult: 5', diagnostic["output"])
         self.assertEqual(len(mock[1]), 2)
 

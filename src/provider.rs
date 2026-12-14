@@ -64,7 +64,29 @@ pub enum Message {
     Tool {
         tool_call_id: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<nib::image::Image>,
     },
+}
+
+impl Message {
+    /// Summaries and forked sessions carry labels, never parent image storage.
+    pub(crate) fn omit_images(&mut self) {
+        if let Self::User {
+            content, images, ..
+        }
+        | Self::Tool {
+            content, images, ..
+        } = self
+        {
+            for image in images.drain(..) {
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str(&image.omitted_text());
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -588,12 +610,19 @@ impl ChatCompletions {
         // Strip opaque continuation from Chat wire messages, and only replay
         // reasoning from the matching Chat service (or legacy untagged Chat).
         let mut budget = wire::ImageBudget::new(messages, self.wire.vision);
-        for (wire_message, message) in body["messages"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .zip(messages)
-        {
+        let mut pending_images = Vec::new();
+        let mut follow_ups = Vec::new();
+        let wire_messages = body["messages"].as_array_mut().unwrap();
+        for (i, (wire_message, message)) in wire_messages.iter_mut().zip(messages).enumerate() {
+            if let Message::Tool { images, .. } = message {
+                wire_message.as_object_mut().unwrap().remove("images");
+                let last = !matches!(messages.get(i + 1), Some(Message::Tool { .. }));
+                if let Some(follow) =
+                    budget.follow_up(&mut pending_images, images, nib::image::Wire::Chat, last)
+                {
+                    follow_ups.push((i + 1, follow));
+                }
+            }
             if let Message::User {
                 content, images, ..
             } = message
@@ -626,6 +655,9 @@ impl ChatCompletions {
                     object.remove("reasoning_content");
                 }
             }
+        }
+        for (index, follow) in follow_ups.into_iter().rev() {
+            wire_messages.insert(index, follow);
         }
         if let Some(max) = max_tokens {
             body["max_tokens"] = json!(max);

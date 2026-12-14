@@ -137,10 +137,12 @@ fn historical_call_types_survive_tool_mode_change() {
     let history = [
         message,
         Message::Tool {
+            images: vec![],
             tool_call_id: "a".into(),
             content: "3".into(),
         },
         Message::Tool {
+            images: vec![],
             tool_call_id: "b".into(),
             content: "3".into(),
         },
@@ -190,7 +192,7 @@ fn responses_preserve_raw_custom_code_and_legacy_arguments_across_modes() {
                 }],
                 continuation,
             };
-            let history=[message("old","function",old_args.into(),None),Message::Tool{tool_call_id:"old".into(),content:"42".into()},message("new","custom",json!({"code":code}).to_string(),includes_output.then(|| p.continuation(vec![json!({"type":"custom_tool_call","id":"server-id","status":"completed","call_id":"new","name":"run","input":code})]))),Message::Tool{tool_call_id:"new".into(),content:"result".into()}];
+            let history=[message("old","function",old_args.into(),None),Message::Tool{images:vec![],tool_call_id:"old".into(),content:"42".into()},message("new","custom",json!({"code":code}).to_string(),includes_output.then(|| p.continuation(vec![json!({"type":"custom_tool_call","id":"server-id","status":"completed","call_id":"new","name":"run","input":code})]))),Message::Tool{images:vec![],tool_call_id:"new".into(),content:"result".into()}];
             let body = p.body(&history).unwrap();
             assert_eq!(
                 body["input"],
@@ -490,10 +492,12 @@ fn anthropic_effort_budgets_and_paired_results() {
     p.wire.max_output = Some(2048);
     let history = [
         Message::Tool {
+            images: vec![],
             tool_call_id: "a".into(),
             content: "1".into(),
         },
         Message::Tool {
+            images: vec![],
             tool_call_id: "b".into(),
             content: "2".into(),
         },

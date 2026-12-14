@@ -30,7 +30,9 @@ The migration ledger, not this handoff, records acceptance.
 - The explicit capability interface remains private. Standalone diagnostic
   JS installs an empty frozen tools object. Session Runs now bind the
   caller's explicit workspace scope and expose read/write/edit/glob/grep
-  plus the independent sleep timer. Explicit workspace mode on Linux
+  plus the independent sleep timer. With Session image storage, view
+  returns metadata and transfers up to four owned image references per
+  Run (5 MiB each). A non-vision provider gets a refusal without a file read. Explicit workspace mode on Linux
   may also expose approved direct local developer commands through the
   isolated process adapter. Isolated mock tests and opt-in benchmarks
   supply their own capabilities. No unrestricted shell, ambient network,
@@ -143,9 +145,13 @@ files/platform-process owners.
   implemented. Automatic whole-Run transitions remain an explicit safety
   difference; deterministic mock Run workers validate their core limits.
   See the background review for exact limitations.
-- **Replay/images:** connect canonical host capture to durable Session
-  recording, including committed hash recovery and strict recorded/virtual
-  call replay. Preserve images and actual result references at handoff.
+- **Replay/images:** tool and user image references share the request
+  budget. Chat and non-OpenAI Responses hosts receive a follow-up after
+  the last tool in a group. OpenAI and Codex Responses use multipart
+  tool outputs, and Anthropic nests images in the tool result. Resuming
+  binds references to the owning Session directory and validates bytes;
+  missing images become text. Offline replay uses recorded metadata only
+  and never needs the original file or stored pixels.
 - **Final parity:** native platform suites and matched full Release
   scheduler/recorder/memory/latency measurements. The isolated mock shell
   and file permission cases are not marked as passing; their assertion

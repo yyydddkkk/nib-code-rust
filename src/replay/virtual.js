@@ -1,6 +1,8 @@
 (() => {
     const entries = JSON.parse(__entries), start = __start, script = __script, log = __log, native = __nativeFileTools, processTools = __nativeProcessTools, backgroundTools=__nativeBackgroundTools,llmTools=__nativeLlmTools;
     delete globalThis.__entries; delete globalThis.__start; delete globalThis.__script; delete globalThis.__log; delete globalThis.__nativeFileTools; delete globalThis.__nativeProcessTools; delete globalThis.__nativeBackgroundTools; delete globalThis.__nativeLlmTools;
+    const viewTools = __nativeViewTools;
+    delete globalThis.__nativeViewTools;
     const stringify = JSON.stringify, parse = JSON.parse, str = String, integer = Number.isInteger, NativeDate = Date;
     const equal = (a,b) => {
         if (a === b) return true;
@@ -32,7 +34,12 @@
     const pending = [];
     let index = 0, seq = 0, divergence = null;
     const expected = e => e ? 'name='+e.name+' args='+stringify(e.args) : 'no call';
-    const names = new Set([...(native ? ['read','write','edit','glob','grep','sleep',...(processTools?['bash']:[]),...(llmTools?['llm','agent']:[]),...(backgroundTools?['wait','stop']:[])] : ['mcp','mcp_schema','sleep','read','view','edit','write','grep','glob','fetch','search','bash','stop','llm','agent']), ...entries.map(e=>e.name)]);
+    const names = new Set(native
+        ? ['read','write','edit','glob','grep','sleep', ...(processTools ? ['bash'] : []),
+           ...(llmTools ? ['llm','agent'] : []), ...(backgroundTools ? ['wait','stop'] : []),
+           ...(viewTools ? ['view'] : [])]
+        : ['mcp','mcp_schema','sleep','read','view','edit','write','grep','glob','fetch','search','bash','stop','llm','agent']);
+    for (const entry of entries) names.add(entry.name);
     const invoke = (name,json) => new Promise((resolve,reject) => {
         const i = index++, actual = parse(json);
         const e = script ? entries.find(e=>e.name===name && equal(e.args,actual)) : entries.find(e=>e.index===i);

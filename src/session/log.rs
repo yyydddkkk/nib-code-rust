@@ -838,15 +838,7 @@ impl Log {
             header.as_object_mut().unwrap().remove(key);
         }
         for message in &mut history {
-            if let Message::User {
-                content, images, ..
-            } = message
-            {
-                for image in images.drain(..) {
-                    content.push('\n');
-                    content.push_str(&image.omitted_text());
-                }
-            }
+            message.omit_images();
         }
         let child = Self::create(directory, header, &history)?;
         Ok(child.id)
@@ -1064,7 +1056,7 @@ impl Log {
         }
         let directory = log.image_directory();
         for message in &mut history {
-            if let Message::User { images, .. } = message {
+            if let Message::User { images, .. } | Message::Tool { images, .. } = message {
                 for image in images {
                     image.bind(&directory);
                 }

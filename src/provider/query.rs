@@ -285,22 +285,14 @@ impl IsolatedQuery {
                 *first = system;
             }
             for message in &mut initial {
-                match message {
-                    Message::User {
-                        content, images, ..
-                    } => {
-                        for image in images.drain(..) {
-                            content.push('\n');
-                            content.push_str(&image.omitted_text());
-                        }
-                    }
-                    Message::Tool { content, .. } if content == "[pending parent tool call]" => {
-                        *content = format!(
-                            "[forked as child agent {id} from session {}; this tool call continues independently in the parent session; its result is not available in this child]",
-                            parent.session_id
-                        );
-                    }
-                    _ => {}
+                message.omit_images();
+                if let Message::Tool { content, .. } = message
+                    && content == "[pending parent tool call]"
+                {
+                    *content = format!(
+                        "[forked as child agent {id} from session {}; this tool call continues independently in the parent session; its result is not available in this child]",
+                        parent.session_id
+                    );
                 }
             }
             ensure!(

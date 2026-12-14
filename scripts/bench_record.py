@@ -78,7 +78,7 @@ def validate_recording(path, run, expected, enabled):
     # Incomplete here means clipped capture, not a failed or missing read.
     meta = dict(end="ok", incomplete=any(row["truncated"] for row in expected),
                 output_policy=3, run_output_bytes=32768, rust_background_tools=True,
-                rust_llm_tools=True, rust_recording_id=identity)
+                rust_llm_tools=True, rust_view_tools=True, rust_recording_id=identity)
     if canonical(footer) != canonical(dict(step=1, run=0, meta=meta)):
         raise ValueError("noncanonical recording footer or mismatched identity")
 

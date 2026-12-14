@@ -67,7 +67,7 @@ class ValidationTests(unittest.TestCase):
         self.expected = bench.expected_calls(128, 27)
         self.footer = dict(step=1, run=0, meta=dict(
             start_ms_epoch=123, end="ok", incomplete=False, output_policy=3,
-            run_output_bytes=32768, rust_background_tools=True, rust_llm_tools=True,
+            run_output_bytes=32768, rust_background_tools=True, rust_llm_tools=True, rust_view_tools=True,
             rust_recording_id=self.identity))
 
     def validate(self, rows):

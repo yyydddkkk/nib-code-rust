@@ -97,6 +97,7 @@ fn chat_wire_omits_null_fields_and_tools_for_summary() {
             continuation: None,
         },
         Message::Tool {
+            images: vec![],
             tool_call_id: "c1".into(),
             content: "ok".into(),
         },
