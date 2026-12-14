@@ -267,14 +267,10 @@ impl Editor {
         }
         text
     }
-    pub fn restore_queued(&mut self, mut queued: impl Iterator<Item = String>) {
-        let Some(mut text) = queued.next() else {
+    pub fn restore_queued(&mut self, queued: impl Iterator<Item = String>) {
+        let Some(mut text) = join_queued(queued) else {
             return;
         };
-        for message in queued {
-            text.push_str("\n\n");
-            text.push_str(&message);
-        }
         if !self.text.is_empty() {
             text.push_str("\n\n");
             text.push_str(&self.expanded());
@@ -354,6 +350,15 @@ impl Editor {
             self.recalled = Some(next);
         }
     }
+}
+
+pub(super) fn join_queued(mut queued: impl Iterator<Item = String>) -> Option<String> {
+    let mut text = queued.next()?;
+    for message in queued {
+        text.push_str("\n\n");
+        text.push_str(&message);
+    }
+    Some(text)
 }
 
 #[cfg(test)]

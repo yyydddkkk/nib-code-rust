@@ -482,8 +482,11 @@ impl Ui {
             self.model.consume(Event::Notice(format!(
                 "{count} queued message{plural} returned to input"
             )));
-        } else if let Some(prompt) = self.queued.pop_front() {
-            self.start(prompt, vec![], tx);
+        } else {
+            let prompt = editor::join_queued(self.queued.drain(..));
+            if let Some(prompt) = prompt {
+                self.start(prompt, vec![], tx);
+            }
         }
     }
     fn prediction(&mut self, turn: u64, suggestion: Option<String>) {
@@ -1286,9 +1289,7 @@ mod tests {
         assert_eq!(ui.editor.text, "image prompt");
         assert_eq!(ui.queued.len(), 1);
         assert_eq!(commands.borrow().len(), 1);
-        ui.model.consume(Event::End(Ok("done".into())));
-        let queued = ui.queued.pop_front().unwrap();
-        ui.start(queued, vec![], &tx);
+        ui.finish_turn(Ok("done".into()), &tx);
         assert!(
             matches!(commands.borrow().last(), Some(Command::Submit { images, .. }) if images.is_empty())
         );

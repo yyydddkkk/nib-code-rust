@@ -694,6 +694,113 @@ class TuiTest(unittest.TestCase):
             child.set()
             provisional.set()
 
+    def test_success_batches_queued_paste_and_preserves_draft(self):
+        release = threading.Event()
+
+        def parked(handler):
+            release.wait(10)
+            handler.respond(answer("first complete"))
+
+        payload = "中文 paste\n" * 6 + "tail"
+        try:
+            with fixture([parked, answer("batch complete"), answer("draft complete")]) as (t, _, requests):
+                t.send("active prompt\r")
+                t.wait(lambda: len(requests) == 1, "first request parked")
+                t.send("first queued\r\x1b[200~" + payload + "\x1b[201~\rlast queued\rlive draft\x1b[D")
+                t.expect("3 queued")
+                t.expect("live draft")
+                self.assertEqual(len(requests), 1)
+                release.set()
+                t.expect("batch complete")
+                t.wait(lambda: not t.shown("· turn "), "batched Turn ended")
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(requests[1]["messages"][-1]["content"],
+                                 "first queued\n\n" + payload + "\n\nlast queued")
+                self.assertFalse(t.shown("· queued"))
+                t.send("!\r")
+                t.expect("draft complete")
+                self.assertEqual(len(requests), 3)
+                self.assertEqual(requests[2]["messages"][-1]["content"], "live draf!t")
+        finally:
+            release.set()
+
+    def test_failure_restores_queue_and_pasted_draft_until_enter(self):
+        release = threading.Event()
+
+        def fail(handler):
+            release.wait(10)
+            handler.send_error(400, "Rejected prompt")
+
+        draft = "draft line\n" * 6 + "draft end"
+        try:
+            with fixture([fail, answer("retry complete")]) as (t, _, requests):
+                t.send("active prompt\r")
+                t.wait(lambda: len(requests) == 1, "first request parked")
+                t.send("one\rtwo\r\x1b[200~" + draft + "\x1b[201~")
+                t.expect("2 queued")
+                t.expect("[Pasted #1")
+                self.assertEqual(len(requests), 1)
+                release.set()
+                t.expect("2 queued messages returned to input")
+                t.send("!")
+                t.expect("draft end!")
+                self.assertEqual(len(requests), 1)
+                t.send("\r")
+                t.expect("retry complete")
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(requests[1]["messages"][-1]["content"], "one\n\ntwo\n\n" + draft + "!")
+        finally:
+            release.set()
+
+    def test_escape_restores_pastes_when_turn_succeeds(self):
+        release = threading.Event()
+
+        def parked(handler):
+            release.wait(10)
+            handler.respond(answer("Committed despite Escape"))
+
+        queued = "queued 中文\n" * 6 + "paste tail"
+        draft = "draft line\n" * 6 + "draft end"
+        try:
+            with fixture([parked, answer("Explicit retry received")]) as (t, _, requests):
+                log, = (Path(t.env["NIB_HOME"]) / "sessions").glob("*.jsonl")
+                t.send("active prompt\r")
+                t.wait(lambda: len(requests) == 1, "first request parked")
+                t.send("first queued\r\x1b[200~" + queued + "\x1b[201~\r")
+                t.send("live \x1b[200~" + draft + "\x1b[201~")
+                t.expect("2 queued")
+                t.expect("live [Pasted #1")
+
+                # Hold the UI in draw with a frame larger than the PTY buffer.
+                # Input is polled after draw, before the next worker event drain.
+                # Queue Escape, then let the worker commit while output is blocked.
+                t.size(8000, 8)
+                t.child.send_signal(signal.SIGWINCH)
+
+                def wide_frame_started():
+                    if select.select([t.master], [], [], 0)[0]:
+                        t.data.extend(os.read(t.master, 1024))
+                    return ("─" * 200).encode() in t.data
+
+                t.wait(wide_frame_started, "wide frame started")
+                t.send("\x1b")
+                release.set()
+                t.wait(lambda: b"Committed despite Escape" in log.read_bytes(), "successful Step committed")
+                t.size(120, 32)
+                t.expect("2 queued messages returned to input")
+                t.expect("Committed despite Escape")
+                t.send("!")
+                t.expect("draft end!")
+                self.assertEqual(len(requests), 1)
+                t.send("\r")
+                t.expect("Explicit retry received")
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(requests[1]["messages"][-2]["content"], "Committed despite Escape")
+                self.assertEqual(requests[1]["messages"][-1]["content"],
+                                 "first queued\n\n" + queued + "\n\nlive " + draft + "!")
+        finally:
+            release.set()
+
     def test_escape_restores_queue_before_draft_until_explicit_enter(self):
         release = threading.Event()
 
@@ -873,6 +980,8 @@ class TuiTest(unittest.TestCase):
             select("deepseek/deepseek-v4-pro", f"deepseek/deepseek-v4-pro: No provider · run {cli_name} login")
             t.send("Still using first provider\r")
             t.expect("Still original")
+            # Answer text can render before End; Ctrl+D exits only when idle.
+            t.wait(lambda: not t.shown("· turn "), "original provider Turn ended")
             self.assertEqual(requests[0]["model"], "deepseek-flash")
             t.send("\x04")
             self.assert_restored_terminal(t)
