@@ -14,7 +14,6 @@ use ratatui::{
 };
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -414,34 +413,11 @@ impl Model {
         i
     }
     pub fn restore(&mut self, history: &History) {
-        // A background Run finishes in its original block, even when the
-        // completion arrives several Steps later. Other tasks fold separately.
-        let mut origins = HashSet::new();
-        let mut completions = HashMap::new();
-        for m in &history.messages {
-            if let Some(id) = m["background_id"].as_str() {
-                if m["role"] == "tool" {
-                    origins.insert(id);
-                } else if m["source"] == "background"
-                    && m["background_kind"] == "run"
-                    && origins.contains(id)
-                {
-                    completions.insert(id, m);
-                }
-            }
-        }
         let mut messages = history.messages.iter();
         while let Some(message) = messages.next() {
             let content = message["content"].as_str().unwrap_or("");
             match message["role"].as_str() {
                 Some("user") if message["source"] == "background" => {
-                    if message["background_kind"] == "run"
-                        && message["background_id"]
-                            .as_str()
-                            .is_some_and(|id| completions.contains_key(id))
-                    {
-                        continue;
-                    }
                     let mut task = background(message);
                     self.push(Block::Run {
                         tasks: bash_details(message, &mut task.label),
@@ -481,8 +457,10 @@ impl Model {
                                 .as_str()
                                 .or_else(|| args["code"].as_str())
                                 .unwrap_or("");
-                            let id = result["background_id"].as_str();
-                            let completion = id.and_then(|id| completions.get(id).copied());
+                            let completion = result.get("_completion");
+                            let id = result["background_id"].as_str().or_else(|| {
+                                completion.map(|m| m["background_id"].as_str().unwrap_or("?"))
+                            });
                             let mut label = "  Run".to_owned();
                             let mut tasks = completion
                                 .map(|m| bash_details(m, &mut label))
@@ -927,6 +905,78 @@ fn layout(block: &Block, i: usize, width: usize, simple: bool) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn restored_runs(log: &str) -> Vec<(String, String, bool)> {
+        let history = History::read(log.as_bytes()).unwrap();
+        let mut model = Model::new("mock".into());
+        model.restore(&history);
+        model
+            .entries
+            .into_iter()
+            .filter_map(|entry| match entry.block {
+                Block::Run {
+                    label, output, ok, ..
+                } => Some((label.unwrap_or_default().trim().into(), output.unwrap(), ok)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reused_run_receipts() {
+        let runs = restored_runs(
+            r#"{"messages":[{"role":"system","content":"s"}],"tuning":{"delivery":"tool"}}
+{"from":1,"messages":[{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"run","arguments":"{}"}},{"id":"y","function":{"name":"run","arguments":"{}"}}]},{"role":"tool","tool_call_id":"x","content":"own\nInbox"},{"role":"tool","tool_call_id":"y","content":"registered"}],"run_results":[{"tool_call_id":"x","output_bytes":3},{"tool_call_id":"y","background_id":"r1"}]}
+{"background":{"kind":"run","id":"r1","state":"finished","completion":{"step":1,"run_index":1,"ok":true,"output":"preliminary"}}}
+{"from":4,"messages":[{"role":"assistant","tool_calls":[{"id":"y","function":{"name":"run","arguments":"{}"}}]},{"role":"tool","tool_call_id":"y","content":"registered"}],"run_results":[{"tool_call_id":"y","background_id":"r1"}]}
+{"from":6,"messages":[{"role":"user","source":"background","background_kind":"run","background_id":"r1","content":"summary"}],"deliveries":[{"via":"insert","event":{"id":"r1","kind":"run","state":"finished","completion":{"step":2,"run_index":0,"ok":false,"output":"second"}}}]}
+{"from":7,"messages":[{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"run","arguments":"{}"}}]},{"role":"tool","tool_call_id":"x","content":"modern\nInbox"}],"run_results":[{"tool_call_id":"x","output":"modern"}],"deliveries":[{"via":"fold","event":{"kind":"run","id":"r1","state":"finished","completion":{"step":1,"run_index":1,"ok":true,"output":"first"}}},{"via":"fold","event":{"kind":"run","id":"r1","state":"finished","completion":{"step":3,"run_index":0,"output":"not own"}}}]}
+{"from":9,"messages":[],"deliveries":[{"via":"wait","event":{"kind":"run","id":"r1","state":"finished","completion":{"step":1,"run_index":1,"ok":true,"output":"first"}}},{"via":"wait","event":{"kind":"run","id":"r2","state":"finished","completion":{"step":2,"run_index":0,"output":"wrong id"}}}]}
+"#,
+        );
+        assert_eq!(
+            runs,
+            [
+                ("".into(), "own".into(), true),
+                ("Run · r1 completed".into(), "first".into(), true),
+                ("Run · r1 failed".into(), "second".into(), false),
+                ("".into(), "modern".into(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn unkeyed_receipts_are_fifo() {
+        let runs = restored_runs(
+            r#"{"messages":[{"role":"system","content":"s"}]}
+{"from":1,"messages":[{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"run","arguments":"{}"}},{"id":"y","function":{"name":"run","arguments":"{}"}}]},{"role":"tool","tool_call_id":"x","content":"registered"},{"role":"tool","tool_call_id":"y","content":"registered"}],"run_results":[{"tool_call_id":"x","background_id":"r1"},{"tool_call_id":"y","background_id":"r1"}]}
+{"background":{"kind":"run","id":"r1","state":"finished","ok":true,"result":"one"}}
+{"from":4,"messages":[],"deliveries":[{"via":"wait","event":{"kind":"run","id":"r1","state":"finished","ok":true,"result":"one"}},{"via":"wait","event":{"kind":"run","id":"r1","state":"finished","ok":false,"result":"two"}}]}
+"#,
+        );
+        assert_eq!(
+            runs,
+            [
+                ("Run · r1 completed".into(), "one".into(), true),
+                ("Run · r1 failed".into(), "two".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn replacement_step_keys() {
+        let runs = restored_runs(
+            r#"{"forked_from":{"session":"parent"},"messages":[{"role":"system","content":"s"},{"role":"assistant","content":"inherited"}]}
+{"from":2,"messages":[{"role":"assistant","content":"old"},{"role":"assistant","content":"old too"}]}
+{"from":4,"messages":[],"deliveries":[{"via":"wait","event":{"kind":"agent","id":"a1","state":"finished","result":"removed"}}]}
+{"from":2,"messages":[{"role":"assistant","content":"snapshot"}],"deliveries":[{"via":"wait","event":{"kind":"agent","id":"a1","state":"finished","result":"ignored"}}]}
+{"from":3,"messages":[{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"run","arguments":"{}"}}]},{"role":"tool","tool_call_id":"x","content":"registered"}]}
+{"from":5,"messages":[{"role":"user","source":"background","background_id":"r7","content":"summary","background_run":{"step":3,"run_index":0,"ok":true,"output":"legacy"}}]}
+{"from":2,"messages":[{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"run","arguments":"{}"}}]}]}
+{"from":2,"messages":[]}"#,
+        );
+        assert_eq!(runs, [("Run · r7 completed".into(), "legacy".into(), true)]);
+    }
+
     #[test]
     fn restored_bash_headings_and_truncated_results_keep_terminal_status() {
         for (content, label, body) in [

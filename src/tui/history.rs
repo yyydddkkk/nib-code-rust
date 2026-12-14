@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, VecDeque},
     fs::File,
     io::{BufRead, BufReader},
     path::Path,
@@ -20,7 +20,7 @@ impl History {
         Self::read(BufReader::new(File::open(path)?))
     }
 
-    fn read(mut reader: impl BufRead) -> Result<Self> {
+    pub(super) fn read(mut reader: impl BufRead) -> Result<Self> {
         let mut line = Vec::new();
         crate::session::log::read_record(&mut reader, &mut line)?;
         ensure!(line.ends_with(b"\n"), "incomplete Session header");
@@ -36,7 +36,8 @@ impl History {
         let folded = header["tuning"]["delivery"] == "tool";
         let mut tasks = HashMap::new();
         let mut events = Vec::new();
-        annotate(&mut messages, &header, folded);
+        let mut step = 0;
+        annotate(&mut messages, &header, folded, &mut step, &mut events);
         loop {
             if crate::session::log::read_record(&mut reader, &mut line)? == 0
                 || !line.ends_with(b"\n")
@@ -73,7 +74,11 @@ impl History {
                 let event = &record["background"];
                 // A start (including its execution payload) is not output.
                 if event["state"] != "started" {
-                    events.push((messages.len(), event.clone()));
+                    events.push(Event {
+                        at: messages.len(),
+                        lifecycle: true,
+                        event: event.clone(),
+                    });
                 }
                 continue;
             }
@@ -86,9 +91,14 @@ impl History {
             if from > messages.len() {
                 continue;
             }
-            let Some(replacement) = record["messages"].as_array() else {
-                continue;
+            let replacement = match record.get("messages") {
+                Some(Value::Array(rows)) => rows.as_slice(),
+                None => &[],
+                _ => continue,
             };
+            if from == 0 && !record["model_ms"].is_null() {
+                continue;
+            }
             if replacement.is_empty()
                 && [
                     "diagnostic",
@@ -106,14 +116,24 @@ impl History {
             if valid(messages[..from].iter().chain(replacement)) {
                 let append = from == messages.len();
                 if !append {
-                    events.retain(|(at, _)| *at <= from);
+                    events.retain(|e| e.at <= from);
                 }
                 messages.truncate(from);
                 messages.extend_from_slice(replacement);
-                annotate(&mut messages[from..], &record, folded);
+                // Snapshots change visible offsets, not the Session Step counter.
                 if append && record["forked_from"].is_null() {
-                    for delivery in record["deliveries"].as_array().into_iter().flatten() {
-                        events.push((messages.len(), delivery["event"].clone()));
+                    annotate(
+                        &mut messages[from..],
+                        &record,
+                        folded,
+                        &mut step,
+                        &mut events,
+                    );
+                } else {
+                    for m in &mut messages[from..] {
+                        if m["source"] == "background" {
+                            m["_unbound"] = true.into();
+                        }
                     }
                 }
             }
@@ -139,6 +159,7 @@ impl History {
                 }
             }
         }
+        bind_runs(&mut messages);
         Ok(Self { messages })
     }
 
@@ -150,22 +171,47 @@ impl History {
     }
 }
 
+struct Event {
+    at: usize,
+    lifecycle: bool,
+    event: Value,
+}
+
 // Match within this Step, not globally: tool call IDs can recur across Turns.
-fn annotate(messages: &mut [Value], record: &Value, folded: bool) {
+fn annotate(
+    messages: &mut [Value],
+    record: &Value,
+    folded: bool,
+    step: &mut u64,
+    events: &mut Vec<Event>,
+) {
+    if !record["forked_from"].is_null() {
+        return;
+    }
+    let end = record["from"].as_u64().unwrap_or(0) as usize + messages.len();
     let mut index = 0;
-    for message in messages {
+    for message in messages.iter_mut() {
         if message["role"] == "assistant" {
+            *step += 1;
             index = 0;
+        }
+        if message["source"] == "background" && !record["deliveries"].is_null() {
+            // Modern receipts, not the embedded legacy payload, own completion metadata.
+            message["background_run"] = Value::Null;
+            message["_unbound"] = true.into();
         }
         if message["role"] != "tool" {
             continue;
         }
+        message["_step"] = (*step).into();
+        message["_run"] = index.into();
         if let Some(result) = record["run_results"]
             .as_array()
             .into_iter()
             .flatten()
             .find(|r| r["tool_call_id"] == message["tool_call_id"])
         {
+            message["_foreground"] = result["background_id"].is_null().into();
             for (src, dst) in [
                 ("background_id", "background_id"),
                 ("executed_source", "executed_source"),
@@ -179,7 +225,7 @@ fn annotate(messages: &mut [Value], record: &Value, folded: bool) {
             if result["output"].is_string() {
                 message["content"] = result["output"].clone();
             } else if folded
-                && record["deliveries"].is_null()
+                && record.get("deliveries").is_none()
                 && let Some(n) = result["output_bytes"].as_u64()
                 && let Some(text) = message["content"].as_str()
             {
@@ -194,6 +240,30 @@ fn annotate(messages: &mut [Value], record: &Value, folded: bool) {
             }
         }
         index += 1;
+    }
+    for d in record["deliveries"].as_array().into_iter().flatten() {
+        let event = &d["event"];
+        if d["via"] == "insert"
+            && let Some(message) = messages
+                .iter_mut()
+                .find(|m| m["_unbound"] == true && m["background_id"] == event["id"])
+        {
+            message["_unbound"] = false.into();
+            if event["state"] == "finished" {
+                message["background_run"] = event["completion"].clone();
+            }
+            for (src, dst) in [("kind", "background_kind"), ("ok", "background_ok")] {
+                if !event[src].is_null() {
+                    message[dst] = event[src].clone();
+                }
+            }
+        } else {
+            events.push(Event {
+                at: end,
+                lifecycle: false,
+                event: event.clone(),
+            });
+        }
     }
 }
 
@@ -216,45 +286,70 @@ fn bash_calls(calls: &[Value], index: u64) -> Value {
 
 // Only after applying all offsets can we insert display-only results for
 // folded/wait deliveries. An inserted message and its receipt are one result.
-fn with_deliveries(mut messages: Vec<Value>, events: Vec<(usize, Value)>) -> Vec<Value> {
-    if events.is_empty() {
-        return messages;
-    }
-    let mut inserted = HashMap::new();
-    for (i, m) in messages.iter().enumerate() {
+fn with_deliveries(messages: Vec<Value>, events: Vec<Event>) -> Vec<Value> {
+    // An unkeyed lifecycle row and its delivery describe one occurrence.
+    // Count occurrences, not distinct IDs: tasks can reuse an ID.
+    let mut delivered = HashMap::new();
+    for m in &messages {
         if m["source"] == "background"
+            && m["_unbound"] != true
+            && m["background_run"]["step"].is_null()
             && let Some(id) = m["background_id"].as_str()
         {
-            inserted.insert(id.to_owned(), i);
+            *delivered.entry(id).or_insert(0usize) += 1;
         }
     }
-    let mut seen = HashSet::new();
+    for Event {
+        lifecycle, event, ..
+    } in &events
+    {
+        if !lifecycle
+            && event["completion"]["step"].is_null()
+            && let Some(id) = event["id"].as_str()
+        {
+            *delivered.entry(id).or_default() += 1;
+        }
+    }
     let mut extra = Vec::new();
-    for (at, event) in events.into_iter().rev() {
+    for Event {
+        at,
+        lifecycle,
+        event,
+    } in &events
+    {
         let Some(id) = event["id"].as_str() else {
             continue;
         };
-        if !matches!(event["state"].as_str(), Some("finished" | "lost"))
-            || !seen.insert(id.to_owned())
-        {
-            continue;
-        }
         let Some(kind @ ("run" | "agent" | "bash")) = event["kind"].as_str() else {
             continue;
         };
-        if let Some(&i) = inserted.get(id) {
-            for (src, dst) in [
-                ("kind", "background_kind"),
-                ("ok", "background_ok"),
-                ("completion", "background_run"),
-            ] {
-                if messages[i][dst].is_null() && !event[src].is_null() {
-                    messages[i][dst] = event[src].clone();
-                }
-            }
+        let lost = event["state"] == "lost";
+        if !lost
+            && event["state"] != "finished"
+            && !(event["state"].is_null() && event["completion"].is_object())
+        {
             continue;
         }
-        let content = if event["state"] == "lost" {
+        // A bare repair marker carries no Run output. Lost records must
+        // never apply a stale completion payload to another registration.
+        if kind == "run"
+            && ((lost && event["completion"].is_object())
+                || (!lost
+                    && *lifecycle
+                    && event["completion"].is_null()
+                    && event["result"].is_null()))
+        {
+            continue;
+        }
+        if *lifecycle
+            && event["completion"]["step"].is_null()
+            && let Some(count) = delivered.get_mut(id)
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        let content = if lost {
             format!("[background {kind} {id} lost: process ended]")
         } else {
             event["result"].as_str().unwrap_or_default().to_owned()
@@ -262,20 +357,93 @@ fn with_deliveries(mut messages: Vec<Value>, events: Vec<(usize, Value)>) -> Vec
         let display = serde_json::json!({
             "role": "user", "source": "background", "background_id": id,
             "background_kind": kind, "background_ok": event["ok"],
-            "background_run": event["completion"], "content": content,
+            "background_run": if lost { &Value::Null } else { &event["completion"] }, "content": content,
         });
-        extra.push((at, display));
+        extra.push((*at, display));
     }
     let mut result = Vec::with_capacity(messages.len() + extra.len());
     let mut iter = messages.into_iter();
     let mut pos = 0;
-    for (at, m) in extra.into_iter().rev() {
+    for (at, m) in extra {
         result.extend(iter.by_ref().take(at - pos));
         result.push(m);
         pos = at;
     }
     result.extend(iter);
     result
+}
+
+fn bind_runs(messages: &mut Vec<Value>) {
+    // A background Run finishes in its original block, even when the
+    // completion arrives several Steps later. Other tasks fold separately.
+    let mut origins = HashMap::new();
+    let mut pending = HashMap::<_, VecDeque<usize>>::new();
+    let mut completions = HashMap::new();
+    let mut hidden = Vec::new();
+    let mut standalone = HashMap::new();
+    for (i, m) in messages.iter().enumerate() {
+        let id = m["background_id"].as_str();
+        if m["role"] == "tool" {
+            if let (Some(step), Some(run)) = (m["_step"].as_u64(), m["_run"].as_u64()) {
+                origins.insert((step, run), i);
+            }
+            if let Some(id) = id
+                && m["_foreground"] != true
+            {
+                pending.entry(id).or_default().push_back(i);
+            }
+            continue;
+        }
+        let c = &m["background_run"];
+        if m["source"] != "background"
+            || m["_unbound"] == true
+            || !(m["background_kind"] == "run" || (m["background_kind"].is_null() && c.is_object()))
+        {
+            continue;
+        }
+        // Keyed receipts update their original Run, even after another
+        // registration with the same ID. Never fall back on a key miss.
+        let origin = if let (Some(step), Some(run)) = (c["step"].as_u64(), c["run_index"].as_u64())
+        {
+            let Some(&origin) = origins.get(&(step, run)) else {
+                if let Some(previous) = standalone.insert((step, run, id), i) {
+                    hidden.push(previous);
+                }
+                continue;
+            };
+            let tool = &messages[origin];
+            if tool["_foreground"] == true
+                || matches!((tool["background_id"].as_str(), id), (Some(want), Some(actual)) if want != actual)
+            {
+                hidden.push(i);
+                continue;
+            }
+            Some(origin)
+        } else {
+            id.and_then(|id| pending.get_mut(id)).and_then(|queue| {
+                while queue
+                    .front()
+                    .is_some_and(|index| completions.contains_key(index))
+                {
+                    queue.pop_front();
+                }
+                queue.pop_front()
+            })
+        };
+        if let Some(origin) = origin {
+            completions.insert(origin, i);
+            hidden.push(i);
+        }
+    }
+
+    for (origin, i) in completions {
+        let completion = messages[i].take();
+        messages[origin]["_completion"] = completion;
+    }
+    for i in hidden {
+        messages[i] = Value::Null;
+    }
+    messages.retain(|m| !m.is_null());
 }
 
 pub(super) fn ordinary_user(message: &Value) -> bool {
