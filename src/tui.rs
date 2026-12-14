@@ -228,7 +228,9 @@ struct Ui {
     denied: Vec<PathBuf>,
     menu: Option<Menu>,
     selected: usize,
-    visible: Vec<(Option<model::Toggle>, String)>,
+    visible: Vec<Option<model::Toggle>>,
+    sticky: Option<usize>,
+    resized: bool,
     viewport: usize,
     total: usize,
     scroll_top: usize,
@@ -258,6 +260,8 @@ impl Ui {
             menu: None,
             selected: 0,
             visible: vec![],
+            sticky: None,
+            resized: false,
             viewport: 0,
             total: 0,
             scroll_top: 0,
@@ -457,7 +461,7 @@ impl Ui {
                 self.model.restore(&history);
                 self.editor.restore_history(history.prompts());
                 self.images.clear();
-                self.selection = Default::default();
+                self.reset_mouse();
                 self.scroll_top = 0;
                 self.ghost = None;
                 self.queued.clear();
@@ -664,7 +668,7 @@ impl Ui {
             "/help" => self.panel(vec![
                 "Enter send · Shift+Enter newline".into(),
                 "Ctrl+O toggle Run · Ctrl+S toggle Simple mode".into(),
-                "PgUp/PgDn scroll · Esc cancel".into(),
+                "PgUp/PgDn scroll · Ctrl+Home/End top/live · Esc cancel".into(),
                 "/skills · /mcp · /plugins · Space toggle for new sessions".into(),
                 "/image <path> select · /image-clear remove selections".into(),
                 "/resume <id or prefix> · /resume opens the Session picker".into(),
@@ -721,7 +725,7 @@ impl Ui {
         if next >= max && !self.selection.dragging && self.selection.range().is_none() {
             self.model.follow();
         } else {
-            self.model.offset = Some(next);
+            self.model.pin(next);
         }
     }
     fn key(&mut self, k: KeyEvent, tx: &impl Fn(Command)) -> bool {
@@ -769,11 +773,24 @@ impl Ui {
                 self.menu = None;
                 return true;
             }
+            (KeyCode::Home, true, _) | (KeyCode::End, true, _) => {
+                self.reset_mouse();
+                if k.code == KeyCode::Home {
+                    self.scroll_top = 0;
+                    self.model.pin(0);
+                } else {
+                    self.scroll_top = self.total.saturating_sub(self.viewport);
+                    self.model.follow();
+                }
+                return true;
+            }
             (KeyCode::Char('s'), true, _) => {
+                self.reset_mouse();
                 self.model.simple = !self.model.simple;
                 return true;
             }
             (KeyCode::Char('o'), true, _) => {
+                self.reset_mouse();
                 self.model.toggle_latest();
                 return true;
             }
@@ -910,23 +927,30 @@ impl Ui {
         self.update_menu();
         true
     }
+    fn reset_mouse(&mut self) {
+        self.selection = Default::default();
+        self.press = None;
+        self.dragging_thumb = false;
+    }
     fn point(&self, column: u16, row: u16) -> selection::Point {
         (
-            (self.scroll_top + (row as usize).min(self.viewport.saturating_sub(1)))
-                .min(self.total.saturating_sub(1)),
+            // Sticky headings are disclosure controls. A drag to the top
+            // must not silently include all the hidden lines above it.
+            (self.scroll_top
+                + (row as usize)
+                    .max(usize::from(self.sticky.is_some()))
+                    .min(self.viewport.saturating_sub(1)))
+            .min(self.total.saturating_sub(1)),
             (column as usize).saturating_sub(1),
         )
     }
     fn copy_selection(&mut self) {
         use base64::Engine;
         use std::io::Write;
-        let rows: Vec<_> = self
-            .model
-            .rows(self.width + 4)
-            .iter()
-            .map(|r| r.line.to_string())
-            .collect();
-        if let Some(text) = self.selection.copy(&rows) {
+        if let Some(text) = self
+            .selection
+            .copy(|i| self.model.row(i).map(|row| row.line.to_string()))
+        {
             let encoded = base64::engine::general_purpose::STANDARD.encode(text);
             let mut out = io::stdout().lock();
             let _ = write!(out, "\x1b]52;c;{encoded}\x1b\\");
@@ -937,7 +961,16 @@ impl Ui {
         match input {
             Input::Key(k) => return self.key(k, tx),
             Input::Resize(_, _) => {
-                self.selection = Default::default();
+                self.resized = true;
+                if self.selection.anchor.is_some()
+                    && self.scroll_top == self.total.saturating_sub(self.viewport)
+                {
+                    self.model.follow();
+                }
+                self.reset_mouse();
+                self.visible.clear();
+                self.sticky = None;
+                self.viewport = 0;
             }
             Input::Paste(s) => {
                 self.menu = None;
@@ -954,19 +987,23 @@ impl Ui {
             }
             Input::Mouse(m) if self.side.wheel(m.row, m.kind) => {}
             Input::Mouse(m) => match m.kind {
+                _ if self.viewport == 0 => {}
                 MouseEventKind::ScrollUp => self.scroll(-3),
                 MouseEventKind::ScrollDown => self.scroll(3),
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.press = Some((m.column, m.row));
                     self.dragging_thumb =
                         m.column as usize == self.width + 5 && (m.row as usize) < self.viewport;
-                    if !self.dragging_thumb && (m.row as usize) < self.viewport {
+                    if !self.dragging_thumb
+                        && (m.row as usize) < self.viewport
+                        && !(m.row == 0 && self.sticky.is_some())
+                    {
                         self.selection = selection::Selection {
                             anchor: Some(self.point(m.column, m.row)),
                             end: None,
                             dragging: true,
                         };
-                        self.model.offset = Some(self.scroll_top);
+                        self.model.pin(self.scroll_top);
                     } else {
                         self.selection = Default::default();
                     }
@@ -976,10 +1013,11 @@ impl Ui {
                         let max = self.total.saturating_sub(self.viewport);
                         let next = (m.row as usize * max / self.viewport.saturating_sub(1).max(1))
                             .min(max);
+                        self.scroll_top = next;
                         if next == max {
                             self.model.follow();
                         } else {
-                            self.model.offset = Some(next);
+                            self.model.pin(next);
                         }
                     } else if self.selection.dragging {
                         self.selection.end = Some(self.point(m.column, m.row));
@@ -987,17 +1025,9 @@ impl Ui {
                     self.press = None;
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
-                    if !self.dragging_thumb
-                        && self.press == Some((m.column, m.row))
-                        && let Some((Some(i), _)) = self.visible.get(m.row as usize)
-                    {
-                        self.model.toggle(*i);
-                    }
                     if self.selection.dragging {
                         let point = self.point(m.column, m.row);
-                        if self.selection.anchor != Some(point) {
-                            self.selection.end = Some(point);
-                        }
+                        self.selection.end = Some(point);
                         self.selection.dragging = false;
                         if self.selection.range().is_none() {
                             self.selection = Default::default();
@@ -1005,6 +1035,14 @@ impl Ui {
                                 self.model.follow();
                             }
                         }
+                    }
+                    // Finish click selection before requesting disclosure focus:
+                    // returning to follow mode must not discard that request.
+                    if !self.dragging_thumb
+                        && self.press == Some((m.column, m.row))
+                        && let Some(Some(i)) = self.visible.get(m.row as usize)
+                    {
+                        self.model.toggle(*i);
                     }
                     self.press = None;
                     self.dragging_thumb = false;
@@ -1018,12 +1056,30 @@ impl Ui {
     }
     fn draw(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
         execute!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
-        let result = terminal
+        // SIGWINCH can coalesce a shrink and grow back to the same size.
+        // Ratatui's autoresize alone would then diff against a stale screen.
+        let result = if std::mem::take(&mut self.resized) {
+            terminal.clear()
+        } else {
+            Ok(())
+        };
+        let result = result.and_then(|()| self.paint(terminal));
+        // Always release synchronized updates, including after a write error.
+        let end = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+        result?;
+        end?;
+        Ok(())
+    }
+    fn paint(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Result<()> {
+        terminal
             .draw(|f| {
                 let a = f.area();
                 let w = a.width as usize;
                 let h = a.height as usize;
                 if w < 8 || h < 4 {
+                    self.viewport = 0;
+                    self.visible.clear();
+                    self.reset_mouse();
                     return;
                 }
                 let h = self.side.draw(f, a);
@@ -1081,35 +1137,41 @@ impl Ui {
                 }
                 let simple = self.model.simple;
                 let title = self.model.title.clone();
-                let offset = self.model.offset;
-                let rows = self.model.rows(w - 2);
-                self.total = rows.len();
+                self.total = self.model.reflow(w - 2, self.viewport);
                 let max = self.total.saturating_sub(self.viewport);
-                self.scroll_top = offset.unwrap_or(max).min(max);
+                self.scroll_top = self.model.offset.unwrap_or(max).min(max);
+                self.sticky = if self.viewport > 1 {
+                    self.model.sticky_heading(self.scroll_top)
+                } else {
+                    None
+                };
                 self.visible.clear();
-                if rows.is_empty() && self.viewport > 0 {
+                if self.total == 0 && self.viewport > 0 {
                     f.render_widget(
                         Line::styled(fit(&title, w - 2), dim()),
                         Rect::new(1, 0, a.width - 2, 1),
                     );
                 }
-                for (y, row) in rows
-                    .into_iter()
-                    .skip(self.scroll_top)
-                    .take(self.viewport)
-                    .enumerate()
-                {
-                    self.visible.push((row.toggle, row.line.to_string()));
+                for y in 0..self.viewport {
+                    let index = if y == 0 {
+                        self.sticky.unwrap_or(self.scroll_top)
+                    } else {
+                        self.scroll_top + y
+                    };
+                    let Some(row) = self.model.row(index) else {
+                        break;
+                    };
+                    self.visible.push(row.toggle);
                     f.render_widget(row.line.clone(), Rect::new(1, y as u16, a.width - 2, 1));
-                    if let Some(((first, start), (last, end))) = self.selection.range() {
-                        let index = self.scroll_top + y;
-                        if index >= first && index <= last {
-                            let lo = if index == first { start } else { 0 };
-                            let hi = if index == last { end + 1 } else { w - 2 };
-                            for col in lo.min(w - 2)..hi.min(w - 2) {
-                                f.buffer_mut()[(1 + col as u16, y as u16)]
-                                    .set_style(Style::default().add_modifier(Modifier::REVERSED));
-                            }
+                    if let Some(((first, start), (last, end))) = self.selection.range()
+                        && index >= first
+                        && index <= last
+                    {
+                        let lo = if index == first { start } else { 0 };
+                        let hi = if index == last { end + 1 } else { w - 2 };
+                        for col in lo.min(w - 2)..hi.min(w - 2) {
+                            f.buffer_mut()[(1 + col as u16, y as u16)]
+                                .set_style(Style::default().add_modifier(Modifier::REVERSED));
                         }
                     }
                 }
@@ -1219,12 +1281,7 @@ impl Ui {
                     (y + cy - self.editor.top) as u16,
                 ));
             })
-            .map(|_| ());
-        // Always release synchronized updates, including after a write error.
-        let end = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
-        result?;
-        end?;
-        Ok(())
+            .map(|_| ())
     }
 }
 
@@ -1272,6 +1329,7 @@ pub fn run(
                 Ok(Event::UndoResult(text)) => {
                     ui.selection_pending = false;
                     ui.model.consume(Event::Notice(text));
+                    dirty = true;
                 }
                 Ok(Event::SessionsListed(result)) => {
                     ui.sessions_listed(result);

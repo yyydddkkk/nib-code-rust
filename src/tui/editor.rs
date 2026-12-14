@@ -109,6 +109,12 @@ impl Editor {
             }
         }
         let target = self.cursor + text.len();
+        // The end of the draft is always a grapheme boundary. Don't walk a
+        // long draft again for every appended key.
+        if target == self.text.len() {
+            self.cursor = target;
+            return;
+        }
         self.cursor = self
             .text
             .grapheme_indices(true)

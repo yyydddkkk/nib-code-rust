@@ -376,9 +376,29 @@ pub struct Row {
     pub toggle: Option<Toggle>,
 }
 struct Entry {
+    start: usize,
     block: Block,
-    cache: Option<(usize, bool, Vec<Row>)>,
+    rows: Vec<Row>,
+    dirty: bool,
 }
+impl Entry {
+    fn sticky(&self, row: usize) -> bool {
+        matches!(self.block, Block::Run { open: true, .. }) && row > 0 && row + 1 < self.rows.len()
+    }
+
+    // Count content bytes, not screen rows. Ignore repeated indentation on
+    // wrapped detail lines; give blank Markdown separators their own position.
+    fn extent(&self, row: &Row) -> usize {
+        let len: usize = row.line.spans.iter().map(|s| s.content.len()).sum();
+        let indent = match self.block {
+            Block::Run { .. } => 6,
+            Block::User { .. } => 2,
+            _ => 0,
+        };
+        len.saturating_sub(indent).max(1)
+    }
+}
+
 const WAITING: &str = "Waiting for background tasks";
 
 struct Working {
@@ -392,6 +412,9 @@ pub struct Model {
     // In start-event order. Session supplies lifecycle, not execution timestamps.
     working: Vec<Working>,
     entries: Vec<Entry>,
+    // Entries before this index already have valid starts and wrapped rows.
+    indexed: usize,
+    layout_key: (usize, bool),
     draft: Option<usize>,
     run: Option<usize>,
     interrupted: Option<usize>,
@@ -404,6 +427,9 @@ pub struct Model {
     pub usage: Usage,
     pub simple: bool,
     pub offset: Option<usize>,
+    // Preserve the original reading position through successive width changes.
+    anchor: Option<(usize, usize)>,
+    focus: Option<usize>,
     pub new_output: bool,
     pub title: String,
 }
@@ -412,6 +438,8 @@ impl Model {
     pub fn new(title: String) -> Self {
         Self {
             entries: vec![],
+            indexed: 0,
+            layout_key: (0, false),
             working: vec![],
             draft: None,
             run: None,
@@ -425,13 +453,20 @@ impl Model {
             usage: Usage::default(),
             simple: false,
             offset: None,
+            anchor: None,
+            focus: None,
             new_output: false,
             title,
         }
     }
     fn push(&mut self, block: Block) -> usize {
         let i = self.entries.len();
-        self.entries.push(Entry { block, cache: None });
+        self.entries.push(Entry {
+            start: 0,
+            block,
+            rows: vec![],
+            dirty: true,
+        });
         if self.offset.is_some() {
             self.new_output = true;
         }
@@ -552,7 +587,13 @@ impl Model {
         self.phase = "Waiting for model".into();
         self.follow();
     }
+    pub fn pin(&mut self, offset: usize) {
+        self.anchor = None;
+        self.offset = Some(offset);
+    }
     pub fn follow(&mut self) {
+        self.anchor = None;
+        self.focus = None;
         self.offset = None;
         self.new_output = false;
     }
@@ -562,7 +603,8 @@ impl Model {
         self.simple = simple;
     }
     fn changed(&mut self, i: usize) {
-        self.entries[i].cache = None;
+        self.entries[i].dirty = true;
+        self.indexed = self.indexed.min(i);
         if self.offset.is_some() {
             self.new_output = true;
         }
@@ -714,8 +756,13 @@ impl Model {
                 match result {
                     Ok(answer) => {
                         if let Some(i) = self.draft.take().or(self.interrupted.take()) {
-                            self.entries[i].block = Block::Answer(answer);
-                            self.changed(i);
+                            // The committed answer usually matches the last streamed
+                            // frame. Do not reparse that Markdown or signal new output.
+                            if !matches!(&self.entries[i].block, Block::Answer(text) if text == &answer)
+                            {
+                                self.entries[i].block = Block::Answer(answer);
+                                self.changed(i);
+                            }
                         } else if !answer.is_empty() {
                             self.push(Block::Answer(answer));
                         }
@@ -800,7 +847,10 @@ impl Model {
                 }
             };
             if changed {
-                entry.cache = None;
+                self.focus = Some(i);
+                self.anchor = None;
+                entry.dirty = true;
+                self.indexed = self.indexed.min(i);
             }
         }
     }
@@ -813,20 +863,91 @@ impl Model {
             self.toggle(Toggle::Block(i));
         }
     }
-    pub fn rows(&mut self, width: usize) -> Vec<&Row> {
-        for (i, e) in self.entries.iter_mut().enumerate() {
-            if !e
-                .cache
-                .as_ref()
-                .is_some_and(|(w, simple, _)| *w == width && *simple == self.simple)
+    // Keep a block index instead of flattening every cached row on each
+    // keystroke. Only the viewport (or an explicit selection) needs row data.
+    pub fn reflow(&mut self, width: usize, viewport: usize) -> usize {
+        let rewrap = self.layout_key != (width, self.simple);
+        if rewrap {
+            self.layout_key = (width, self.simple);
+            self.indexed = 0;
+        }
+        let mut total = self.entries[..self.indexed]
+            .last()
+            .map_or(0, |e| e.start + e.rows.len());
+        for (i, e) in self.entries.iter_mut().enumerate().skip(self.indexed) {
+            let stale = rewrap || e.dirty;
+            if (stale || e.start != total)
+                && self.focus.is_none()
+                && self.anchor.is_none()
+                && let Some(top) = self.offset
+                && (e.start..e.start + e.rows.len()).contains(&top)
             {
-                e.cache = Some((width, self.simple, layout(&e.block, i, width, self.simple)));
+                // A pinned heading occupies the first screen row. Anchor the
+                // first *visible* detail, not the row hidden by that heading.
+                let first = top - e.start;
+                let first = first + usize::from(e.sticky(first));
+                let bytes = e.rows[..first].iter().map(|r| e.extent(r)).sum();
+                self.anchor = Some((i, bytes));
+            }
+            if stale {
+                e.rows = layout(&e.block, i, width, self.simple);
+                e.dirty = false;
+            }
+            if let Some((block, mut bytes)) = self.anchor
+                && block == i
+                && (stale || e.start != total)
+            {
+                let row = e
+                    .rows
+                    .iter()
+                    .position(|r| {
+                        let len = e.extent(r);
+                        if bytes < len {
+                            return true;
+                        }
+                        bytes -= len;
+                        false
+                    })
+                    .unwrap_or(e.rows.len().saturating_sub(1));
+                let sticky = row > 0 && e.sticky(row - 1);
+                self.offset = Some(total + row - usize::from(sticky));
+            }
+            e.start = total;
+            total += e.rows.len();
+        }
+        self.indexed = self.entries.len();
+        if let Some(i) = self.focus.take() {
+            let heading = self.entries[i].start;
+            let max = total.saturating_sub(viewport);
+            let top = self.offset.unwrap_or(max).min(max);
+            if heading < top || heading >= top + viewport {
+                self.pin(heading);
+            } else if top == max {
+                self.follow();
             }
         }
-        self.entries
-            .iter()
-            .flat_map(|e| &e.cache.as_ref().unwrap().2)
-            .collect()
+        total
+    }
+
+    fn entry_at(&self, index: usize) -> Option<&Entry> {
+        let end = self.entries.partition_point(|e| e.start <= index);
+        self.entries[..end].last()
+    }
+
+    pub fn row(&self, index: usize) -> Option<&Row> {
+        let e = self.entry_at(index)?;
+        e.rows.get(index - e.start)
+    }
+
+    pub fn sticky_heading(&self, top: usize) -> Option<usize> {
+        let e = self.entry_at(top)?;
+        e.sticky(top - e.start).then_some(e.start)
+    }
+
+    #[cfg(test)]
+    fn rows(&mut self, width: usize) -> Vec<&Row> {
+        self.reflow(width, 32);
+        self.entries.iter().flat_map(|e| &e.rows).collect()
     }
 }
 
@@ -1185,6 +1306,43 @@ mod tests {
             assert!(matches!(&model.entries[1].block, Block::Run {output:Some(s),..} if s=="own"));
             assert!(model.working.is_empty());
         }
+    }
+
+    #[test]
+    fn pinned_answer_survives_earlier_background_growth_and_stream_commit() {
+        let mut model = Model::new("mock".into());
+        model.consume(Event::RunStart("slow".into()));
+        model.consume(Event::Background {
+            id: "r1".into(),
+            kind: Kind::Run,
+            state: EventState::Started,
+        });
+        model.consume(Event::RunEnd {
+            ok: true,
+            output: "pending".into(),
+        });
+        model.consume(Event::Text("reading here".into()));
+        model.reflow(80, 4);
+        model.pin(1);
+        model.consume(Event::CompletedRun {
+            id: "r1".into(),
+            ok: false,
+            output: "error\n".repeat(15),
+        });
+        model.consume(Event::Text("\nmore".into()));
+        let total = model.reflow(80, 4);
+        assert!(model.new_output);
+        assert!(model.offset.unwrap() > 15);
+        assert_eq!(
+            model.row(model.offset.unwrap()).unwrap().line.to_string(),
+            "reading here"
+        );
+        assert!(model.row(total).is_none());
+        model.follow();
+        model.consume(Event::End(Ok("reading here\nmore".into())));
+        assert_eq!(model.reflow(80, 4), total);
+        assert!(model.offset.is_none());
+        assert!(!model.new_output);
     }
 
     #[test]

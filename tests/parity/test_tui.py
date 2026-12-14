@@ -40,7 +40,9 @@ class Terminal:
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
 
     def send(self, text):
-        os.write(self.master, text.encode())
+        pending = memoryview(text.encode())
+        while pending:
+            pending = pending[os.write(self.master, pending):]
 
     def read(self):
         while select.select([self.master], [], [], 0)[0]:
@@ -1620,6 +1622,14 @@ class TuiTest(unittest.TestCase):
         reasoning = threading.Event()
         more = threading.Event()
         end = threading.Event()
+        gates = {n: threading.Event() for n in (1000, 10000, 30000)}
+        chunks = []
+        for n, previous in zip(gates, (0, 1000, 10000)):
+            marker = f"\ncheckpoint-{n}\n"
+            body = ("word English 中文\n" * 2000)[:n - previous - len(marker)]
+            chunks.append(body + marker)
+        expected = "STREAM_BEGIN " + "".join(chunks) + "PAUSED_TAIL STREAM_END"
+
         def stream(h):
             h.send_response(200)
             h.send_header("Content-Type", "text/event-stream")
@@ -1634,8 +1644,11 @@ class TuiTest(unittest.TestCase):
             delta({"choices": [{"delta": {"content": "STREAM_BEGIN "}}]})
             if not more.wait(5):
                 return
-            for _ in range(30):
-                delta({"choices": [{"delta": {"content": "word English 中文\n" * 30}}]})
+            for chunk, gate in zip(chunks, gates.values()):
+                for i in range(0, len(chunk), 173):
+                    delta({"choices": [{"delta": {"content": chunk[i:i+173]}}]})
+                if not gate.wait(10):
+                    return
             delta({"choices": [{"delta": {"content": "PAUSED_TAIL"}}]})
             if not end.wait(5):
                 return
@@ -1652,17 +1665,37 @@ class TuiTest(unittest.TestCase):
                 t.expect("Generating response")
                 t.send("\x1b[200~live-draft\x1b[201~")
                 t.expect("live-draft")
+                start = len(t.read())
                 more.set()
+                draft = "live-draft"
+                for n, gate in gates.items():
+                    t.expect(f"checkpoint-{n}")
+                    token = f"input{n}"
+                    t.send("\x1b[200~" + token + "\x1b[201~")
+                    draft += token
+                    t.expect(draft)
+                    self.assertTrue(t.shown("Generating response"))
+                    gate.set()
                 t.expect("PAUSED_TAIL")
+                self.assertGreater(t.read()[start:].count(b"\x1b[?2026h"), 1)
+                log, = (Path(t.env["NIB_HOME"]) / "sessions").glob("*.jsonl")
+                self.assertNotIn("PAUSED_TAIL", log.read_text())
                 self.assertFalse(end.is_set())
                 t.send("x")
-                t.expect("live-draftx")
+                t.expect(draft + "x")
                 end.set()
                 t.expect("STREAM_END")
+                t.wait(lambda: not t.shown("Generating response"), "stream committed")
+                records = [json.loads(line) for line in log.read_text().splitlines()]
+                messages = [m for row in records for m in row.get("messages", [])]
+                self.assertEqual(messages[-1]["content"], expected)
+                self.assertIn(draft + "x", t.rows()[-2])
                 self.assertEqual(len(requests), 1)
         finally:
             reasoning.set()
             more.set()
+            for gate in gates.values():
+                gate.set()
             end.set()
 
     def test_large_paste_and_editor(self):
@@ -1672,7 +1705,8 @@ class TuiTest(unittest.TestCase):
             t.send("\x1b[200~" + payload + "\x1b[201~")
             t.expect("[Pasted #1")
             frames = t.read()[before:].count(b"\x1b[?2026h")
-            self.assertLessEqual(frames, 6, frames)
+            self.assertGreaterEqual(frames, 1)
+            self.assertLessEqual(frames, 4, frames)
             self.assertEqual(requests, [])
             t.send("\r")
             t.expect("done")
