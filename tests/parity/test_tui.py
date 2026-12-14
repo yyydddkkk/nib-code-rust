@@ -122,17 +122,21 @@ def fixture(replies, configured=False, routes=None, vision=None, fresh_login=Fal
         def do_POST(self):
             if routes is not None:
                 routes.append((self.path, self.headers.get("Authorization")))
-            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(self.body)
             reply = replies.pop(0)
             if callable(reply):
                 reply(self)
             else:
-                raw = json.dumps(reply).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                self.respond(reply)
+
+        def respond(self, reply):
+            raw = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -203,6 +207,12 @@ def fixture(replies, configured=False, routes=None, vision=None, fresh_login=Fal
             server.shutdown()
             server.server_close()
             thread.join()
+
+
+def run(code, ident):
+    return {"choices": [{"message": {"role": "assistant", "tool_calls": [
+        {"id": ident, "type": "function", "function": {"name": "run", "arguments": json.dumps({"code": code})}}]},
+        "finish_reason": "tool_calls"}]}
 
 
 def answer(text):
@@ -581,6 +591,108 @@ class TuiTest(unittest.TestCase):
             self.assert_restored_terminal(t)
             self.assertEqual(snapshot(), before)
             self.assertEqual(requests, [])
+
+    def test_background_wait_handoff_keeps_queued_preview(self):
+        first, second = threading.Event(), threading.Event()
+
+        def concurrent(h):
+            if h.body.get("tools"):
+                h.respond(answer("provisional-handoff"))
+                return
+            prompt = h.body["messages"][-1]["content"]
+            gate = first if "alpha-child" in prompt else second
+            if gate.wait(15):
+                h.respond(answer("worker complete"))
+
+        start = run('await tools.agent({prompt:"alpha-child",background:true});'
+                    'await tools.agent({prompt:"beta-child",background:true})', "pair")
+        replies = [start, concurrent, concurrent, concurrent, answer("pair complete"),
+                   answer("followup complete")]
+        try:
+            with fixture(replies) as (t, _, requests):
+                t.send("start pair\r")
+                t.wait(lambda: len(requests) == 4, "both children and parent requested")
+                t.expect("Waiting for a1 ·")
+                t.expect("2 background tasks")
+                t.expect("agent a1 · working")
+                t.expect("agent a2 · working")
+                t.send("followup\rdraft remains")
+                t.expect("followup · queued")
+                first.set()
+                t.expect("Waiting for a2 ·")
+                t.expect("1 background task")
+                self.assertFalse(t.shown("agent a1 · working"))
+                self.assertTrue(t.shown("agent a2 · working"))
+                self.assertTrue(t.shown("followup · queued"))
+                self.assertIn("draft remains", t.rows()[-2])
+                self.assertEqual(len(requests), 4)
+                second.set()
+                t.expect("followup complete")
+                t.expect("pair complete")
+                self.assertEqual(len(requests), 6)
+                self.assertEqual(requests[-1]["messages"][-1]["content"], "followup")
+                self.assertNotIn(b"provisional-handoff", t.read())
+                self.assertFalse(t.shown("· working"))
+                self.assertFalse(t.shown("· queued"))
+        finally:
+            first.set()
+            second.set()
+
+    def test_background_wait_and_queued_draft(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                self.check_background_queue(cancel)
+
+    def check_background_queue(self, cancel):
+        child = threading.Event()
+        provisional = threading.Event()
+
+        def concurrent(h):
+            # Parent and child may arrive in either order.
+            if h.body.get("tools"):
+                if provisional.wait(15):
+                    h.respond(answer("unverified-answer"))
+            elif child.wait(15) and not cancel:
+                h.respond(answer("child-result"))
+
+        start = run('await tools.agent({prompt:"child fixture",background:true})', "bg")
+        replies = [start, concurrent, concurrent, answer("verified-result"), answer("queued-result")]
+        try:
+            with fixture(replies) as (t, _, requests):
+                t.send("start task\r")
+                t.wait(lambda: len(requests) == 3, "parent and child parked")
+                t.expect("agent a1 · working")
+                t.expect("Waiting for model · turn")
+                t.expect("1 background task")
+                t.send("later message\rstill editing")
+                t.expect("later message · queued")
+                provisional.set()
+                t.expect("Waiting for a1 ·")
+                t.expect("Waiting.")
+                t.expect("1 queued")
+                self.assertIn("still editing", t.rows()[-2])
+                self.assertEqual(len(requests), 3)
+                if cancel:
+                    t.send("\x1b")
+                    t.expect("1 queued message returned to input")
+                    self.assertEqual([row.strip(" │") for row in t.rows()[-4:-1]],
+                                     ["later message", "", "still editing"])
+                    self.assertEqual(len(requests), 3)
+                else:
+                    child.set()
+                    t.expect("queued-result")
+                    t.expect("verified-result")
+                    self.assertIn("still editing", t.rows()[-2])
+                    self.assertEqual(len(requests), 5)
+                    self.assertNotIn("later message", json.dumps(requests[3]))
+                    self.assertEqual(requests[4]["messages"][-1]["content"], "later message")
+                self.assertNotIn(b"unverified-answer", t.read())
+                for stale in ("· working", "· queued", "Waiting for a1", "1 background task"):
+                    self.assertFalse(t.shown(stale))
+                self.assertEqual(sum("later message" in row for row in t.rows()), 1)
+        finally:
+            child.set()
+            provisional.set()
 
     def test_escape_restores_queue_before_draft_until_explicit_enter(self):
         release = threading.Event()
@@ -1377,10 +1489,6 @@ class TuiTest(unittest.TestCase):
             self.assertIn(b"\x1b[?1049l",t.read())
 
     def test_click_and_ctrl_o_open_single_runs(self):
-        def run(code, ident):
-            return {"choices": [{"message": {"role": "assistant", "tool_calls": [
-                {"id": ident, "type": "function", "function": {"name": "run", "arguments": json.dumps({"code": code})}}]},
-                "finish_reason": "tool_calls"}]}
         with fixture([run("console.log('out-one'); 42", "one"), answer("first-done"),
                       run("console.log('out-two'); 43", "two"), answer("second-done")]) as (t, _, _):
             t.send("one\r")

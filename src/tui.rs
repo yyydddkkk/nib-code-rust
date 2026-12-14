@@ -976,7 +976,31 @@ impl Ui {
                     status.push_str(&format!(" · {} queued", self.queued.len()));
                 }
                 let reserve = usize::from(h >= 8 || !status.is_empty());
-                self.viewport = box_y.saturating_sub(reserve + usize::from(!status.is_empty()));
+                // Pending work is transient, not transcript history. Keep previews
+                // bounded even for large pastes and leave room for the transcript.
+                let available = box_y.saturating_sub(reserve + usize::from(!status.is_empty()));
+                let limit = (available / 2).min(6);
+                let queued = self.queued.len().min(limit.div_ceil(2));
+                let pending = self
+                    .model
+                    .working_rows()
+                    .take(limit - queued)
+                    .chain(self.queued.iter().take(queued).map(|text| {
+                        let preview: String = text
+                            .chars()
+                            .take(w)
+                            .map(|c| if c.is_control() { ' ' } else { c })
+                            .collect();
+                        format!("▎ {} · queued", fit(&preview, w.saturating_sub(13)))
+                    }))
+                    .collect::<Vec<_>>();
+                self.viewport = available - pending.len();
+                for (i, line) in pending.iter().enumerate() {
+                    f.render_widget(
+                        Line::styled(fit(line, w - 2), dim()),
+                        Rect::new(1, (self.viewport + i) as u16, a.width - 2, 1),
+                    );
+                }
                 let simple = self.model.simple;
                 let title = self.model.title.clone();
                 let offset = self.model.offset;

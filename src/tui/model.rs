@@ -7,6 +7,7 @@ use crate::{
     provider::{StreamEvent, Usage},
     session::SessionEvent,
 };
+use nib::background::{EventState, Kind};
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
@@ -32,6 +33,12 @@ pub struct SessionSelection {
 
 pub enum Event {
     Step(usize),
+    Waiting,
+    Background {
+        id: String,
+        kind: Kind,
+        state: EventState,
+    },
     Text(String),
     Reasoning,
     Arguments,
@@ -74,6 +81,12 @@ impl Event {
                 output: output.into(),
             },
             SessionEvent::Usage(u) => Self::Usage(u.clone()),
+            SessionEvent::Background(task) => Self::Background {
+                id: task.id.clone(),
+                kind: task.kind,
+                state: task.state,
+            },
+            SessionEvent::Notice("Waiting.") => Self::Waiting,
             SessionEvent::Notice(s) => Self::Notice(s.into()),
             _ => return None,
         })
@@ -343,7 +356,17 @@ struct Entry {
     block: Block,
     cache: Option<(usize, bool, Vec<Row>)>,
 }
+const WAITING: &str = "Waiting for background tasks";
+
+struct Working {
+    id: String,
+    kind: Kind,
+    observed: Instant,
+}
+
 pub struct Model {
+    // In start-event order. Session supplies lifecycle, not execution timestamps.
+    working: Vec<Working>,
     entries: Vec<Entry>,
     draft: Option<usize>,
     run: Option<usize>,
@@ -365,6 +388,7 @@ impl Model {
     pub fn new(title: String) -> Self {
         Self {
             entries: vec![],
+            working: vec![],
             draft: None,
             run: None,
             interrupted: None,
@@ -533,7 +557,7 @@ impl Model {
             self.new_output = true;
         }
     }
-    fn phase(&mut self, name: &str) {
+    fn progress(&mut self, name: &str) {
         self.phase = name.into();
         self.progress = Instant::now();
     }
@@ -542,10 +566,29 @@ impl Model {
             Event::Step(n) => {
                 self.steps = n;
                 self.draft = None;
-                self.phase("Waiting for model");
+                self.phase = "Waiting for model".into();
+            }
+            Event::Waiting => {
+                self.phase = WAITING.into();
+                self.push(Block::Notice("Waiting.".into()));
+            }
+            Event::Background { id, kind, state } => {
+                let index = self.working.iter().position(|task| task.id == id);
+                match (state, index) {
+                    (EventState::Started, None) => self.working.push(Working {
+                        id,
+                        kind,
+                        observed: Instant::now(),
+                    }),
+                    (EventState::Finished | EventState::Lost, Some(i)) => {
+                        self.working.remove(i);
+                    }
+                    _ => return,
+                }
+                self.progress = Instant::now();
             }
             Event::Text(t) => {
-                self.phase("Generating response");
+                self.progress("Generating response");
                 let i = if let Some(i) = self.draft {
                     i
                 } else if let Some(i) = self.interrupted.take() {
@@ -563,15 +606,15 @@ impl Model {
             Event::Notice(s) => {
                 self.push(Block::Notice(s));
             }
-            Event::Reasoning => self.phase("Thinking"),
-            Event::Arguments => self.phase("Writing Run"),
+            Event::Reasoning => self.progress("Thinking"),
+            Event::Arguments => self.progress("Writing Run"),
             Event::Retry(reason) => {
                 if let Some(i) = self.draft.take() {
                     self.entries[i].block = Block::Notice("Interrupted · retrying".into());
                     self.interrupted = Some(i);
                     self.changed(i);
                 }
-                self.phase(&reason);
+                self.phase = reason;
             }
             Event::RunStart(script) => {
                 self.draft = None;
@@ -585,7 +628,7 @@ impl Model {
                     full: false,
                 }));
                 self.runs += 1;
-                self.phase("Running");
+                self.progress("Running Run");
             }
             Event::RunEnd { ok, output } => {
                 if let Some(i) = self.run.take() {
@@ -602,7 +645,7 @@ impl Model {
                     }
                     self.changed(i);
                 }
-                self.phase("Waiting for model");
+                self.progress("Waiting for model");
             }
             Event::Usage(u) => self.usage = u,
             Event::Prediction { .. }
@@ -634,10 +677,21 @@ impl Model {
                 if elapsed >= Duration::from_secs(1) {
                     self.push(Block::Footer(time(elapsed)));
                 }
+                self.working.clear();
                 self.active = false;
                 self.phase.clear();
             }
         }
+    }
+    pub fn working_rows(&self) -> impl Iterator<Item = String> + '_ {
+        self.working.iter().map(|task| {
+            format!(
+                "{} {} · working · {}",
+                task.kind.name(),
+                task.id,
+                time(task.observed.elapsed())
+            )
+        })
     }
     pub fn status(&self) -> String {
         if self.new_output {
@@ -646,9 +700,30 @@ impl Model {
         if !self.active {
             return String::new();
         }
-        let mut s = format!("{} · {}", self.phase, time(self.started.elapsed()));
+        // Like Zig's waitingTask, prefer a Run over other jobs, preserving
+        // start order within each group. Only observed active IDs are available.
+        let mut s = if self.phase == WAITING
+            && let Some(task) = self
+                .working
+                .iter()
+                .min_by_key(|task| task.kind != Kind::Run)
+        {
+            format!(
+                "Waiting for {} · {}",
+                task.id,
+                time(task.observed.elapsed())
+            )
+        } else {
+            self.phase.clone()
+        };
+        s.push_str(&format!(" · turn {}", time(self.started.elapsed())));
         if self.progress.elapsed().as_secs() >= 30 {
             s.push_str(&format!(" · no progress {}", time(self.progress.elapsed())));
+        }
+        let count = self.working.len();
+        if count > 0 {
+            let plural = if count == 1 { "" } else { "s" };
+            s.push_str(&format!(" · {count} background task{plural}"));
         }
         s
     }
@@ -943,6 +1018,62 @@ mod tests {
             panic!("missing Run preview")
         };
         assert_eq!(restored, (ok, output));
+    }
+
+    #[test]
+    fn waiting_prefers_runs_then_returns_to_the_first_active_job() {
+        let mut m = Model::new("mock".into());
+        m.begin("task".into(), &[]);
+        let task = |id: &str, kind, state| Event::Background {
+            id: id.into(),
+            kind,
+            state,
+        };
+        m.consume(task("a1", Kind::Agent, EventState::Started));
+        m.consume(task("r2", Kind::Run, EventState::Started));
+        m.consume(task("r3", Kind::Run, EventState::Started));
+        m.consume(Event::Waiting);
+        assert!(m.status().starts_with("Waiting for r2 · "));
+        m.consume(task("r2", Kind::Run, EventState::Finished));
+        assert!(m.status().starts_with("Waiting for r3 · "));
+        m.consume(task("r3", Kind::Run, EventState::Lost));
+        assert!(m.status().starts_with("Waiting for a1 · "));
+    }
+
+    #[test]
+    fn waiting_tracks_lifecycle_without_counting_metadata_as_progress() {
+        let mut m = Model::new("mock".into());
+        m.begin("task".into(), &[]);
+        let task = |id: &str, state| Event::Background {
+            id: id.into(),
+            kind: Kind::Bash,
+            state,
+        };
+        m.consume(task("b1", EventState::Started));
+        m.consume(task("b2", EventState::Started));
+        m.progress -= Duration::from_secs(31);
+        m.consume(Event::Step(2));
+        m.consume(Event::Retry("Retrying".into()));
+        m.consume(Event::Usage(Usage::default()));
+        m.consume(task("b1", EventState::Started));
+        m.consume(Event::from_session(SessionEvent::Notice("Waiting.")).unwrap());
+        let status = m.status();
+        assert!(status.starts_with("Waiting for b1 · "));
+        assert!(status.contains("no progress") && status.ends_with("2 background tasks"));
+        m.consume(task("b1", EventState::Finished));
+        assert!(m.status().starts_with("Waiting for b2 · "));
+        assert!(!m.status().contains("no progress"));
+        m.consume(task("b2", EventState::Lost));
+        assert!(
+            m.status()
+                .starts_with("Waiting for background tasks · turn")
+        );
+        m.consume(Event::Step(3));
+        assert!(m.status().starts_with("Waiting for model · turn"));
+        m.consume(task("b3", EventState::Started));
+        m.consume(Event::End(Err("Canceled".into())));
+        assert!(m.status().is_empty());
+        assert_eq!(m.working_rows().count(), 0);
     }
 
     #[test]
