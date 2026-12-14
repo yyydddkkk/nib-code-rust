@@ -1,6 +1,10 @@
-//! Offline MCP catalog. Callers supply complete JSON replies, not connections.
-//! Framing, request ID matching and notification routing belong to the caller.
+//! Offline MCP catalog and protocol client. Only the caller can supply I/O.
+mod client;
+mod framing;
+#[cfg(test)]
+mod protocol_tests;
 use super::Server;
+pub use client::{Client, LEGACY_VERSION, PROTOCOL_VERSION, Request, Response};
 use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, Visitor},
@@ -28,6 +32,20 @@ pub enum Error {
     RepeatedCursor,
     LimitExceeded,
     NotListed,
+    Canceled,
+    Timeout,
+    ExchangeFailed,
+    InvalidJsonRpc,
+    MissingReply,
+    UnsupportedServerRequest,
+    InvalidDiscovery,
+    DiscoveryFailed,
+    ModernProtocolError,
+    UnsupportedProtocolVersion,
+    InvalidInitialization,
+    InvalidContentType,
+    InvalidSessionId,
+    InvalidHeaderParameter,
 }
 
 impl fmt::Display for Error {
