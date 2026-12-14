@@ -215,6 +215,7 @@ struct Ui {
     selection: selection::Selection,
     model_label: String,
     selection_pending: bool,
+    cancel_requested: bool,
     queued: std::collections::VecDeque<String>,
     images: Vec<PathBuf>,
     turn: u64,
@@ -241,6 +242,7 @@ impl Ui {
             selection: Default::default(),
             model_label: label,
             selection_pending: false,
+            cancel_requested: false,
             queued: Default::default(),
             images: vec![],
             turn: 0,
@@ -457,6 +459,26 @@ impl Ui {
             turn: self.turn,
         });
     }
+    fn finish_turn(&mut self, result: Result<String, String>, tx: &impl Fn(Command)) {
+        // Escape may race a successful worker response. Never resend in that case.
+        let restore = std::mem::take(&mut self.cancel_requested) || result.is_err();
+        self.model.consume(Event::End(result));
+        if self.queued.is_empty() {
+            return;
+        }
+        if restore {
+            let count = self.queued.len();
+            self.selection = Default::default();
+            self.editor.restore_queued(self.queued.drain(..));
+            self.update_menu();
+            let plural = if count == 1 { "" } else { "s" };
+            self.model.consume(Event::Notice(format!(
+                "{count} queued message{plural} returned to input"
+            )));
+        } else if let Some(prompt) = self.queued.pop_front() {
+            self.start(prompt, vec![], tx);
+        }
+    }
     fn prediction(&mut self, turn: u64, suggestion: Option<String>) {
         if turn == self.turn && !self.model.active {
             self.ghost = suggestion
@@ -657,6 +679,7 @@ impl Ui {
                     return true;
                 }
                 if self.model.active {
+                    self.cancel_requested = true;
                     tx(Command::Cancel);
                 } else if ctrl {
                     self.editor.clear();
@@ -1127,24 +1150,12 @@ pub fn run(
                     ui.session_selected(result);
                     dirty = true;
                 }
+                Ok(Event::End(result)) => {
+                    ui.finish_turn(result, &tx);
+                    dirty = true;
+                }
                 Ok(event) => {
-                    let failed = matches!(&event, Event::End(Err(_)));
-                    let finished = matches!(&event, Event::End(_));
                     ui.model.consume(event);
-                    if failed {
-                        let draft = std::mem::take(&mut ui.queued)
-                            .into_iter()
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        if !draft.is_empty() {
-                            ui.editor.insert(&draft);
-                        }
-                    } else if finished
-                        && !ui.model.active
-                        && let Some(prompt) = ui.queued.pop_front()
-                    {
-                        ui.start(prompt, vec![], &tx);
-                    }
                     dirty = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -1178,6 +1189,25 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn escape_prevents_resend_even_if_turn_finishes_successfully() {
+        let mut ui = Ui::new("/fixture".into(), vec![], "mock".into());
+        let commands = std::cell::RefCell::new(vec![]);
+        let tx = |c| commands.borrow_mut().push(c);
+        ui.start("active".into(), vec![], &tx);
+        ui.editor.insert("queued");
+        ui.submit(&tx);
+        ui.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        ui.finish_turn(Ok("done".into()), &tx);
+        assert!(matches!(
+            commands.borrow().as_slice(),
+            [Command::Submit { .. }, Command::Cancel]
+        ));
+        assert!(ui.queued.is_empty());
+        assert_eq!(ui.editor.text, "queued");
+        assert!(!ui.model.active);
+    }
+
     #[test]
     fn image_selection_is_explicit_and_cannot_join_queued_text() {
         use std::cell::RefCell;

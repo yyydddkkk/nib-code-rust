@@ -260,11 +260,32 @@ impl Editor {
             self.history.push(restored.snapshot());
         }
     }
-    pub fn take(&mut self) -> String {
+    fn expanded(&self) -> String {
         let mut text = self.text.clone();
         for p in self.pastes.iter().rev() {
             text.replace_range(p.start..p.end, &p.original);
         }
+        text
+    }
+    pub fn restore_queued(&mut self, mut queued: impl Iterator<Item = String>) {
+        let Some(mut text) = queued.next() else {
+            return;
+        };
+        for message in queued {
+            text.push_str("\n\n");
+            text.push_str(&message);
+        }
+        if !self.text.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&self.expanded());
+        }
+        self.clear();
+        self.draft = Snapshot::default();
+        self.cursor = text.len();
+        self.text = text;
+    }
+    pub fn take(&mut self) -> String {
+        let text = self.expanded();
         if !text.trim().is_empty() {
             self.history.push(self.snapshot());
         }
@@ -338,6 +359,27 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restore_queued_replaces_expanded_draft_without_recording_history() {
+        let mut e = Editor::default();
+        e.remember("previous");
+        let payload = "文字\n".repeat(6);
+        e.insert("draft ");
+        e.paste(&payload);
+        e.left();
+        e.restore_queued(["one".into(), "two".into()].into_iter());
+        assert_eq!(e.text, format!("one\n\ntwo\n\ndraft {payload}"));
+        assert_eq!(e.cursor, e.text.len());
+        assert!(!e.has_pastes());
+        assert_eq!(e.history.len(), 1);
+
+        e.clear();
+        e.restore_queued(std::iter::once("alone".into()));
+        assert_eq!(e.text, "alone");
+        e.left();
+        e.restore_queued(std::iter::empty());
+        assert_eq!(e.cursor, 4);
+    }
     #[test]
     fn graphemes_and_history() {
         let mut e = Editor::default();

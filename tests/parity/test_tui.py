@@ -388,6 +388,35 @@ class TuiTest(unittest.TestCase):
             self.assertEqual(snapshot(), before)
             self.assertEqual(requests, [])
 
+    def test_escape_restores_queue_before_draft_until_explicit_enter(self):
+        release = threading.Event()
+
+        def parked(_):
+            release.wait(10)
+
+        try:
+            with fixture([parked, answer("Resubmission received")]) as (t, _, requests):
+                t.send("active prompt\r")
+                t.wait(lambda: len(requests) == 1, "first request parked")
+                t.send("first queued\rsecond queued\rlive draft\x1b[D")
+                t.expect("2 queued")
+                t.expect("live draft")
+                t.send("\x1b")
+                t.expect("2 queued messages returned to input")
+                rows = t.rows()[-6:-1]
+                self.assertEqual([row.strip(" │") for row in rows],
+                                 ["first queued", "", "second queued", "", "live draft"])
+                t.send("!")
+                t.expect("live draft!")
+                self.assertEqual(len(requests), 1)
+                t.send("\r")
+                t.expect("Resubmission received")
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(requests[1]["messages"][-1]["content"],
+                                 "first queued\n\nsecond queued\n\nlive draft!")
+        finally:
+            release.set()
+
     def test_model_catalog_during_turn_does_not_cancel_or_queue(self):
         release = threading.Event()
 
