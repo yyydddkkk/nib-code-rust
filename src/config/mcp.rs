@@ -160,7 +160,9 @@ pub(super) fn load(doc: &Source<'_>, file: &mut FileConfig) -> Result<()> {
         if server.url.is_some() && (table.contains_key("args") || table.contains_key("env")) {
             return Err(diagnostic(text, offset, "args and env require command"));
         }
-        server.validate().map_err(|e| diagnostic(text, offset, e))?;
+        server
+            .validate_transport()
+            .map_err(|e| diagnostic(text, offset, e))?;
         file.mcp_servers.push(server);
     }
     Ok(())

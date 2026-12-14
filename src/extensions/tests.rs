@@ -121,16 +121,79 @@ fn config_strings_do_not_enable_extensions() {
 }
 
 #[test]
+fn standalone_servers_follow_declarations_not_switches() {
+    let settings = Settings::parse(
+        r#"[mcp.zulu]
+command = "fixture"
+[mcp]
+alpha = true
+middle = false
+zulu = true
+[mcp.middle]
+command = "fixture"
+[mcp.alpha]
+command = "fixture"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        settings
+            .servers
+            .iter()
+            .map(|s| (s.id.as_str(), s.enabled))
+            .collect::<Vec<_>>(),
+        [("zulu", true), ("middle", false), ("alpha", true)]
+    );
+}
+
+#[test]
+fn standalone_errors_point_to_fields_or_conflicting_section() {
+    for (fields, line, reason) in [
+        (
+            "command = \"x\"\nenv = [\"BAD=value\"]",
+            5,
+            "Invalid environment variable name",
+        ),
+        (
+            "url = \"https://example.invalid\"\nheader_env = \"BAD-NAME\"",
+            5,
+            "Invalid environment variable name",
+        ),
+        (
+            "url = \"file:///x\"",
+            4,
+            "MCP URL must be HTTP(S) without credentials",
+        ),
+        ("command = \"x\"\nargs = [1]", 5, "Expected string"),
+        (
+            "command = \"x\"\nheader_env = \"KEY\"",
+            3,
+            "header_env requires url",
+        ),
+    ] {
+        let text = format!("[mcp]\nx = false\n[mcp.x]\n{fields}\n");
+        assert_eq!(
+            Settings::parse(&text).unwrap_err().to_string(),
+            format!("config.toml:{line}: {reason}")
+        );
+    }
+}
+
+#[test]
 fn config_reference_valid_and_invalid_cases() {
     let parsed = Settings::parse("[mcp]\ngithub = true\n[mcp.github]\ncommand = \"server\"\nargs = [\"stdio\"]\nenv = [\"GITHUB_TOKEN\"]\n[mcp.docs]\nurl = \"https://example.invalid/mcp\"\nheader_env = \"DOCS_MCP_TOKEN\"\n").unwrap();
     assert_eq!(parsed.servers.len(), 2);
-    assert!(!parsed.servers[0].enabled);
+    // Zig 87d4578a src/config/parse.zig:587-591 asserts enabled [0],
+    // disabled [1], and GITHUB_TOKEN on [0], not alphabetical docs first.
+    assert_eq!(parsed.servers[0].id, "github");
+    assert!(parsed.servers[0].enabled);
+    assert_eq!(parsed.servers[0].env, ["GITHUB_TOKEN"]);
+    assert_eq!(parsed.servers[1].id, "docs");
+    assert!(!parsed.servers[1].enabled);
     assert_eq!(
-        parsed.servers[0].header_env.as_deref(),
+        parsed.servers[1].header_env.as_deref(),
         Some("DOCS_MCP_TOKEN")
     );
-    assert!(parsed.servers[1].enabled);
-    assert_eq!(parsed.servers[1].env, ["GITHUB_TOKEN"]);
     for text in [
         "[mcp.x]\ncommand = \"x\"\nurl = \"http://x\"",
         "[mcp.x]\nargs = []",

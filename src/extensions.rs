@@ -134,11 +134,12 @@ impl Snapshot {
         let (mut skills, mut skipped) = skills::discover(&roots)?;
         let installed = plugin::installed_names(&home)?;
         let mut enabled_plugins = Vec::new();
-        let mut servers: BTreeMap<_, _> = settings
-            .servers
-            .iter()
-            .map(|s| (s.id.clone(), s.clone()))
-            .collect();
+        // Disabled declarations still reserve their IDs against plugin servers.
+        let mut servers = settings.servers;
+        let mut server_ids = BTreeSet::new();
+        for server in &servers {
+            ensure!(server_ids.insert(server.id.clone()), "Duplicate MCP server");
+        }
 
         for name in &settings.plugins {
             let package = plugin::registered(&home, name)
@@ -148,8 +149,11 @@ impl Snapshot {
                 skills.insert(skill.name.clone(), skill.clone());
             }
             for server in &package.servers {
-                ensure!(!servers.contains_key(&server.id), "PluginMcpNameConflict");
-                servers.insert(server.id.clone(), server.clone());
+                ensure!(
+                    server_ids.insert(server.id.clone()),
+                    "PluginMcpNameConflict"
+                );
+                servers.push(server.clone());
             }
             enabled_plugins.push(package);
         }
@@ -182,7 +186,7 @@ impl Snapshot {
             missing,
             installed,
             enabled_plugins,
-            servers: servers.into_values().filter(|s| s.enabled).collect(),
+            servers: servers.into_iter().filter(|s| s.enabled).collect(),
         };
         snapshot.validate()?;
         Ok(snapshot)

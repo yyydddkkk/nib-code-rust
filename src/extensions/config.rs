@@ -35,47 +35,70 @@ pub(super) fn template(value: &str) -> Result<()> {
 }
 
 impl Server {
+    // Config parsing checks individual values at their source lines. Frozen
+    // servers need the same checks even when no source document exists.
+    fn check_command(command: &str) -> Result<()> {
+        ensure!(
+            !command.trim().is_empty() && !command.starts_with('-') && !command.contains('\0'),
+            "Invalid MCP command"
+        );
+        Ok(())
+    }
+
+    fn check_url(url: &str) -> Result<()> {
+        let parsed = url::Url::parse(url).map_err(|_| anyhow::anyhow!("Invalid MCP URL"))?;
+        ensure!(
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && url.split_once("://").is_some_and(|(_, tail)| {
+                    !tail
+                        .split(['/', '?', '#'])
+                        .next()
+                        .unwrap_or("")
+                        .contains('@')
+                }),
+            "MCP URL must be HTTP(S) without credentials"
+        );
+        Ok(())
+    }
+
+    fn check_env(name: &str) -> Result<()> {
+        ensure!(env_name(name), "Invalid environment variable name");
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(command) = &self.command {
+            Self::check_command(command)?;
+        }
+        if let Some(url) = &self.url {
+            Self::check_url(url)?;
+        }
+        for name in self.env.iter().chain(&self.header_env) {
+            Self::check_env(name)?;
+        }
+        for (name, value) in &self.env_bindings {
+            Self::check_env(name)?;
+            template(value)?;
+        }
+        self.validate_transport()
+    }
+
+    pub(crate) fn validate_transport(&self) -> Result<()> {
         ensure!(
             self.command.is_some() != self.url.is_some(),
             "MCP server requires exactly one of command or url"
         );
-        if let Some(command) = &self.command {
-            ensure!(
-                !command.trim().is_empty() && !command.starts_with('-') && !command.contains('\0'),
-                "Invalid MCP command"
-            );
+        if self.command.is_some() {
             ensure!(self.header_env.is_none(), "header_env requires url");
         }
-        if let Some(url) = &self.url {
-            let parsed = url::Url::parse(url).map_err(|_| anyhow::anyhow!("Invalid MCP URL"))?;
-            ensure!(
-                matches!(parsed.scheme(), "http" | "https")
-                    && parsed.host_str().is_some()
-                    && parsed.username().is_empty()
-                    && parsed.password().is_none()
-                    && url.split_once("://").is_some_and(|(_, tail)| {
-                        !tail
-                            .split(['/', '?', '#'])
-                            .next()
-                            .unwrap_or("")
-                            .contains('@')
-                    }),
-                "MCP URL must be HTTP(S) without credentials"
-            );
+        if self.url.is_some() {
             ensure!(
                 self.args.is_empty() && self.env.is_empty() && self.env_bindings.is_empty(),
                 "args and env require command"
             );
-        }
-        ensure!(
-            self.env.iter().all(|n| env_name(n))
-                && self.header_env.as_ref().is_none_or(|n| env_name(n)),
-            "Invalid environment variable name"
-        );
-        for (name, value) in &self.env_bindings {
-            ensure!(env_name(name), "Invalid environment variable name");
-            template(value)?;
         }
         Ok(())
     }
@@ -104,24 +127,23 @@ impl Settings {
             plugins.iter().all(|n| valid_package_name(n)),
             "InvalidPluginName"
         );
-        let mut servers = file.mcp_servers;
-        servers.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(Self {
             skills,
             plugins,
-            servers,
+            servers: file.mcp_servers,
         })
     }
 }
 
 impl Server {
     pub(crate) fn set_config_field(&mut self, key: &str, value: &toml_edit::Value) -> Result<()> {
-        let string = || -> Result<String> {
-            Ok(value
+        let string = |check: fn(&str) -> Result<()>| -> Result<String> {
+            let input = value
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .context("Expected nonempty string")?
-                .into())
+                .context("Expected nonempty string")?;
+            check(input)?;
+            Ok(input.into())
         };
         let array = || -> Result<Vec<String>> {
             value
@@ -132,11 +154,16 @@ impl Server {
                 .collect()
         };
         match key {
-            "command" => self.command = Some(string()?),
-            "url" => self.url = Some(string()?),
-            "header_env" => self.header_env = Some(string()?),
+            "command" => self.command = Some(string(Self::check_command)?),
+            "url" => self.url = Some(string(Self::check_url)?),
+            "header_env" => self.header_env = Some(string(Self::check_env)?),
             "args" => self.args = array()?,
-            "env" => self.env = array()?,
+            "env" => {
+                self.env = array()?;
+                for name in &self.env {
+                    Self::check_env(name)?;
+                }
+            }
             _ => bail!("Unknown MCP key"),
         }
         Ok(())

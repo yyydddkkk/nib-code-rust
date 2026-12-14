@@ -381,6 +381,18 @@ class SessionExtensions(unittest.TestCase):
     def path(self, session):
         return self.data / "sessions" / (session + ".jsonl")
 
+    def test_standalone_mcp_header_preserves_declaration_order(self):
+        marker = self.tmp / "mcp-executed"
+        command = f'command = "/usr/bin/touch"\nargs = {json.dumps([str(marker)])}\n'
+        self.settings(f'[mcp.zulu]\n{command}'
+                      '[mcp]\nalpha = true\nmiddle = false\nzulu = true\n'
+                      f'[mcp.middle]\n{command}[mcp.alpha]\n{command}')
+        messages, records, _ = self.ask("plain")
+        self.assertEqual([s["id"] for s in records[0]["mcp_servers"]], ["zulu", "alpha"])
+        self.assertNotIn(str(marker), json.dumps(messages))
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.data / "mcp").exists())
+
     def test_standalone_mcp_config_reaches_session_without_execution(self):
         text = ('[mcp.local] # disabled\r\ncommand = "fixture-not-executed"\r\n'
                 '[mcp] # switches\r\nlocal = false\r\nremote = true # keep\r\n'
