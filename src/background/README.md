@@ -14,8 +14,12 @@ child host-action loop is exposed.
   and joins workers on stop or teardown. The actual Session adapter uses
   approved isolated local commands, not arbitrary shell dispatch. The
   deterministic mock Run fixture verifies eight-slot admission and the
-  pinned one-pending-tool threshold calculation. Automatic production
-  whole-JS-Run background transitions are intentionally not enabled.
+  pinned one-pending-tool threshold calculation. The opt-in Session path
+  also exercises eight live read-only evaluators and ninth-Run fallback.
+  The scheduler offers transfer only at an idle checkpoint. Jobs journals
+  registration before taking the thread handle; an admitted evaluator
+  cannot reenter Jobs. Parent failure cancels and joins workers before
+  reclaiming Turn undo ownership.
 - `tools.bash({command,background:true})` in explicitly enabled workspace
   process mode returns an owned job ID. `tools.wait([id])` claims terminal
   results once; `tools.stop({id,reason})` cancels and joins. Normal Turns
@@ -48,8 +52,9 @@ child host-action loop is exposed.
 
 The migration review explicitly distinguishes safe adapted contracts
 from original Zig assertions requiring unrestricted or autonomous child
-host execution, automatic background Run transitions and detached shell.
+host execution, effectful background Run transitions and detached shell.
 TUI interjections enter the active Turn's FIFO and are acknowledged
 after a successful insert or fold. The UI retains its own copy until then.
 Background-only flushes and final Step limits do not consume those inputs.
-Interrupting the dedicated background waiting loop is still separate.
+With another Step available, the dedicated waiting loop yields to pending
+input without canceling workers or exposing the provisional answer.

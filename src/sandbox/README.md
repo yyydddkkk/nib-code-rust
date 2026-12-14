@@ -119,8 +119,10 @@ files/platform-process owners.
   buffer between Steps.
   Offline virtual replay of native file rows uses the same bounded
   formatter, without opening original files or output artifacts. Legacy
-  hash restoration, background flush and complete virtual
-  replay edge cases still belong to their explicit later owners.
+  hash restoration and complete virtual replay edge cases remain separate.
+  A read-only evaluator can fork a recorder sharing only committed aliases.
+  The Session writer admits each completed group after matching its native
+  identity to a committed Step and Run, including late, out-of-order groups.
 - `examples/bench_record.rs` measures the actual canonical capture buffer's
   time, allocations, bytes, reallocations and hash across the pinned 16
   configurations. `examples/bench_scheduler.rs` emits actual queue, thread,
@@ -150,8 +152,10 @@ files/platform-process owners.
   Approved isolated local commands and tool-free child requests may run
   in owned background jobs; no detached/unrestricted or recursive child
   host-action loop. Data-only fork/reuse and actual durable recovery are
-  implemented. Automatic whole-Run transitions remain an explicit safety
-  difference; deterministic mock Run workers validate their core limits.
+  implemented. Automatic handoff is opt-in and read-only; timer and file
+  read continuations retain the original evaluator. Runs with other host
+  capabilities stay in the foreground; attempts to start such work after
+  transfer are rejected.
   See the background review for exact limitations.
 - **Replay/images:** tool and user image references share the request
   budget. Chat and non-OpenAI Responses hosts receive a follow-up after

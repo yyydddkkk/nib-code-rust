@@ -29,7 +29,7 @@ Sessions append completed Steps to JSONL under `$NIB_HOME/sessions`. During migr
 - `tui.rs` and `tui/`: event-driven terminal interface with input editing, transcript rendering, and native terminal recovery.
 - `main.rs`: line interface, TUI adapter, `ask`, standalone `js`, and the minimal config/auth CLI adapter.
 
-The Session and QuickJS execution loop remains synchronous; Tokio is scoped to network I/O. During migration, use isolated configuration, credential and Session homes. Host tools, background tasks and full product parity remain incomplete.
+Each QuickJS evaluator stays on one thread. The Session can optionally hand a waiting evaluator to its owned job registry. Tokio is scoped to network I/O. During migration, use isolated configuration, credential and Session homes. Host tools, background tasks and full product parity remain incomplete.
 
 ## Optional single-origin fetch
 
@@ -91,6 +91,26 @@ routes. Search uses the resolved provider's credentials and may incur
 charges. It does not use the fetch grant. Use `off` or unset the variable
 to disable it.
 
+## Optional background Runs
+
+Set `NIB_BACKGROUND_RUNS=on` to let a waiting, read-only Session Run
+continue while the next model Step proceeds. This is **off by default**.
+The threshold is `[limits].run_background_after_ms` in config.toml
+(default 10000 ms). A single pending operation receives an additional
+twice the threshold, capped at 20000 ms of extra time. A ninth concurrent
+Run stays in the foreground. The original evaluator continues; its source
+is not executed twice.
+
+A Run is eligible only while waiting on timers or scoped reads/searches.
+Once transferred, only `read`, `glob`, `grep` and `sleep` are permitted.
+A script that sleeps and then attempts to write may therefore fail after
+transfer. Keep effects in separate foreground Runs. A Run that has already
+attempted a different capability stays in the foreground, including
+`tools.wait`. Use `await tools.wait(["r1"])` to consume a pending result
+or `await tools.stop({id:"r1",reason:"no longer needed"})` to stop it.
+Child reasoning requests separately accept a positive `timeout_ms`
+(default 1800000). Neither option enables detached processes or child tools.
+
 ## Input during a Turn
 
 In the TUI, submitting text while a Run is executing queues it without
@@ -99,6 +119,13 @@ order as separate user messages or, with `NIB_TUNE=delivery=tool`, folded
 into the last tool output. Confirmation follows the log commit. A final
 answer without another Step leaves pending prompts for the next Turn;
 cancellation, failure or a Step limit returns uncommitted text to the editor.
+Input during the background waiting phase can start the next model Step
+without stopping the outstanding jobs.
+
+Type `/btw question` for a separate, tool-free request. It sends just the
+question to the selected provider and may incur a charge. Neither the
+question nor the answer is added to Session history. Page Up/Down scroll
+the answer; Escape closes or cancels the side request, not the main Turn.
 
 ## Local macOS arm64 development delivery
 
