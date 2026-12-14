@@ -45,8 +45,48 @@ struct AgentArgs {
     _background: bool,
     #[serde(default)]
     fork: bool,
+    #[serde(default = "default_agent_timeout")]
+    timeout_ms: i64,
     #[serde(alias = "resume")]
     id: Option<String>,
+}
+
+fn default_agent_timeout() -> i64 {
+    1_800_000
+}
+
+// One deadline spans transport retries and retry sleeps. The worker keeps
+// ownership of the provider and log; only the cancellation signal is shared.
+fn child_request<T>(
+    cancel: &AtomicBool,
+    started: Instant,
+    timeout: Duration,
+    request: impl FnOnce(&AtomicBool) -> Result<T>,
+) -> Result<T> {
+    use std::sync::mpsc;
+    ensure!(!cancel.load(Ordering::Acquire), "provider request canceled");
+    let interrupted = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (_done, receiver) = mpsc::channel::<()>();
+        let signal = &interrupted;
+        std::thread::Builder::new().spawn_scoped(scope, move || {
+            loop {
+                let left = timeout.saturating_sub(started.elapsed());
+                if left.is_zero() || cancel.load(Ordering::Acquire) {
+                    signal.store(true, Ordering::Release);
+                    break;
+                }
+                if !matches!(
+                    receiver.recv_timeout(left.min(POLL)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
+            }
+        })?;
+        // Dropping the sender wakes the scoped timer, including on unwind.
+        request(&interrupted)
+    })
 }
 
 impl IsolatedQuery {
@@ -147,9 +187,10 @@ impl IsolatedQuery {
         }
         let args: AgentArgs = serde_json::from_value(value).map_err(|_| {
             anyhow::anyhow!(
-                "expected {{prompt,model?,effort?,background?,fork? or resume? or id?}}"
+                "expected {{prompt,model?,effort?,timeout_ms?,background?,fork? or resume? or id?}}"
             )
         })?;
+        ensure!(args.timeout_ms > 0, "timeout_ms must be positive");
         ensure!(self.parent.is_some(), "Agent context unavailable");
         ensure!(
             args.prompt.len() <= self.limits.input_bytes && !args.prompt.trim().is_empty(),
@@ -189,7 +230,7 @@ impl IsolatedQuery {
 
     // Check the mapped header read-only before Jobs publishes a start.
     // Log::resume can repair a torn suffix, so it is not a safe probe.
-    fn admit_reuse(&self, id: &str) -> Result<()> {
+    fn admit_reuse(&self, id: &str) -> Result<String> {
         ensure!(
             id.strip_prefix('a').is_some_and(|n| !n.starts_with('0')
                 && n.bytes().all(|b| b.is_ascii_digit())
@@ -216,11 +257,14 @@ impl IsolatedQuery {
             path.symlink_metadata()?.is_file(),
             "invalid child Session file"
         );
-        let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+        let file = std::fs::File::open(path)?;
+        file.try_lock().context("child Session is locked")?;
+        let mut reader = std::io::BufReader::new(file);
         let mut line = Vec::new();
         crate::session::log::read_record(&mut reader, &mut line)?;
         ensure!(line.ends_with(b"\n"), "incomplete child Session header");
-        Self::check_child(&serde_json::from_slice(&line)?, parent, id)
+        Self::check_child(&serde_json::from_slice(&line)?, parent, id)?;
+        Ok(child)
     }
 
     fn run_agent(
@@ -237,13 +281,9 @@ impl IsolatedQuery {
         let parent = self.parent.as_ref().unwrap();
         let mut resumed = if let Some(reuse) = &args.id {
             ensure!(reuse == id, "agent identity mismatch");
-            let child = parent
-                .agent_sessions
-                .lock()
-                .unwrap()
-                .get(reuse)
-                .cloned()
-                .context("unknown tool-free child")?;
+            // Admission may predate a queue wait. Recheck the current mapping
+            // before opening for repair, and the effective header under lock.
+            let child = self.admit_reuse(reuse)?;
             let (log, history) = Log::resume(&parent.directory, &child)?;
             Self::check_child(&log.header, parent, id)?;
             Some((log, history))
@@ -323,13 +363,15 @@ impl IsolatedQuery {
             Log::create(&parent.directory, header, &initial)?
         };
         *fork_out = !log.header["forked_from"].is_null();
-        parent.journal.bind_agent(id, &log.id, *fork_out)?;
+        if args.id.is_none() {
+            parent.journal.bind_agent(id, &log.id, *fork_out)?;
+            parent
+                .agent_sessions
+                .lock()
+                .unwrap()
+                .insert(id.into(), log.id.clone());
+        }
         *session = Some(log.id.clone());
-        parent
-            .agent_sessions
-            .lock()
-            .unwrap()
-            .insert(id.into(), log.id.clone());
         let started = Instant::now();
         let result = (|| -> Result<Value> {
             let mut wire = self.wire.clone();
@@ -340,17 +382,38 @@ impl IsolatedQuery {
             provider.set_effort(&effort)?;
             provider.set_limits(self.transport_limits)?;
             let mut messages = initial;
-            messages.push(user.clone());
+            messages.push(user);
             let mut body = provider.body_for(&messages, RequestMode::ChildQuery)?;
             body["prompt_cache_key"] = json!(log.cache_key());
-            let reply =
-                provider.complete_body(body, RequestMode::ChildQuery, &mut |_| {}, cancel)?;
-            usage.add(&QueryUsage {
-                prompt_tokens: reply.usage.prompt_tokens,
-                completion_tokens: reply.usage.completion_tokens,
-                prompt_cache_hit_tokens: reply.usage.prompt_cache_hit_tokens,
-                prompt_cache_write_tokens: reply.usage.prompt_cache_write_tokens,
+            let timeout = Duration::from_millis(args.timeout_ms as u64);
+            let reply = child_request(cancel, started, timeout, |signal| {
+                provider.complete_body(body, RequestMode::ChildQuery, &mut |_| {}, signal)
             });
+            if let Ok(reply) = &reply {
+                usage.add(&QueryUsage {
+                    prompt_tokens: reply.usage.prompt_tokens,
+                    completion_tokens: reply.usage.completion_tokens,
+                    prompt_cache_hit_tokens: reply.usage.prompt_cache_hit_tokens,
+                    prompt_cache_write_tokens: reply.usage.prompt_cache_write_tokens,
+                });
+            }
+            let canceled = cancel.load(Ordering::Acquire);
+            if canceled || started.elapsed() >= timeout {
+                // Match the interrupted child Turn, without publishing partial
+                // output or committing failed provider requests as conversation.
+                let mut pending = messages_to_log(&messages[from..], &model)?;
+                pending.as_array_mut().unwrap().push(json!({
+                    "role":"assistant", "content":"[interrupted: process terminated]"
+                }));
+                log.append(json!({"from":from,"model":model,"selected_effort":effort,
+                    "messages":pending}))?;
+                ensure!(!canceled, "provider request canceled");
+                bail!(
+                    "subagent stopped due to timeout (limit {} ms)",
+                    args.timeout_ms
+                );
+            }
+            let reply = reply?;
             let Message::Assistant {
                 content,
                 tool_calls,
@@ -366,7 +429,8 @@ impl IsolatedQuery {
             let text = content
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("invalid tool-free child reply"))?;
-            log.append(json!({"from":from,"model":model,"selected_effort":effort,"messages":messages_to_log(&[user,reply.message],&model)?,
+            messages.push(reply.message);
+            log.append(json!({"from":from,"model":model,"selected_effort":effort,"messages":messages_to_log(&messages[from..],&model)?,
                 "usage":reply.usage,"model_ms":started.elapsed().as_millis(),"turn_step":1,"run_results":[],"calls":[],"deliveries":[]}))?;
             Ok(json!({"text":text}))
         })();
@@ -524,11 +588,7 @@ impl QueryCapability for IsolatedQuery {
             .map_err(|_| "llm call limit reached for this Run".into())
     }
     fn call(&self, args: Value, cancel: &AtomicBool) -> QueryOutcome {
-        let mut usage = QueryUsage::default();
-        let result = self
-            .run(args, cancel, &mut usage)
-            .map_err(|error| error.to_string());
-        QueryOutcome { result, usage }
+        QueryOutcome::capture(|usage| self.run(args, cancel, usage))
     }
     fn admit_agent(&self, args: &str) -> std::result::Result<(), String> {
         let value: Value =
@@ -544,15 +604,14 @@ impl QueryCapability for IsolatedQuery {
     }
     fn agent(&self, id: &str, args: Value, cancel: &AtomicBool) -> AgentOutcome {
         let mut session = None;
-        let mut usage = QueryUsage::default();
         let mut fork = args["fork"] == true;
-        let result = self
-            .run_agent(id, args, cancel, &mut session, &mut fork, &mut usage)
-            .map_err(|error| error.to_string());
+        let query = QueryOutcome::capture(|usage| {
+            self.run_agent(id, args, cancel, &mut session, &mut fork, usage)
+        });
         AgentOutcome {
             session,
             fork,
-            query: QueryOutcome { result, usage },
+            query,
         }
     }
 }

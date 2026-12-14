@@ -29,6 +29,15 @@ pub struct QueryOutcome {
     pub result: Result<Value, String>,
     pub usage: QueryUsage,
 }
+impl QueryOutcome {
+    /// Completed replies are billable even if validation, cancellation or
+    /// persistence subsequently prevents returning a successful result.
+    pub fn capture(run: impl FnOnce(&mut QueryUsage) -> anyhow::Result<Value>) -> Self {
+        let mut usage = QueryUsage::default();
+        let result = run(&mut usage).map_err(|error| error.to_string());
+        Self { result, usage }
+    }
+}
 pub struct AgentOutcome {
     pub session: Option<String>,
     pub fork: bool,
