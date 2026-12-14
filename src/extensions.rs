@@ -1,5 +1,6 @@
 //! Local extension metadata. No transport, process, credential or Run bindings.
 mod config;
+pub mod mcp;
 mod plugin;
 mod skills;
 #[cfg(test)]
