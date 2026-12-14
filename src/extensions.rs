@@ -199,7 +199,11 @@ impl Snapshot {
         }
         let selected: BTreeSet<_> = self.indexed.iter().collect();
         let mut out = format!(
-            "{base}\n\nThe following skill descriptions are selected by the user. Skill bodies are available only when the user explicitly mentions $name or invokes an enabled package entry. Host reads and execution are unavailable.\n\n<available_skills>\n"
+            "{base}\n\nThe following skill descriptions are selected by the user. \
+             An explicit $name mention or enabled package command may include the skill body in the user message.\n\
+             If a task matches and the body is missing, use tools.read when available to read the listed SKILL.md only if workspace permissions allow it.\n\
+             Resolve relative paths against the skill's directory (parent of SKILL.md). \
+             Listing a skill grants no access to paths outside authorized roots and does not execute plugins.\n\n<available_skills>\n"
         );
         for skill in self.skills.iter().filter(|s| selected.contains(&s.name)) {
             use std::fmt::Write;

@@ -431,11 +431,13 @@ class SessionExtensions(unittest.TestCase):
         # The base Run prompt already documents tools.read. Enabling extensions
         # must preserve that prompt verbatim and add only the frozen index.
         base = bare[0]["content"]
-        self.assertEqual(system.count("tools.read"), base.count("tools.read"))
+        self.assertEqual(system.count("tools.read"), base.count("tools.read") + 1)
         self.assertEqual(system, base + (
-            "\n\nThe following skill descriptions are selected by the user. Skill bodies are "
-            "available only when the user explicitly mentions $name or invokes an enabled "
-            "package entry. Host reads and execution are unavailable.\n\n"
+            "\n\nThe following skill descriptions are selected by the user. "
+            "An explicit $name mention or enabled package command may include the skill body in the user message.\n"
+            "If a task matches and the body is missing, use tools.read when available to read the listed SKILL.md only if workspace permissions allow it.\n"
+            "Resolve relative paths against the skill's directory (parent of SKILL.md). "
+            "Listing a skill grants no access to paths outside authorized roots and does not execute plugins.\n\n"
             "<available_skills>\n  <skill>\n    <name>example</name>\n"
             "    <description>Example &lt;task&gt;</description>\n"
             f"    <location>{skill}</location>\n  </skill>\n</available_skills>"))
@@ -455,6 +457,33 @@ class SessionExtensions(unittest.TestCase):
         self.assertEqual(resumed[-1]["content"], "$new $example")
         self.assertEqual(resumed_records[0], header)
         self.assertEqual(self.ask("plain")[0], bare)
+
+    def test_indexed_skill_reads_obey_workspace_roots(self):
+        local = self.write(self.project / ".nib/skills/local/SKILL.md",
+                           "---\ndescription: Workspace task\n---\nLOCAL-BODY")
+        external = self.write(self.tmp / ".agents/skills/external/SKILL.md",
+                              "---\ndescription: External task\n---\nEXTERNAL-BODY")
+        self.settings("[skills]\nlocal = true\nexternal = true\n")
+        code = f"""const local = await tools.read({{path:{json.dumps(str(local))}}});
+const external = await tools.read({{path:{json.dumps(str(external))}}})
+    .then(page => page.text, error => String(error));
+[local.text, external]"""
+        self.replies.extend([test_loop.run_call(code), test_loop.answer("done")])
+        result = self.invoke("ask", "--json", "Workspace task")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.requests), 2)
+        initial = self.requests[0][2]["messages"]
+        for skill in (local, external):
+            self.assertIn(f"<location>{skill}</location>", initial[0]["content"])
+        self.assertNotIn("LOCAL-BODY", json.dumps(initial))
+        self.assertNotIn("EXTERNAL-BODY", json.dumps(self.requests))
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        run, = [event["run_end"] for event in events if "run_end" in event]
+        self.assertTrue(run["ok"], run)
+        self.assertEqual(run["tool_summary"]["counts"], [{"name": "read", "count": 2}])
+        self.assertIn("LOCAL-BODY", run["output"])
+        self.assertIn(f"path outside authorized workspace or denied: {external}", run["output"])
+        self.assertNotIn("EXTERNAL-BODY", run["output"])
 
     def test_explicit_mentions_commit_body_and_replay_without_read(self):
         skill = self.write(self.project / ".nib/skills/release/SKILL.md",
