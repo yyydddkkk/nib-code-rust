@@ -342,6 +342,83 @@ class CliTest(unittest.TestCase):
             self.assertEqual(log.read_bytes(), saved)
         self.assertFalse((self.root / "proof").exists())
 
+    def test_lite_reused_background_id_and_repeated_receipts(self):
+        sid = "a" * 32
+        log = self.lite_fixture(sid, "foreground")
+
+        def event(step, index, output, ok=True, **fields):
+            return {"id": "task-1", "kind": "run", "state": "finished",
+                    "completion": {"step": step, "run_index": index, "output": output,
+                                   "ok": ok}, **fields}
+
+        def receipt(e):
+            return {"via": "fold", "event": e}
+
+        first = event(1, 3, "first")
+        second = event(2, 0, "second", False)
+        rows = [
+            {"background": first},
+            # Reuse both IDs after the fixture's history replacement.
+            {"from": 1, "messages": [
+                {"role": "assistant", "tool_calls": [
+                    {"id": "c", "function": {"name": "run", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c", "content": "placeholder"}],
+             "run_results": [{"tool_call_id": "c", "background_id": "task-1"}],
+             "deliveries": [receipt(first), receipt(first)]},
+            {"from": 3, "messages": [{"role": "user", "background_id": "task-1",
+                                      "background_run": second["completion"]}],
+             "deliveries": []},
+            {"from": 4, "messages": [], "deliveries": [
+                receipt(dict(second, kind="bash")), receipt(dict(second, state="lost")),
+                receipt(event(1, 1, "wrong foreground")), receipt(event(1, 3, "stale", id="other"))]},
+        ]
+        with log.open("a") as f:
+            for row in rows:
+                f.write(json.dumps(row) + "\n")
+        with self.lite_navigation("--resume", sid) as command:
+            saved = log.read_bytes()
+            self.assertIn("Run 4 · background (no saved completion)", command("/status"))
+            self.assertIn("No saved output", command("/run 4"))
+            self.assertEqual(command("/run 1"), "Run 1 output\nforeground\n")
+            self.assertEqual(command("/run 3"), "Run 3 output\nfirst\n")
+            self.assertEqual(log.read_bytes(), saved)
+            with log.open("a") as f:
+                f.write(json.dumps({"background": event(2, 0, "earlier")}) + "\n")
+                f.write(json.dumps({"from": 4, "messages": [], "deliveries": [
+                    receipt(second), receipt(first), receipt(second),
+                    receipt(event(2, 0, "stale", id="other"))]}) + "\n")
+            saved = log.read_bytes()
+            self.assertIn("Run 3 · completed\nRun 4 · failed", command("/status"))
+            self.assertEqual(command("/run 4"), "Run 4 output\nsecond\n")
+            self.assertEqual(command("/run 3"), "Run 3 output\nfirst\n")
+            self.assertEqual(log.read_bytes(), saved)
+        self.assertFalse((self.root / "proof").exists())
+
+    def test_lite_legacy_completion_and_folded_output(self):
+        sid = "b" * 32
+        log = self.lite_fixture(sid, "unused")
+        header, _, runs, *_ = map(json.loads, log.read_text().splitlines())
+        header["tuning"] = {"delivery": "tool"}
+        runs["from"] = 1
+        runs["messages"][2]["content"] = "文\nInbox: private"
+        runs["run_results"][0] = {"tool_call_id": "a", "output_bytes": 3}
+        del runs["run_results"][1]  # Legacy Run without an explicit result.
+        legacy = {"role": "user", "source": "background", "background_id": "task-1",
+                  "background_run": {"step": 1, "run_index": 3, "ok": True, "output": "done"}}
+        rows = [header, runs, {"from": 5, "messages": [
+            legacy, dict(legacy, id="task-1", background_id="other",
+                         background_run=dict(legacy["background_run"], output="stale")),
+            dict(legacy, background_run=dict(legacy["background_run"], run_index=2,
+                                             output="legacy"))]}]
+        saved = "".join(json.dumps(row) + "\n" for row in rows).encode()
+        log.write_bytes(saved)
+        with self.lite_navigation("--resume", sid) as command:
+            self.assertEqual(command("/run 1"), "Run 1 output\n文\n")
+            self.assertEqual(command("/run 2"), "Run 2 output\nlegacy\n")
+            self.assertEqual(command("/run 3"), "Run 3 output\ndone\n")
+        self.assertEqual(log.read_bytes(), saved)
+        self.assertFalse((self.root / "proof").exists())
+
     def test_lite_refresh_replacement_and_recovery(self):
         sid = "a" * 32
         log = self.lite_fixture(sid, "before")

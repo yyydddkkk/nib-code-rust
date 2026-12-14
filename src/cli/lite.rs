@@ -128,9 +128,17 @@ struct Snapshot {
 
 struct SavedRun {
     key: (u64, u64),
-    background: Option<String>,
+    origin: Origin,
     ok: Option<bool>,
     output: Option<String>,
+}
+
+// Keep the registration even after completion: later receipts can update
+// the same Step/index, but must still match its original background ID.
+enum Origin {
+    Legacy,
+    Foreground,
+    Background(String),
 }
 
 impl Snapshot {
@@ -193,7 +201,10 @@ impl Snapshot {
             let row: Value = serde_json::from_slice(&line).context("Invalid saved Session")?;
             ensure!(row.is_object(), "Invalid saved Session");
             if !row["background"].is_null() {
-                snapshot.complete(&row["background"], &row["background"]["completion"]);
+                let event = &row["background"];
+                if event["state"].is_null() || event["state"] == "finished" {
+                    snapshot.complete(event["id"].as_str(), &event["completion"])?;
+                }
                 continue;
             }
             if row.get("messages").is_none() && row.get("from").is_none() {
@@ -260,7 +271,7 @@ impl Snapshot {
         let mut seen = HashSet::new();
         for (m, msg) in messages.iter().enumerate() {
             if row["deliveries"].is_null() {
-                self.complete(msg, &msg["background_run"]);
+                self.complete(msg["background_id"].as_str(), &msg["background_run"])?;
             }
             if msg["role"] != "assistant" {
                 continue;
@@ -303,7 +314,11 @@ impl Snapshot {
                 }
                 self.runs.push(SavedRun {
                     key: (*step, index as u64),
-                    background: background.map(str::to_owned),
+                    origin: match background {
+                        Some(id) => Origin::Background(id.to_owned()),
+                        None if result.is_null() => Origin::Legacy,
+                        None => Origin::Foreground,
+                    },
                     ok: result["ok"]
                         .as_bool()
                         .or_else(|| tool?.get("run_ok")?.as_bool()),
@@ -311,40 +326,50 @@ impl Snapshot {
                 });
             }
         }
-        if let Some(deliveries) = row["deliveries"].as_array() {
-            for d in deliveries {
-                self.complete(&d["event"], &d["event"]["completion"]);
+        if !row["deliveries"].is_null() {
+            for delivery in row["deliveries"]
+                .as_array()
+                .context("Invalid Run deliveries")?
+            {
+                let event = &delivery["event"];
+                if event["kind"] == "run" && event["state"] == "finished" {
+                    let id = event["id"].as_str().context("Missing Run delivery ID")?;
+                    self.complete(Some(id), &event["completion"])?;
+                }
             }
         }
-
         Ok(())
     }
 
-    fn complete(&mut self, event: &Value, completion: &Value) {
-        if completion.is_null() || event["state"].as_str().is_some_and(|s| s != "finished") {
-            return;
+    fn complete(&mut self, id: Option<&str>, completion: &Value) -> Result<()> {
+        if completion.is_null() {
+            return Ok(());
         }
-        let (Some(step), Some(index)) = (
-            completion["step"].as_u64(),
-            completion["run_index"].as_u64(),
-        ) else {
-            return;
+        let key = (
+            completion["step"]
+                .as_u64()
+                .context("Invalid completion Step")?,
+            completion["run_index"]
+                .as_u64()
+                .context("Invalid completion Run index")?,
+        );
+        let Ok(i) = self.runs.binary_search_by_key(&key, |r| r.key) else {
+            return Ok(());
         };
-        if let Ok(i) = self.runs.binary_search_by_key(&(step, index), |r| r.key) {
-            let run = &mut self.runs[i];
-            let id = event["id"].as_str().or(event["background_id"].as_str());
-            if run
-                .background
-                .as_deref()
-                .zip(id)
-                .is_some_and(|(a, b)| a != b)
-            {
-                return;
-            }
-            run.background = None;
-            run.ok = completion["ok"].as_bool();
-            run.output = completion["output"].as_str().map(str::to_owned);
+        let run = &mut self.runs[i];
+        match &run.origin {
+            Origin::Foreground => return Ok(()),
+            Origin::Background(want) if id.is_some_and(|actual| actual != want) => return Ok(()),
+            _ => {}
         }
+        run.output = Some(
+            completion["output"]
+                .as_str()
+                .context("Missing Run completion output")?
+                .to_owned(),
+        );
+        run.ok = completion["ok"].as_bool();
+        Ok(())
     }
 
     fn status(&self, out: &mut impl Write) -> Result<()> {
@@ -360,7 +385,11 @@ impl Snapshot {
         }
         writeln!(out, "Runs: {}", self.runs.len())?;
         for (i, run) in self.runs.iter().enumerate() {
-            let state = match (run.background.is_some(), run.ok, run.output.is_some()) {
+            let state = match (
+                matches!(run.origin, Origin::Background(_)) && run.output.is_none(),
+                run.ok,
+                run.output.is_some(),
+            ) {
                 (true, _, _) => "background (no saved completion)",
                 (_, Some(false), _) => "failed",
                 (_, Some(true), _) => "completed",
