@@ -299,6 +299,35 @@ const limited=await tools.llm({prompt:"second"}).then(()=>false,e=>e.message.inc
         self.assertEqual(child["forked_from"]["session"],sid)
         self.assertEqual(body["prompt_cache_key"],sid)
 
+    def test_fork_second_run_omits_current_real_results(self):
+        marker = "FIRST_OUTER_REAL_RESULT"
+        (self.cwd / "first.txt").write_text(marker)
+        prior = test_loop.run_call("21 * 2")
+        prior["choices"][0]["message"]["tool_calls"][0]["id"] = "prior"
+        reply = test_loop.run_call('await tools.read({path:"first.txt"})')
+        calls = reply["choices"][0]["message"]["tool_calls"]
+        fork = test_loop.run_call('await tools.agent({prompt:"second",fork:true})')
+        calls.append(dict(fork["choices"][0]["message"]["tool_calls"][0], id="run-2"))
+        self.replies.extend([prior, reply, self.billed("child answer"), test_loop.answer("done")])
+        result = self.invoke("ask", "--json", "parent")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.requests), 4)
+        child, parent = [r[2]["messages"] for r in self.requests[-2:]]
+        self.assertEqual(child[-4]["tool_calls"], parent[-3]["tool_calls"])
+        self.assertEqual([m["tool_call_id"] for m in child[-3:-1]], ["run-1", "run-2"])
+        self.assertIn("result: 42", child[-5]["content"])
+        self.assertIn(marker, parent[-2]["content"])
+        self.assertNotIn(marker, json.dumps(child))
+        for m in child[-3:-1]:
+            self.assertIn("this tool call continues independently", m["content"])
+        sid = json.loads(result.stdout.splitlines()[0])["start"]["session_id"]
+        directory = Path(self.env["NIB_HOME"]) / "sessions"
+        rows = map(json.loads, (directory / (sid + ".jsonl")).read_text().splitlines())
+        child_id = next(r["agent_session"]["session"] for r in rows if "agent_session" in r)
+        child_log = (directory / (child_id + ".jsonl")).read_text()
+        self.assertNotIn(marker, child_log)
+        self.assertEqual(child_log.count("this tool call continues independently"), 2)
+
     def test_tool_free_agent_reuse_preserves_child_identity_and_parent_validation(self):
         code='const a=await tools.agent({prompt:"first child",effort:"low"}); const b=await tools.agent({id:a.id,prompt:"second child"}); [a.id,b.id,b.text]'
         self.replies.extend([test_loop.run_call(code),self.billed("first answer"),self.billed("second answer"),test_loop.answer("done")])

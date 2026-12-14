@@ -1425,7 +1425,6 @@ impl<P: Provider> Session<P> {
                                         snapshot: context::fork_snapshot(
                                             &self.messages,
                                             &reply.message,
-                                            &tools,
                                         ),
                                     }),
                                 ),

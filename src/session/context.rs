@@ -361,18 +361,13 @@ pub fn estimate(messages: &[Message]) -> u64 {
 
 pub const SUMMARY_PREFIX: &str = "Earlier session summary:\n";
 
-/// Owned data-only snapshot, including placeholders for unpaired calls.
-/// Nothing in this snapshot launches or shares execution state.
-pub fn fork_snapshot(
-    history: &[Message],
-    assistant: &Message,
-    completed: &[Message],
-) -> Vec<Message> {
+/// All forks see the same Step boundary. Even an earlier sibling Run's
+/// result is uncommitted until the entire assistant Step is published.
+pub fn fork_snapshot(history: &[Message], assistant: &Message) -> Vec<Message> {
     let mut result = history.to_vec();
     result.push(assistant.clone());
-    result.extend_from_slice(completed);
     if let Message::Assistant { tool_calls, .. } = assistant {
-        for call in tool_calls.iter().skip(completed.len()) {
+        for call in tool_calls {
             result.push(Message::Tool {
                 tool_call_id: call.id.clone(),
                 content: "[pending parent tool call]".into(),
